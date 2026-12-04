@@ -158,6 +158,7 @@ async fn main() {
                 Some(Event::PresenceChanged { presence, .. }) => println!("push: presence {presence}"),
                 Some(Event::IncomingCall { group, .. }) => println!("push: incoming call group={group}"),
                 Some(Event::CallStopped(_)) => println!("push: call stopped ringing"),
+                Some(Event::MissedUpdates) => println!("push: missed updates"),
                 None => break println!("push: channel closed"),
             },
         }

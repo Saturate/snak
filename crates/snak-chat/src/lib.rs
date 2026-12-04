@@ -235,6 +235,8 @@ pub enum Event {
     },
     /// The call stopped ringing: answered on another device, or ended.
     CallStopped(CallId),
+    /// The service says it dropped pushes; refetch what is on screen.
+    MissedUpdates,
 }
 
 /// A signed-in chat service.

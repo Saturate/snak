@@ -61,6 +61,7 @@ async fn main() {
                 println!("{elapsed:?}: incoming call group={group}")
             }
             Event::CallStopped(_) => println!("{elapsed:?}: call stopped ringing"),
+            Event::MissedUpdates => println!("{elapsed:?}: missed updates"),
         }
         total += 1;
     }

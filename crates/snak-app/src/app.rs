@@ -2504,15 +2504,19 @@ struct PresenceInfo {
     last_online: Option<String>,
 }
 
-/// Teams' activity words in something a person reads.
-fn activity_text(activity: &str) -> String {
-    match activity {
+/// Teams' activity words in something a person reads, or None when the
+/// activity only repeats the availability shown next to it.
+fn activity_text(activity: &str, availability: &str) -> Option<String> {
+    if activity.eq_ignore_ascii_case(availability) {
+        return None;
+    }
+    Some(match activity {
         "InACall" | "InACallPresentation" => "in a call".into(),
         "InAMeeting" | "InAMeetingPresentation" => "in a meeting".into(),
         "Presenting" => "presenting".into(),
         "Working" => "working".into(),
         other => other.to_lowercase(),
-    }
+    })
 }
 
 /// When a person was last seen, from Teams' UTC timestamp.
@@ -4597,9 +4601,11 @@ impl Snak {
         let presence = self.presences.get(&person.display_name);
         let presence_dot = presence.map(|p| Self::presence_color(p.availability.as_str(), theme));
         let availability = presence.map(|p| p.availability.clone());
-        let activity = presence
-            .and_then(|p| p.activity.as_deref())
-            .map(activity_text);
+        let activity = presence.and_then(|p| {
+            p.activity
+                .as_deref()
+                .and_then(|activity| activity_text(activity, &p.availability))
+        });
         let last_online = presence
             .and_then(|p| p.last_online.as_deref())
             .and_then(last_online_text);
@@ -5081,10 +5087,25 @@ impl Render for Snak {
 mod tests {
     // Not a glob: gpui's `test` attribute macro would shadow the built-in one.
     use super::{
-        Body, ConversationId, ImageFormat, ImageRef, Message, MessageId, Pending, arrived,
-        first_frame_png, image_format, image_size, join_drafts, keep_older_rows,
+        Body, ConversationId, ImageFormat, ImageRef, Message, MessageId, Pending, activity_text,
+        arrived, first_frame_png, image_format, image_size, join_drafts, keep_older_rows,
         older_after_prepend, older_after_refetch, viewer_image_size,
     };
+
+    #[test]
+    fn activity_that_repeats_availability_is_not_shown_twice() {
+        assert_eq!(activity_text("Available", "Available"), None);
+        assert_eq!(activity_text("Away", "Away"), None);
+    }
+
+    #[test]
+    fn activity_that_adds_detail_is_shown() {
+        assert_eq!(
+            activity_text("InAMeeting", "Busy").as_deref(),
+            Some("in a meeting")
+        );
+        assert_eq!(activity_text("OffWork", "Away").as_deref(), Some("offwork"));
+    }
 
     fn at(mut m: Message, seconds_ago: i64) -> Message {
         m.sent_at = Some(chrono::Utc::now() - chrono::Duration::seconds(seconds_ago));

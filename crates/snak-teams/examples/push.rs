@@ -57,6 +57,10 @@ async fn main() {
             // Names and presence words identify people; the kind is enough.
             Event::Typing { stopped, .. } => println!("{elapsed:?}: typing stopped={stopped}"),
             Event::PresenceChanged { .. } => println!("{elapsed:?}: presence changed"),
+            Event::IncomingCall { group, .. } => {
+                println!("{elapsed:?}: incoming call group={group}")
+            }
+            Event::CallStopped(_) => println!("{elapsed:?}: call stopped ringing"),
         }
         total += 1;
     }

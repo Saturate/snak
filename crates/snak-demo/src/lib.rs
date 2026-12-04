@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use snak_chat::{
-    Body, BoxFuture, ChatBackend, ChatError, Connector, Conversation, ConversationId,
+    Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, LoginPrompt, Me, Message, MessageId, MessagesPage,
     Profile, Reaction,
 };
@@ -18,6 +18,9 @@ const ME_ID: &str = "me";
 const BOARD_URL: &str = "demo:board";
 const BOARD: &[u8] = include_bytes!("../assets/board.jpg");
 const ACTIVITY_EVERY: Duration = Duration::from_secs(40);
+const SNAK_DEMO_CALL: &str = "SNAK_DEMO_CALL";
+const DEMO_CALL_AFTER: Duration = Duration::from_secs(5);
+const DEMO_RING_FOR: Duration = Duration::from_secs(30);
 /// The demo pages like a real service, so scrolling up has history to load.
 const PAGE: usize = 20;
 
@@ -278,6 +281,9 @@ impl ChatBackend for DemoBackend {
             if tx.send(Event::Connected).await.is_err() {
                 return;
             }
+            if let Some(after) = demo_call_after() {
+                tokio::spawn(ring_once(tx.clone(), after));
+            }
             // A still workspace for screenshots: nothing arrives mid-capture.
             // Waiting forever with `tx` in scope keeps the stream open, so the
             // app still reads as live.
@@ -300,6 +306,32 @@ impl ChatBackend for DemoBackend {
             }
         });
         rx
+    }
+}
+
+/// `SNAK_DEMO_CALL=<seconds>` rings once that long after connecting
+/// (5 when the value isn't a number), for building the call UI offline.
+fn demo_call_after() -> Option<Duration> {
+    let value = std::env::var(SNAK_DEMO_CALL).ok()?;
+    Some(
+        value
+            .trim()
+            .parse()
+            .map_or(DEMO_CALL_AFTER, Duration::from_secs),
+    )
+}
+
+async fn ring_once(tx: mpsc::Sender<Event>, after: Duration) {
+    tokio::time::sleep(after).await;
+    let call = CallId("demo-call".into());
+    let ringing = Event::IncomingCall {
+        call: call.clone(),
+        caller: "Maja Holm".into(),
+        group: false,
+    };
+    if tx.send(ringing).await.is_ok() {
+        tokio::time::sleep(DEMO_RING_FOR).await;
+        tx.send(Event::CallStopped(call)).await.ok();
     }
 }
 

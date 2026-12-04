@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use snak_chat::{
-    Body, BoxFuture, ChatBackend, ChatError, Connector, Conversation, ConversationId,
+    Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Message,
     MessageId, MessagesPage, Profile, Reaction, SearchResult,
 };
@@ -572,6 +572,15 @@ fn translate(event: PushEvent, names: &HashMap<String, String>, me_id: &str) -> 
                 last_online: p.last_active_time.clone(),
             })
             .collect(),
+        PushEvent::IncomingCall(call) => vec![Event::IncomingCall {
+            caller: name(&call.caller_mri)
+                .cloned()
+                .or(call.caller_name)
+                .unwrap_or_default(),
+            call: CallId(call.call_id),
+            group: call.group,
+        }],
+        PushEvent::CallStopped { call_id, .. } => vec![Event::CallStopped(CallId(call_id))],
     }
 }
 

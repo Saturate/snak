@@ -9,6 +9,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Gate before saying "done" (CI's lint job runs it with `--no-test`; there the changeset steps skip and `changeset-check.yml` covers them) | `scripts/check.sh` (`--no-test` to skip tests) |
 | Run against the demo workspace, no account | `cargo run -p snak-app -- --demo` |
 | Still demo, opened on a conversation, fixed size | `SNAK_DEMO_STILL=1 SNAK_OPEN=eng-backend SNAK_WINDOW_SIZE=1024x704 cargo run -p snak-app -- --demo` |
+| Demo that rings, for call UI work | `SNAK_DEMO_CALL=5 cargo run -p snak-app -- --demo`: Maja calls 5 s after start and stops ringing 30 s later |
 | Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas` |
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |

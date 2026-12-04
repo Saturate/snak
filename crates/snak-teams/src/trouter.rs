@@ -59,6 +59,7 @@ const CALL_REGISTRATION: (&str, &str, &str) = (
 );
 const SNAK_CALL_PUSH: &str = "SNAK_CALL_PUSH";
 const SNAK_CALL_DUMP: &str = "SNAK_CALL_DUMP";
+const MESSAGE_LOSS: &str = "trouter.message_loss";
 const CONTENT_ENCODING: &str = "x-microsoft-skype-content-encoding";
 const CALL_BODY_LIMIT: u64 = 4 * 1024 * 1024;
 const EVT_INCOMING_CALL: i64 = 107;
@@ -121,6 +122,9 @@ pub enum PushEvent {
     Presence(Vec<Presence>),
     /// Someone is calling. Only with `SNAK_CALL_PUSH` set.
     IncomingCall(IncomingCall),
+    /// Trouter dropped pushes for this endpoint (`trouter.message_loss`);
+    /// anything that happened in the gap was missed.
+    MissedPushes,
     /// The call with this id stopped ringing here.
     CallStopped {
         call_id: String,
@@ -789,11 +793,12 @@ fn handle_frame(text: &str) -> Handled {
         Frame::Event { ack_id, data } => {
             // Events Trouter itself sends (`trouter.connected` and friends);
             // the name is all we log, acked or not.
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                let name = serde_json::from_str::<Value>(data)
-                    .ok()
-                    .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
-                tracing::debug!(event = label(name.as_deref()), "trouter event frame");
+            let name = serde_json::from_str::<Value>(data)
+                .ok()
+                .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string));
+            tracing::debug!(event = label(name.as_deref()), "trouter event frame");
+            if name.as_deref() == Some(MESSAGE_LOSS) {
+                handled.events.push(PushEvent::MissedPushes);
             }
             // Unacked events are redelivered and hold back later ones (per ost).
             if let Some(id) = ack_id {
@@ -1266,6 +1271,18 @@ mod tests {
     fn answers_heartbeats_and_acks_events() {
         assert_eq!(handle_frame("2::").replies, ["2::"]);
         assert_eq!(handle_frame(r#"5:7+::{"name":"x"}"#).replies, ["6:7::"]);
+    }
+
+    #[test]
+    fn message_loss_is_acked_and_reported_as_missed_pushes() {
+        let handled = handle_frame(r#"5:4+::{"name":"trouter.message_loss","args":[]}"#);
+        assert_eq!(handled.replies, ["6:4::"]);
+        assert!(matches!(handled.events[..], [PushEvent::MissedPushes]));
+        assert!(
+            handle_frame(r#"5:5+::{"name":"trouter.connected"}"#)
+                .events
+                .is_empty()
+        );
         assert!(handle_frame(r#"5:::{"name":"x"}"#).replies.is_empty());
         assert!(handle_frame("1::").replies.is_empty());
     }

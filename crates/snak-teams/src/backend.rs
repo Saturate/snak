@@ -620,6 +620,7 @@ fn translate(event: PushEvent, names: &HashMap<String, String>, me_id: &str) -> 
             group: call.group,
         }],
         PushEvent::CallStopped { call_id, .. } => vec![Event::CallStopped(CallId(call_id))],
+        PushEvent::MissedPushes => vec![Event::MissedUpdates],
     }
 }
 

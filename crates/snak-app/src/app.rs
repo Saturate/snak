@@ -44,6 +44,9 @@ const TYPING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 /// A stop push can be lost to a reconnect, so a ring also ends on its own.
 const RING_TIMEOUT: Duration = Duration::from_secs(60);
 const CALL_TAG: &str = "call:";
+/// `trouter.message_loss` comes in bursts (5 within 20 s after a connect);
+/// one refetch covers all that arrive within this window.
+const RESYNC_DELAY: Duration = Duration::from_secs(3);
 const ANSWER_ACTION: &str = "answer";
 const DISMISS_ACTION: &str = "dismiss";
 /// Teams can redeliver an invite after its ring ended; these never ring again.
@@ -211,6 +214,7 @@ pub struct Snak {
     error: Option<SharedString>,
     live: bool,
     ringing: Option<Ringing>,
+    resync_pending: bool,
     ended_calls: VecDeque<CallId>,
     /// Bumped whenever a session ends. Detached requests (send, mark read)
     /// outlive `end_session`, so they check it before reporting back: an old
@@ -383,6 +387,7 @@ impl Snak {
             error: None,
             live: false,
             ringing: None,
+            resync_pending: false,
             ended_calls: VecDeque::new(),
             session: 0,
             drafts_cleared: 0,
@@ -665,6 +670,25 @@ impl Snak {
         crate::new_message::NewMessageDialog::open(backend, cx.weak_entity(), window, cx);
     }
 
+    fn resync_soon(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.resync_pending, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESYNC_DELAY).await;
+            this.update(cx, |this, cx| {
+                this.resync_pending = false;
+                tracing::info!("refetching after missed pushes");
+                this.load_conversations(cx);
+                if !this.showing_unreads && !this.showing_threads && !this.showing_timeline {
+                    this.load_conversation(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn ring(&mut self, call: CallId, caller: String, group: bool, cx: &mut Context<Self>) {
         let rang = self.ringing.as_ref().is_some_and(|r| r.call == call)
             || self.ended_calls.contains(&call);
@@ -932,6 +956,7 @@ impl Snak {
                     self.load_conversation(cx);
                 }
             }
+            Event::MissedUpdates => self.resync_soon(cx),
             Event::Reconnecting => {
                 tracing::info!("push down, falling back to polling");
                 self.live = false;

@@ -6371,6 +6371,11 @@ dependencies = [
 [[package]]
 name = "snak-calls"
 version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+]
 
 [[package]]
 name = "snak-chat"

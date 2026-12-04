@@ -1,0 +1,13 @@
+[package]
+name = "snak-calls"
+description = "Media for calls: SDP, RTP, SRTP, ICE and devices. Knows nothing about Teams."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -6369,6 +6369,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "snak-calls"
+version = "0.2.0"
+
+[[package]]
 name = "snak-chat"
 version = "0.2.0"
 dependencies = [
@@ -6416,6 +6420,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "snak-calls",
  "snak-chat",
  "thiserror 2.0.21",
  "tokio",

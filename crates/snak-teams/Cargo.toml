@@ -7,7 +7,9 @@ publish = false
 license = "MPL-2.0"
 
 [dependencies]
+base64 = "0.22"
 chrono = "0.4"
+flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 html-escape = "0.2"
 keyring = "4"

@@ -12,7 +12,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas` |
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |
-| Log incoming-call push shapes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_LOG=snak_teams=debug`; grep the log for `call push` |
+| Capture incoming-call pushes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_CALL_DUMP=<abs dir> SNAK_LOG=snak_teams=debug`; shapes go to the log as `call push`, full bodies to owner-only files in the dir, never into the repo |
 | MCP server over the user's Teams session | `snak --stdio` (`crates/snak-mcp`) |
 | Changeset | `changesetter add --package default --bump patch\|minor -m "..."`; `--no-bump` for CI, tooling and docs |
 

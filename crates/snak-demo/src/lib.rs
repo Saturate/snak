@@ -274,6 +274,10 @@ impl ChatBackend for DemoBackend {
         (!thread.conversation.is_channel()).then(|| "https://example.com/demo-call".to_string())
     }
 
+    fn answer_url(&self, _call: &CallId) -> Option<String> {
+        Some("https://example.com/demo-call".into())
+    }
+
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(16);
         let weak = Arc::downgrade(&self);

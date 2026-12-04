@@ -263,6 +263,12 @@ pub trait ChatBackend: Send + Sync {
     /// Link that hands a call for this conversation to another app, if any.
     fn call_url(&self, id: &ConversationId) -> Option<String>;
 
+    /// Link that opens the app where an incoming call can be answered,
+    /// while Snak can't answer calls itself.
+    fn answer_url(&self, _call: &CallId) -> Option<String> {
+        None
+    }
+
     /// A person's own details. The key is a conversation id, a member id or
     /// whatever the backend's mention links carry; backends that know no
     /// people of their own return `None`.

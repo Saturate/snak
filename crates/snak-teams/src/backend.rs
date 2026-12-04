@@ -426,6 +426,10 @@ impl ChatBackend for TeamsBackend {
         (!users.is_empty()).then(|| format!("msteams:/l/call/0/0?users={}", users.join(",")))
     }
 
+    fn answer_url(&self, _call: &CallId) -> Option<String> {
+        Some(TEAMS_WEB.into())
+    }
+
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(64);
         let client = self.client.clone();
@@ -500,6 +504,9 @@ fn is_object_id(id: &str) -> bool {
             .iter()
             .all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
 }
+
+/// Teams answers in the web app or, where installed, hands off to the desktop app.
+const TEAMS_WEB: &str = "https://teams.microsoft.com/";
 
 fn translate(event: PushEvent, names: &HashMap<String, String>, me_id: &str) -> Vec<Event> {
     // Channel replies arrive addressed as `<channel>;messageid=<root>`.

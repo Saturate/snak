@@ -52,6 +52,7 @@ It creates a self-signed "Snak Development" code-signing identity, and `cargo ru
 | `crates/snak-app` | GPUI Kit desktop app; depends only on `snak-chat` (plus `main.rs` choosing a backend) | GPL-3.0-or-later |
 | `crates/snak-teams` | Teams backend: login, internal API client, Trouter push | MPL-2.0 (derived from Squads) |
 | `crates/snak-demo` | In-memory demo workspace for UI work without an account | GPL-3.0-or-later |
+| `crates/snak-mcp` | `snak --stdio`: an MCP server over the app's stored Teams session | GPL-3.0-or-later |
 | `tools/make-icon` | Renders the app icon; dev tool, not shipped | GPL-3.0-or-later |
 
 Settings live in `~/Library/Application Support/dev.snak.app/settings.json`; sidebar layout (stars, sections, hidden, muted, collapsed) in `prefs-<backend>.json` next to it.
@@ -72,9 +73,7 @@ Settings live in `~/Library/Application Support/dev.snak.app/settings.json`; sid
 ## Checks
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+scripts/check.sh   # fmt, clippy, tests, crate boundaries, changesets
 ```
 
 ## Credits

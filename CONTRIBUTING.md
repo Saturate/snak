@@ -1,9 +1,10 @@
 # Contributing
 
 1. Fork and branch from `main`.
-2. `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. Add a changeset (see below)
+2. `scripts/check.sh`: format, clippy, tests, crate boundaries and changesets, the same gate CI runs
+3. Add a changeset (see below)
+
+Using a coding agent? It reads `AGENTS.md`, which holds the same rules plus the ones agents get wrong.
 
 You can work on the UI without a Teams account: `cargo run -p snak-app -- --demo` uses an in-memory workspace. Keep Teams-specific code in `crates/snak-teams`; the app only talks to the `snak-chat` traits.
 

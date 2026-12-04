@@ -2,15 +2,16 @@
 # Captures the README screenshot from the demo workspace: no account, no real
 # messages. Builds Snak.app, opens it on a still demo (no scripted activity) at a
 # fixed size on #backend, captures the window with its shadow and quits it.
-# Usage: scripts/screenshot.sh [conversation id] [WxH]
+# Usage: scripts/screenshot.sh [conversation id] [WxH] [output png]
 #   scripts/screenshot.sh                  # eng-backend at 1024x704
 #   scripts/screenshot.sh dm-maja 1280x820
+#   scripts/screenshot.sh eng-backend 1024x704 /tmp/after.png   # for a review, not the README
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 conversation="${1:-eng-backend}"
 window_size="${2:-1024x704}"
-out=docs/screenshot.png
+out="${3:-docs/screenshot.png}"
 
 ./scripts/bundle.sh >/dev/null
 # Other demo instances may be running; only the one started here is ours.
@@ -60,7 +61,7 @@ swift scripts/window.swift park "$((x - 40))" "$((y + 200))"
 # Long enough to sign in, load the channel and lay out its messages.
 sleep 3
 
-mkdir -p docs
+mkdir -p "$(dirname "$out")"
 screencapture -x -l"$id" "$out"
 # Retina captures of big windows get large; shrink those, never enlarge.
 width=$(sips -g pixelWidth "$out" | awk '/pixelWidth/ {print $2}')

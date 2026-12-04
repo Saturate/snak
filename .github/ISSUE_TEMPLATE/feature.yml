@@ -1,0 +1,21 @@
+name: Feature
+description: Something Snak should do
+labels: [feature]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What it should do
+      description: Describe the behaviour itself, not "like Slack does". Keys, where it shows, what happens on click.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What you can't do today, or what is slow.
+  - type: input
+    id: made-by
+    attributes:
+      label: Made by
+      description: Leave empty if you wrote this yourself. Agents write `<model> in <tool>, steered by a person | on its own`.

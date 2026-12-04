@@ -61,6 +61,9 @@ const SNAK_CALL_PUSH: &str = "SNAK_CALL_PUSH";
 const SNAK_CALL_DUMP: &str = "SNAK_CALL_DUMP";
 const CONTENT_ENCODING: &str = "x-microsoft-skype-content-encoding";
 const CALL_BODY_LIMIT: u64 = 4 * 1024 * 1024;
+const EVT_INCOMING_CALL: i64 = 107;
+const EVT_ANSWERED_ELSEWHERE: i64 = 115;
+const EVT_CALL_ENDED: i64 = 116;
 const REGISTRATION_TTL_SECS: u64 = 86_400;
 
 const EVENT_BUFFER: usize = 256;
@@ -116,6 +119,28 @@ pub enum PushEvent {
     ConversationUpdated { conversation_id: String },
     /// Presence for users subscribed through [`TeamsClient::subscribe_presence`].
     Presence(Vec<Presence>),
+    /// Someone is calling. Only with `SNAK_CALL_PUSH` set.
+    IncomingCall(IncomingCall),
+    /// The call with this id stopped ringing here.
+    CallStopped {
+        call_id: String,
+        reason: CallStopReason,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCall {
+    pub call_id: String,
+    /// e.g. `8:orgid:<object id>`.
+    pub caller_mri: String,
+    pub caller_name: Option<String>,
+    pub group: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStopReason {
+    AnsweredElsewhere,
+    Ended,
 }
 
 /// Identifies one live Trouter session, for subscribing to extra feeds.
@@ -804,6 +829,9 @@ fn handle_frame(text: &str) -> Handled {
                     .map_or_else(|| "undecodable".into(), call_push_shape);
                 tracing::debug!(%shape, "call push");
                 save_call_push(&request, decoded.as_ref());
+                handled
+                    .events
+                    .extend(decoded.as_ref().and_then(parse_call_push));
             } else if tracing::enabled!(tracing::Level::DEBUG) {
                 log_push_shape(body.unwrap_or(&request));
             }
@@ -895,6 +923,10 @@ fn call_push_body(request: &Value) -> Option<Value> {
     if !gzipped {
         return serde_json::from_str(raw).ok();
     }
+    gunzip_base64(raw)
+}
+
+fn gunzip_base64(raw: &str) -> Option<Value> {
     let compressed = BASE64_STANDARD.decode(raw).ok()?;
     let mut json = Vec::new();
     GzDecoder::new(compressed.as_slice())
@@ -902,6 +934,39 @@ fn call_push_body(request: &Value) -> Option<Value> {
         .read_to_end(&mut json)
         .ok()?;
     serde_json::from_slice(&json).ok()
+}
+
+/// Pushes to the `NextGenCalling` registration: `{evt, cp}`, where `cp` is
+/// base64 of gzip'd JSON and `evt` says what happened.
+fn parse_call_push(body: &Value) -> Option<PushEvent> {
+    let evt = body.get("evt")?.as_i64()?;
+    let payload = gunzip_base64(body.get("cp")?.as_str()?)?;
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+    let stopped = |reason| {
+        let call_id = text(payload.get("correlationId"))?;
+        Some(PushEvent::CallStopped { call_id, reason })
+    };
+    match evt {
+        EVT_INCOMING_CALL => {
+            let from = payload.pointer("/callNotification/from")?;
+            Some(PushEvent::IncomingCall(IncomingCall {
+                call_id: text(body.get("callId"))
+                    .or_else(|| text(payload.pointer("/debugContent/callId")))?,
+                caller_mri: text(from.get("id"))?,
+                caller_name: text(from.get("displayName")).filter(|name| !name.is_empty()),
+                group: payload
+                    .pointer("/conversationInvitation/isMultiParty")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }))
+        }
+        EVT_ANSWERED_ELSEWHERE => stopped(CallStopReason::AnsweredElsewhere),
+        EVT_CALL_ENDED => stopped(CallStopReason::Ended),
+        other => {
+            tracing::debug!(evt = other, "unknown call push evt");
+            None
+        }
+    }
 }
 
 fn call_dump_dir() -> Option<&'static Path> {
@@ -1397,6 +1462,58 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(value.to_string().as_bytes()).unwrap();
         BASE64_STANDARD.encode(encoder.finish().unwrap())
+    }
+
+    fn call_push(evt: i64, top: Value, payload: &Value) -> Value {
+        let mut body = top;
+        body["evt"] = json!(evt);
+        body["cp"] = json!(gzip_base64(payload));
+        body
+    }
+
+    #[test]
+    fn an_incoming_call_push_names_the_call_and_caller() {
+        let payload = json!({
+            "callNotification": { "from": { "id": "8:orgid:caller", "displayName": "Caller" } },
+            "conversationInvitation": { "isMultiParty": false },
+            "debugContent": { "callId": "call-1" },
+        });
+        let body = call_push(107, json!({ "callId": "call-1" }), &payload);
+        let Some(PushEvent::IncomingCall(call)) = parse_call_push(&body) else {
+            panic!("not an incoming call");
+        };
+        assert_eq!(
+            call,
+            IncomingCall {
+                call_id: "call-1".into(),
+                caller_mri: "8:orgid:caller".into(),
+                caller_name: Some("Caller".into()),
+                group: false,
+            }
+        );
+    }
+
+    #[test]
+    fn answered_elsewhere_and_ended_pushes_stop_the_call_by_correlation_id() {
+        let payload = json!({ "correlationId": "call-1", "participants": [] });
+        for (evt, reason) in [
+            (115, CallStopReason::AnsweredElsewhere),
+            (116, CallStopReason::Ended),
+        ] {
+            let event = parse_call_push(&call_push(evt, json!({}), &payload));
+            assert!(
+                matches!(event, Some(PushEvent::CallStopped { ref call_id, reason: r }) if call_id == "call-1" && r == reason),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_or_broken_call_pushes_are_ignored() {
+        let payload = json!({ "correlationId": "call-1" });
+        assert!(parse_call_push(&call_push(999, json!({}), &payload)).is_none());
+        assert!(parse_call_push(&json!({ "evt": 107, "cp": "not gzip" })).is_none());
+        assert!(parse_call_push(&json!({ "cp": gzip_base64(&payload) })).is_none());
     }
 
     #[test]

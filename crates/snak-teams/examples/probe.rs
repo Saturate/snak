@@ -156,6 +156,8 @@ async fn main() {
                     println!("push: typing (named: {})", !user.is_empty())
                 }
                 Some(Event::PresenceChanged { presence, .. }) => println!("push: presence {presence}"),
+                Some(Event::IncomingCall { group, .. }) => println!("push: incoming call group={group}"),
+                Some(Event::CallStopped(_)) => println!("push: call stopped ringing"),
                 None => break println!("push: channel closed"),
             },
         }

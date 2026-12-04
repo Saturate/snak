@@ -777,6 +777,9 @@ impl Snak {
                 cx.notify();
             }
             Event::SessionExpired => self.session_expired(cx),
+            // TODO(#58): ring UI.
+            Event::IncomingCall { group, .. } => tracing::info!(group, "incoming call"),
+            Event::CallStopped(_) => tracing::info!("call stopped ringing"),
         }
     }
 

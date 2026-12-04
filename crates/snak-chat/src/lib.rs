@@ -26,6 +26,10 @@ pub struct ConversationId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MessageId(pub String);
 
+/// One call, as the backend names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallId(pub String);
+
 /// What channels belong to: a Teams team, a Slack workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Group {
@@ -212,6 +216,15 @@ pub enum Event {
         activity: Option<String>,
         last_online: Option<String>,
     },
+    /// Someone is calling. `caller` is a display name, empty when unknown;
+    /// `group` when it's a group call rather than one person.
+    IncomingCall {
+        call: CallId,
+        caller: String,
+        group: bool,
+    },
+    /// The call stopped ringing: answered on another device, or ended.
+    CallStopped(CallId),
 }
 
 /// A signed-in chat service.

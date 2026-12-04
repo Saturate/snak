@@ -16,3 +16,6 @@ serde_json = "1"
 snak-chat = { path = "../snak-chat" }
 snak-teams = { path = "../snak-teams" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

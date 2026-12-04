@@ -29,3 +29,6 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

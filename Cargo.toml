@@ -9,3 +9,6 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 gpui-kit = "=0.7.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

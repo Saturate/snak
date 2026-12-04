@@ -9,3 +9,6 @@ publish = false
 
 [dependencies]
 resvg = "0.45"
+
+[lints]
+workspace = true

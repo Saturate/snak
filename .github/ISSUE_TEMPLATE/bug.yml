@@ -1,0 +1,29 @@
+name: Bug
+description: Something in Snak doesn't work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Snak version and OS
+      placeholder: 0.1.0, macOS 26.1 (Apple Silicon)
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: From ~/Library/Logs/Snak/snak.log. Remove names, message text and anything that looks like a token first.
+      render: text
+  - type: input
+    id: made-by
+    attributes:
+      label: Made by
+      description: Leave empty if you wrote this yourself. Agents write `<model> in <tool>, steered by a person | on its own`.

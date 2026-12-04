@@ -7,6 +7,10 @@
 #   scripts/screenshot.sh dm-maja 1280x820
 #   scripts/screenshot.sh eng-backend 1024x704 /tmp/after.png   # for a review, not the README
 set -euo pipefail
+if [ -n "${3:-}" ]; then
+  mkdir -p "$(dirname "$3")"
+  set -- "$1" "$2" "$(cd "$(dirname "$3")" && pwd)/$(basename "$3")"
+fi
 cd "$(dirname "$0")/.."
 
 conversation="${1:-eng-backend}"

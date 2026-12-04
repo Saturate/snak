@@ -9,13 +9,13 @@ The agent that built a view is a poor judge of how it looks: it sees what it mea
 
 ## Steps
 
-1. **Write the goal before taking any screenshot.** Two to five sentences: which conversation, what should be visible, what must not change. Save it as `review/goal.md` in the scratchpad or a temp dir, never in the repo.
+1. **Write the goal before taking any screenshot.** Two to five sentences: which conversation, what should be visible, what must not change. Make a temp dir for the review (`dir=$(mktemp -d)`) and save the goal there as `goal.md`, never in the repo.
 2. **Take the screenshots** from the demo, never a real account:
 
    ```sh
    git worktree add "$dir/base" origin/main
    (cd "$dir/base" && scripts/screenshot.sh eng-backend 1024x704) && cp "$dir/base/docs/screenshot.png" "$dir/before.png"
-   git worktree remove "$dir/base"
+   git worktree remove --force "$dir/base"
    scripts/screenshot.sh eng-backend 1024x704 "$dir/after.png"
    ```
 

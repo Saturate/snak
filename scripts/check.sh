@@ -13,6 +13,7 @@ for arg in "$@"; do
 done
 
 failed=()
+SKIPPED=99
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
@@ -20,8 +21,12 @@ step() {
   local name=$1
   shift
   local start=$SECONDS
-  if "$@" >"$log" 2>&1; then
+  local rc=0
+  "$@" >"$log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
     printf 'PASS  %-12s %3ss\n' "$name" "$((SECONDS - start))"
+  elif [ "$rc" -eq "$SKIPPED" ]; then
+    printf 'SKIP  %-12s %s\n' "$name" "$(tail -n 1 "$log")"
   else
     printf 'FAIL  %-12s %3ss\n' "$name" "$((SECONDS - start))"
     tail -n 30 "$log" | sed 's/^/      /'
@@ -31,9 +36,10 @@ step() {
 
 layering() {
   local deps bad=0
+  command -v jq >/dev/null || { echo "jq is not installed"; return 1; }
   deps=$(cargo metadata --no-deps --format-version 1 | jq -r '
     .packages[] | .name as $crate
-    | .dependencies[] | select(.path != null or (.name | test("^gpui"))) | "\($crate) \(.name)"')
+    | .dependencies[] | select(.path != null or (.name | test("^gpui"))) | "\($crate) \(.name)"') || return 1
   while read -r crate dep; do
     case "$crate:$dep" in
       snak-teams:snak-chat | snak-demo:snak-chat | snak-mcp:snak-chat | snak-mcp:snak-teams) ;;
@@ -53,7 +59,7 @@ layering() {
 
 changeset() {
   local base
-  base=$(git merge-base HEAD origin/main 2>/dev/null) || { echo "no origin/main to compare with"; return 0; }
+  base=$(git merge-base HEAD origin/main 2>/dev/null) || { echo "no origin/main to compare with"; return "$SKIPPED"; }
   [ "$(git rev-parse HEAD)" = "$base" ] && return 0
   if git diff --name-only --diff-filter=A "$base" -- .changeset | grep -q '\.md$'; then
     return 0
@@ -71,7 +77,11 @@ step clippy cargo clippy --workspace --all-targets -- -D warnings
 $run_tests && step test cargo test --workspace
 step layering layering
 step changeset changeset
-command -v changesetter >/dev/null && step changesets changesetter status
+if command -v changesetter >/dev/null; then
+  step changesets changesetter status
+else
+  printf 'SKIP  %-12s %s\n' changesets "changesetter is not installed"
+fi
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "failed: ${failed[*]}"

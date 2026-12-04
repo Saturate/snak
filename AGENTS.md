@@ -6,7 +6,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 
 | What | Command |
 |---|---|
-| Gate before saying "done" (CI runs the same) | `scripts/check.sh` (`--no-test` to skip tests) |
+| Gate before saying "done" (CI's lint job runs it with `--no-test`; there the changeset steps skip and `changeset-check.yml` covers them) | `scripts/check.sh` (`--no-test` to skip tests) |
 | Run against the demo workspace, no account | `cargo run -p snak-app -- --demo` |
 | Still demo, opened on a conversation, fixed size | `SNAK_DEMO_STILL=1 SNAK_OPEN=eng-backend SNAK_WINDOW_SIZE=1024x704 cargo run -p snak-app -- --demo` |
 | Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas` |
@@ -15,14 +15,14 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | MCP server over the user's Teams session | `snak --stdio` (`crates/snak-mcp`) |
 | Changeset | `changesetter add --package default --bump patch\|minor -m "..."`; `--no-bump` for CI, tooling and docs |
 
-The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`, `images`) talk to a real Teams account. Never run them unless the user asks.
+The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`, `images`, `shape`) talk to a real Teams account. Never run them unless the user asks.
 
 ## Architecture rules
 
 `scripts/check.sh` enforces 1 to 3.
 
 1. `snak-chat` holds the backend-neutral model and the `ChatBackend` / `Connector` traits, and depends on no other crate here.
-2. `snak-teams` and `snak-demo` depend only on `snak-chat`. Only `snak-app` uses GPUI.
+2. `snak-teams` and `snak-demo` depend only on `snak-chat`. Only `snak-app` depends on GPUI directly.
 3. Inside `snak-app`, only `main.rs` names a backend crate. Everything else goes through the `snak-chat` traits.
 4. New `ChatBackend` methods get a default body, so `snak-demo` keeps compiling and the demo stays usable for UI work.
 5. `unsafe` is a compile error (`[workspace.lints]`). Ask before changing that.

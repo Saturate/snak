@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,8 +25,9 @@ use gpui_kit::*;
 
 use crate::code_blocks;
 use snak_chat::{
-    Body, ChatBackend, ChatError, Connector, Conversation, ConversationId, ConversationKind, Event,
-    Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId, MessagesPage, Profile,
+    Body, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
+    ConversationKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId,
+    MessagesPage, Profile,
 };
 
 use crate::prefs::{Placement, Prefs, group_key, team_key};
@@ -40,6 +41,13 @@ use crate::*;
 /// How long a typing indicator lives without a fresh "typing" from Teams,
 /// which repeats it every few seconds while someone types (Squads uses 4).
 const TYPING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+/// A stop push can be lost to a reconnect, so a ring also ends on its own.
+const RING_TIMEOUT: Duration = Duration::from_secs(60);
+const CALL_TAG: &str = "call:";
+const ANSWER_ACTION: &str = "answer";
+const DISMISS_ACTION: &str = "dismiss";
+/// Teams can redeliver an invite after its ring ended; these never ring again.
+const ENDED_CALLS_KEPT: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_SIDEBAR_WIDTH: f32 = 272.;
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
@@ -174,6 +182,27 @@ enum Screen {
     Main,
 }
 
+struct Ringing {
+    call: CallId,
+    caller: String,
+    group: bool,
+}
+
+impl Ringing {
+    fn tag(&self) -> SharedString {
+        format!("{CALL_TAG}{}", self.call.0).into()
+    }
+
+    fn title(&self) -> String {
+        match (self.caller.is_empty(), self.group) {
+            (true, false) => "Incoming call".into(),
+            (true, true) => "Incoming group call".into(),
+            (false, false) => format!("{} is calling", self.caller),
+            (false, true) => format!("{} is calling you into a group call", self.caller),
+        }
+    }
+}
+
 pub struct Snak {
     focus: FocusHandle,
     connector: Arc<dyn Connector>,
@@ -181,6 +210,8 @@ pub struct Snak {
     screen: Screen,
     error: Option<SharedString>,
     live: bool,
+    ringing: Option<Ringing>,
+    ended_calls: VecDeque<CallId>,
     /// Bumped whenever a session ends. Detached requests (send, mark read)
     /// outlive `end_session`, so they check it before reporting back: an old
     /// session's "expired" must not sign the next one out.
@@ -351,6 +382,8 @@ impl Snak {
             screen: Screen::Starting,
             error: None,
             live: false,
+            ringing: None,
+            ended_calls: VecDeque::new(),
             session: 0,
             drafts_cleared: 0,
             conversations: Vec::new(),
@@ -547,6 +580,7 @@ impl Snak {
         // Returns at once; any slow cleanup (1Password, Touch ID) happens in
         // the background, and the sign-out already counts from here.
         self.connector.sign_out();
+        self.stop_ringing(cx);
         self.backend = None;
         self.events_task = None;
         self.poll_task = None;
@@ -624,9 +658,129 @@ impl Snak {
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
+    fn ring(&mut self, call: CallId, caller: String, group: bool, cx: &mut Context<Self>) {
+        let rang = self.ringing.as_ref().is_some_and(|r| r.call == call)
+            || self.ended_calls.contains(&call);
+        if rang {
+            return;
+        }
+        self.stop_ringing(cx);
+        let ringing = Ringing {
+            call: call.clone(),
+            caller,
+            group,
+        };
+        cx.show_system_notification(SystemNotification {
+            tag: ringing.tag(),
+            title: ringing.title().into(),
+            body: "Answer it in Teams".into(),
+            actions: vec![
+                SystemNotificationAction {
+                    id: ANSWER_ACTION.into(),
+                    label: "Open Teams".into(),
+                },
+                SystemNotificationAction {
+                    id: DISMISS_ACTION.into(),
+                    label: "Dismiss".into(),
+                },
+            ],
+        });
+        self.ringing = Some(ringing);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RING_TIMEOUT).await;
+            this.update(cx, |this, cx| {
+                if this.ringing.as_ref().is_some_and(|r| r.call == call) {
+                    this.stop_ringing(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn stop_ringing(&mut self, cx: &mut Context<Self>) {
+        if let Some(ringing) = self.ringing.take() {
+            cx.dismiss_system_notification(&ringing.tag());
+            if self.ended_calls.len() == ENDED_CALLS_KEPT {
+                self.ended_calls.pop_front();
+            }
+            self.ended_calls.push_back(ringing.call);
+            cx.notify();
+        }
+    }
+
+    fn answer_call(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .ringing
+            .as_ref()
+            .zip(self.backend.as_ref())
+            .and_then(|(ringing, backend)| backend.answer_url(&ringing.call));
+        if let Some(url) = url {
+            cx.open_url(&url);
+        }
+        self.stop_ringing(cx);
+    }
+
+    fn render_ringing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let ringing = self.ringing.as_ref()?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .id("ringing")
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .bg(theme.success.opacity(0.16))
+                .border_b_1()
+                .border_color(theme.success.opacity(0.5))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Phone)
+                        .small()
+                        .text_color(theme.success),
+                )
+                .child(div().flex_1().truncate().child(ringing.title()))
+                .child(
+                    Button::new("ringing-answer")
+                        .small()
+                        .primary()
+                        .label("Open Teams")
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_call(cx))),
+                )
+                .child(
+                    Button::new("ringing-dismiss")
+                        .small()
+                        .outline()
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_ringing(cx))),
+                ),
+        )
+    }
+
     fn setup_notifications(weak: WeakEntity<Self>, cx: &mut App) {
         cx.on_system_notification_response(move |response, cx| {
             let tag = response.tag.to_string();
+            if tag.starts_with(CALL_TAG) {
+                let action = response.action_id.as_deref();
+                // The body brings Snak and its banner forward; only the button opens Teams.
+                if action != Some(DISMISS_ACTION) {
+                    cx.activate(true);
+                }
+                weak.update(cx, |this, cx| {
+                    if !this.ringing.as_ref().is_some_and(|r| r.tag() == tag) {
+                        return;
+                    }
+                    match action {
+                        Some(DISMISS_ACTION) => this.stop_ringing(cx),
+                        Some(ANSWER_ACTION) => this.answer_call(cx),
+                        _ => {}
+                    }
+                })
+                .ok();
+                return;
+            }
             if let Some(id) = tag.strip_prefix("msg:") {
                 let id = ConversationId(id.to_string());
                 cx.activate(true);
@@ -777,9 +931,16 @@ impl Snak {
                 cx.notify();
             }
             Event::SessionExpired => self.session_expired(cx),
-            // TODO(#58): ring UI.
-            Event::IncomingCall { group, .. } => tracing::info!(group, "incoming call"),
-            Event::CallStopped(_) => tracing::info!("call stopped ringing"),
+            Event::IncomingCall {
+                call,
+                caller,
+                group,
+            } => self.ring(call, caller, group, cx),
+            Event::CallStopped(call) => {
+                if self.ringing.as_ref().is_some_and(|r| r.call == call) {
+                    self.stop_ringing(cx);
+                }
+            }
         }
     }
 
@@ -5050,6 +5211,7 @@ impl Render for Snak {
                     v_flex()
                         .size_full()
                         .child(self.render_title_bar(cx))
+                        .children(self.render_ringing(cx))
                         .child(
                             h_flex()
                                 .flex_1()
@@ -5090,10 +5252,29 @@ impl Render for Snak {
 mod tests {
     // Not a glob: gpui's `test` attribute macro would shadow the built-in one.
     use super::{
-        Body, ConversationId, ImageFormat, ImageRef, Message, MessageId, Pending, activity_text,
-        arrived, first_frame_png, image_format, image_size, join_drafts, keep_older_rows,
-        older_after_prepend, older_after_refetch, viewer_image_size,
+        Body, CallId, ConversationId, ImageFormat, ImageRef, Message, MessageId, Pending, Ringing,
+        activity_text, arrived, first_frame_png, image_format, image_size, join_drafts,
+        keep_older_rows, older_after_prepend, older_after_refetch, viewer_image_size,
     };
+
+    #[test]
+    fn ringing_title_names_the_caller_and_says_when_it_is_a_group_call() {
+        let title = |caller: &str, group| {
+            Ringing {
+                call: CallId("c".into()),
+                caller: caller.into(),
+                group,
+            }
+            .title()
+        };
+        assert_eq!(title("Maja Holm", false), "Maja Holm is calling");
+        assert_eq!(
+            title("Maja Holm", true),
+            "Maja Holm is calling you into a group call"
+        );
+        assert_eq!(title("", false), "Incoming call");
+        assert_eq!(title("", true), "Incoming group call");
+    }
 
     #[test]
     fn activity_that_repeats_availability_is_not_shown_twice() {

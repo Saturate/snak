@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.2.0 - 2026-12-04
+
+#### Images are cached on disk
+
+Images load from a disk cache across restarts instead of downloading again. The cache is trimmed to 200 MB at sign-in (#21).
+
+#### Desktop notifications for DMs and mentions
+
+New messages in direct and group chats show a desktop notification, and channel messages do when they @mention you. Muted conversations and the one you are looking at stay quiet. Clicking a notification opens the conversation (#13).
+
+#### Start a new direct message
+
+New message (⌘N, or "New message…" in the command palette) finds anyone in your directory by name or email and opens your chat with them, starting one if there is none yet.
+
+#### Message search and timeline
+
+⌘F searches your messages through Microsoft Graph and clicking a result opens the conversation (#9). ⌘⇧T opens a timeline that merges the 20 most recent conversations by time, grouped by day (#35).
+
+#### Edit your last message with Up
+
+Pressing Up in an empty composer, main or thread, opens the edit dialog for the last message you sent (#7).
+
+#### System events and cards in conversations
+
+Joins, leaves and topic changes show as event lines instead of being hidden, and more call events show (missed, ended). Messages with adaptive cards show a [Card] placeholder until cards render (#16).
+
+#### Missed messages show up after a push gap
+
+When Teams reports it dropped push notifications, Snak now refetches the conversation list and the open conversation, so messages from the gap show up instead of waiting for the next poll.
+
+#### Channel previews in All Unreads
+
+Channels show their last message as a preview in All Unreads once their messages have loaded (#17).
+
+#### Profile status no longer says "Available available"
+
+The profile panel only shows what someone is doing when it adds something to their status, like "Busy, in a meeting".
+
+#### Resizable sidebar and thread panel
+
+Drag the edge of the sidebar or the thread and profile panel to resize it. Widths are saved, so they stay the same after a restart (#10).
+
+#### Presence dots update again
+
+Teams started rejecting presence subscriptions without a correlation header, so presence dots never changed after sign-in. Snak now sends it.
+
+#### Clicking @mentions works
+
+Clicking an @mention in a message now reaches the mention handler (#26).
+
+#### Hover actions on messages
+
+Hovering a message shows a toolbar with copy, reply in thread (channels), and edit and delete for your own messages. Delete asks first (#12).
+
+#### Threads view and hidden chats
+
+A Threads entry in the sidebar lists the channel threads you posted in or replied to, newest activity first (#14). Chats you hid in Teams appear in a collapsible "Hidden chats" group at the bottom of the sidebar and in jump-to (#33).
+
 ## 0.1.0 - 2026-10-22
 
 #### First public release

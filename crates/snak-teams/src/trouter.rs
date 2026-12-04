@@ -153,10 +153,12 @@ impl TeamsClient {
             "subscriptionsToAdd": subscriptions,
             "subscriptionsToRemove": [],
         });
+        let correlation_id = random_uuid();
         let _: Value = self
             .call(scope::PRESENCE, &url, |http, token| {
                 http.post(&url)
                     .bearer_auth(token)
+                    .header("x-ms-correlation-id", &correlation_id)
                     .header("x-ms-client-user-agent", "Teams-V2-Web")
                     .header("x-ms-client-version", "1415/25040319109")
                     .header("x-ms-endpoint-id", &session.endpoint_id)

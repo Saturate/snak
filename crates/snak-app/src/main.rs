@@ -7,6 +7,7 @@ mod app;
 mod code_blocks;
 mod image_cache;
 mod log;
+mod new_message;
 mod palette;
 mod prefs;
 mod settings;
@@ -44,6 +45,7 @@ actions!(
         CycleTheme,
         SignOut,
         OpenLog,
+        NewDirectMessage,
     ]
 );
 
@@ -163,6 +165,7 @@ fn main() {
             }]);
             cx.bind_keys([
                 KeyBinding::new("cmd-k", JumpTo, None),
+                KeyBinding::new("cmd-n", NewDirectMessage, None),
                 KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("cmd-shift-p", CommandPalette, None),
                 KeyBinding::new("cmd-shift-a", ShowUnreads, None),

@@ -46,6 +46,11 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 
+[features]
+# Calls inside Snak (#28), see docs/decisions/0001-calls.md. Off by default
+# until answering a 1:1 audio call works (#66).
+calls = ["snak-teams/calls"]
+
 [dev-dependencies]
 serde_json = "1"
 

@@ -21,7 +21,7 @@ The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`
 
 ## Architecture rules
 
-`scripts/check.sh` enforces 1 to 3.
+`scripts/check.sh` enforces 1 to 3 and 7.
 
 1. `snak-chat` holds the backend-neutral model and the `ChatBackend` / `Connector` traits, and depends on no other crate here.
 2. `snak-teams` and `snak-demo` depend only on `snak-chat`. Only `snak-app` depends on GPUI directly.
@@ -29,6 +29,7 @@ The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`
 4. New `ChatBackend` methods get a default body, so `snak-demo` keeps compiling and the demo stays usable for UI work.
 5. `unsafe` is a compile error (`[workspace.lints]`). Ask before changing that.
 6. `snak-teams` is MPL-2.0 and derived from Squads. Code copied from Squads goes there and nowhere else.
+7. Calls: `snak-calls` holds the media and knows nothing about Teams; only `snak-teams` depends on it, behind the `calls` feature (`cargo run -p snak-app --features calls`). See `docs/decisions/0001-calls.md`.
 
 ## Security
 

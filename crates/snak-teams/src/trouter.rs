@@ -39,12 +39,19 @@ const TRUSTED_DOMAINS: [&str; 3] = ["microsoft.com", "skype.com", "skype.net"];
 
 // appId, templateKey, path under the session URL. The template decides the
 // payload shape; these versions are the ones whose shape Squads parses.
-// NextGenCalling (calls) is left out: Snak cannot answer a call, and a
-// registration would route invites to an endpoint that never responds.
 const REGISTRATIONS: [(&str, &str, &str); 2] = [
     ("TeamsCDLWebWorker", "TeamsCDLWebWorker_1.9", ""),
     ("SkypeSpacesWeb", "SkypeSpacesWeb_2.3", "SkypeSpacesWeb"),
 ];
+// Calls (#56). Opt-in only: Snak cannot answer a call yet, and registering
+// routes call invites to an endpoint that never responds. The values are
+// the ones ost registers.
+const CALL_REGISTRATION: (&str, &str, &str) = (
+    "NextGenCalling",
+    "DesktopNgc_2.5:SkypeNgc",
+    "NGCallManagerWin",
+);
+const SNAK_CALL_PUSH: &str = "SNAK_CALL_PUSH";
 const REGISTRATION_TTL_SECS: u64 = 86_400;
 
 const EVENT_BUFFER: usize = 256;
@@ -263,7 +270,7 @@ struct Link {
     // Kept across reconnects so each registration replaces the previous one
     // instead of piling up stale routes.
     endpoint_id: String,
-    registration_ids: [String; REGISTRATIONS.len()],
+    registration_ids: [String; REGISTRATIONS.len() + 1],
 }
 
 #[derive(Deserialize)]
@@ -285,7 +292,7 @@ impl Link {
             http,
             tls: tls_connector()?,
             endpoint_id: random_uuid(),
-            registration_ids: [random_uuid(), random_uuid()],
+            registration_ids: [random_uuid(), random_uuid(), random_uuid()],
         })
     }
 
@@ -461,8 +468,12 @@ impl Link {
 
     /// Tells the registrar which Trouter path should receive pushes for each app.
     async fn register(&self, skype: &str, surl: &str) -> Result<()> {
+        let calls = std::env::var_os(SNAK_CALL_PUSH).is_some();
+        let registrations = REGISTRATIONS
+            .iter()
+            .chain(calls.then_some(&CALL_REGISTRATION));
         for ((app_id, template_key, suffix), registration_id) in
-            REGISTRATIONS.iter().zip(&self.registration_ids)
+            registrations.zip(&self.registration_ids)
         {
             let path = if suffix.is_empty() {
                 surl.to_string()
@@ -773,7 +784,13 @@ fn handle_frame(text: &str) -> Handled {
                 handled.replies.push(format!("3:::{response}"));
             }
             let body = request.get("body");
-            if tracing::enabled!(tracing::Level::DEBUG) {
+            let to_calls = request
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| url.contains(CALL_REGISTRATION.2));
+            if to_calls {
+                tracing::debug!(shape = %call_push_shape(body.unwrap_or(&request)), "call push");
+            } else if tracing::enabled!(tracing::Level::DEBUG) {
                 log_push_shape(body.unwrap_or(&request));
             }
             if let Some(event) = body.and_then(parse_notification) {
@@ -842,6 +859,37 @@ fn log_push_shape(body: &Value) {
             }
         }
     }
+}
+
+/// Field names two levels deep, for learning the shape of call pushes (#56)
+/// without logging a value: `top{child,child},top`.
+fn call_push_shape(body: &Value) -> String {
+    let parsed;
+    let body = match body {
+        Value::String(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => {
+                parsed = value;
+                &parsed
+            }
+            Err(_) => return "not json".into(),
+        },
+        other => other,
+    };
+    let Some(object) = body.as_object() else {
+        return "non object".into();
+    };
+    field_names(object)
+        .split(',')
+        .map(|name| match object.get(name) {
+            Some(Value::Object(child)) => format!("{name}{{{}}}", field_names(child)),
+            Some(Value::Array(items)) => match items.first() {
+                Some(Value::Object(child)) => format!("{name}[{{{}}}]", field_names(child)),
+                _ => format!("{name}[]"),
+            },
+            _ => name.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Turns the relayed request body into an event. Squads sends it as a JSON
@@ -1233,6 +1281,39 @@ mod tests {
             format!("7:::{TOKEN} {BODY}"),
             format!("5:{TOKEN}+::{}", json!({ "name": BODY })),
         ]
+    }
+
+    #[test]
+    fn call_push_shape_names_nested_fields_not_values() {
+        let body = json!({
+            "callNotification": {
+                "from": "8:orgid:secret-caller",
+                "displayName": "Someone Private",
+                "links": { "acceptance": "https://example.invalid/accept" },
+            },
+            "participants": [{ "id": "8:orgid:x" }],
+            "time": "2026-01-01T10:00:00Z",
+        })
+        .to_string();
+        let shape = call_push_shape(&Value::String(body));
+        for part in [
+            "callNotification{",
+            "from",
+            "displayName",
+            "links",
+            "participants[{id}]",
+            "time",
+        ] {
+            assert!(shape.contains(part), "{shape}");
+        }
+        for secret in [
+            "secret-caller",
+            "Someone Private",
+            "example.invalid",
+            "2026",
+        ] {
+            assert!(!shape.contains(secret), "{shape}");
+        }
     }
 
     #[test]

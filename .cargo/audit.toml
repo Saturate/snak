@@ -1,0 +1,3 @@
+[advisories]
+# TODO(#51): client-side rmcp advisories; snak-mcp builds only the server and stdio transport.
+ignore = ["RUSTSEC-2026-0457", "RUSTSEC-2026-0462"]

@@ -728,7 +728,12 @@ const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(30);
 /// may have posted the message, and retrying it would post it twice.
 async fn send_throttled(build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
     for attempt in 0..THROTTLE_RETRIES {
-        let res = build().send().await?;
+        // Query strings carry what the user typed (people search), so a
+        // transport error's text keeps only the host and path.
+        let res = build()
+            .send()
+            .await
+            .map_err(|e| CoreError::Request(e.without_url()))?;
         if res.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Ok(res);
         }
@@ -743,7 +748,10 @@ async fn send_throttled(build: impl Fn() -> reqwest::RequestBuilder) -> Result<r
         );
         tokio::time::sleep(wait).await;
     }
-    Ok(build().send().await?)
+    build()
+        .send()
+        .await
+        .map_err(|e| CoreError::Request(e.without_url()))
 }
 
 /// Retry-After in its seconds form; the HTTP-date form falls back to backoff.

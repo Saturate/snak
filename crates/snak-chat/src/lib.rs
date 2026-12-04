@@ -178,6 +178,16 @@ pub struct Profile {
     pub dm: Option<ConversationId>,
 }
 
+/// Someone in the service's directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonMatch {
+    /// What [`ChatBackend::open_direct_chat`] takes.
+    pub id: String,
+    pub name: String,
+    /// Mail or job title, to tell people with the same name apart.
+    pub detail: Option<String>,
+}
+
 /// A new message worth notifying about.
 #[derive(Debug, Clone)]
 pub struct IncomingMessage {
@@ -262,6 +272,17 @@ pub trait ChatBackend: Send + Sync {
 
     /// Link that hands a call for this conversation to another app, if any.
     fn call_url(&self, id: &ConversationId) -> Option<String>;
+
+    /// People in the directory whose name or mail matches, never the user.
+    fn search_people<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The one-on-one chat with a [`PersonMatch::id`], created when there is
+    /// none yet. Creating sends nothing.
+    fn open_direct_chat<'a>(&'a self, _person: &'a str) -> BoxFuture<'a, ConversationId> {
+        Box::pin(async { Err(ChatError::Other("This service can't start chats".into())) })
+    }
 
     /// Link that opens the app where an incoming call can be answered,
     /// while Snak can't answer calls itself.

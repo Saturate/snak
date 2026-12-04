@@ -35,6 +35,11 @@ fn command(label: &str, keywords: &[&str], action: impl Action + Clone) -> (Comm
 fn commands() -> Vec<(CommandItem, Entry)> {
     vec![
         command("Jump to conversation", &["go", "switch", "search"], JumpTo),
+        command(
+            "New message…",
+            &["dm", "direct", "chat", "person", "start", "write"],
+            NewDirectMessage,
+        ),
         command("Show all unreads", &["inbox"], ShowUnreads),
         command("Next conversation", &["down"], NextConversation),
         command("Previous conversation", &["up"], PreviousConversation),

@@ -658,6 +658,13 @@ impl Snak {
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
+    fn new_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        crate::new_message::NewMessageDialog::open(backend, cx.weak_entity(), window, cx);
+    }
+
     fn ring(&mut self, call: CallId, caller: String, group: bool, cx: &mut Context<Self>) {
         let rang = self.ringing.as_ref().is_some_and(|r| r.call == call)
             || self.ended_calls.contains(&call);
@@ -966,7 +973,7 @@ impl Snak {
 
     // Sidebar
 
-    fn load_conversations(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_conversations(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -5121,6 +5128,9 @@ impl Render for Snak {
             )
             .on_action(
                 cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NewDirectMessage, window, cx| this.new_message(window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &ShowUnreads, window, cx| this.show_unreads(window, cx)),

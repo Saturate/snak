@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, LoginPrompt, Me, Message, MessageId, MessagesPage,
-    Profile, Reaction,
+    PersonMatch, Profile, Reaction,
 };
 use tokio::sync::mpsc;
 
@@ -276,6 +276,48 @@ impl ChatBackend for DemoBackend {
 
     fn answer_url(&self, _call: &CallId) -> Option<String> {
         Some("https://example.com/demo-call".into())
+    }
+
+    fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
+        let query = query.trim().to_lowercase();
+        let found = PEOPLE
+            .iter()
+            .filter(|p| !query.is_empty() && p.name.to_lowercase().contains(&query))
+            .map(|p| PersonMatch {
+                id: p.id.into(),
+                name: p.name.into(),
+                detail: Some(p.title.into()),
+            })
+            .collect();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn open_direct_chat<'a>(&'a self, person: &'a str) -> BoxFuture<'a, ConversationId> {
+        let result = PEOPLE
+            .iter()
+            .find(|p| p.id == person)
+            .map(|p| {
+                let id = ConversationId(format!("dm-{}", p.id));
+                let mut state = self.state();
+                if state.thread(&id).is_none() {
+                    state.threads.push(Thread {
+                        conversation: Conversation {
+                            id: id.clone(),
+                            kind: ConversationKind::Direct,
+                            title: p.name.into(),
+                            unread: false,
+                            muted: false,
+                            last_activity: None,
+                            preview: None,
+                            service_hidden: false,
+                        },
+                        messages: Vec::new(),
+                    });
+                }
+                id
+            })
+            .ok_or_else(|| ChatError::Other("No such person".into()));
+        Box::pin(async move { result })
     }
 
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
@@ -703,6 +745,36 @@ mod tests {
             .build()
             .map_err(|e| ChatError::Other(e.to_string()))?
             .block_on(future)
+    }
+
+    #[test]
+    fn people_search_matches_part_of_a_name_and_nothing_for_an_empty_query() {
+        let backend = DemoBackend::default();
+        let found = block_on(backend.search_people("lin")).expect("search");
+        assert_eq!(
+            found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["sara"]
+        );
+        assert!(
+            block_on(backend.search_people("  "))
+                .expect("search")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn opening_a_dm_creates_it_once_and_reuses_it() {
+        let backend = DemoBackend::default();
+        let count = |b: &DemoBackend| block_on(b.conversations()).expect("list").len();
+        let before = count(&backend);
+        let id = block_on(backend.open_direct_chat("sara")).expect("open");
+        assert_eq!(id, ConversationId("dm-sara".into()));
+        assert_eq!(
+            block_on(backend.open_direct_chat("sara")).expect("open"),
+            id
+        );
+        assert_eq!(count(&backend), before + 1);
+        assert!(block_on(backend.open_direct_chat("nobody")).is_err());
     }
 
     #[test]

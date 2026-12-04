@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Message,
-    MessageId, MessagesPage, Profile, Reaction, SearchResult,
+    MessageId, MessagesPage, PersonMatch, Profile, Reaction, SearchResult,
 };
 use tokio::sync::mpsc;
 
@@ -240,6 +240,36 @@ impl TeamsBackend {
 impl ChatBackend for TeamsBackend {
     fn me(&self) -> &Me {
         &self.me
+    }
+
+    fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
+        Box::pin(async move {
+            let people = TeamsBackend::search_people(self, query, PEOPLE_SEARCH_LIMIT).await?;
+            Ok(people
+                .into_iter()
+                .filter(|(id, _)| !id.eq_ignore_ascii_case(&self.me.id))
+                .filter_map(|(id, person)| {
+                    let name = person.display_name.or_else(|| person.mail.clone())?;
+                    Some(PersonMatch {
+                        id,
+                        name,
+                        detail: person.mail.or(person.job_title),
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn open_direct_chat<'a>(&'a self, person: &'a str) -> BoxFuture<'a, ConversationId> {
+        Box::pin(async move {
+            if person.eq_ignore_ascii_case(&self.me.id) {
+                return Err(ChatError::Other("That's you".into()));
+            }
+            if !is_object_id(person) {
+                return Err(ChatError::Other("Not a person id".into()));
+            }
+            TeamsBackend::open_direct_chat(self, person).await
+        })
     }
 
     fn person(&self, key: &str) -> BoxFuture<'_, Option<Profile>> {
@@ -504,6 +534,8 @@ fn is_object_id(id: &str) -> bool {
             .iter()
             .all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
 }
+
+const PEOPLE_SEARCH_LIMIT: usize = 15;
 
 /// Teams answers in the web app or, where installed, hands off to the desktop app.
 const TEAMS_WEB: &str = "https://teams.microsoft.com/";

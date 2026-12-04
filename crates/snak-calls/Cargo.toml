@@ -8,6 +8,9 @@ publish = false
 license = "GPL-3.0-or-later"
 
 [dependencies]
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.3"
 
 [lints]
 workspace = true

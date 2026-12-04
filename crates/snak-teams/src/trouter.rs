@@ -9,9 +9,15 @@
 //! chat service notifications as HTTP-like requests inside `3:::` frames.
 
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -39,12 +45,22 @@ const TRUSTED_DOMAINS: [&str; 3] = ["microsoft.com", "skype.com", "skype.net"];
 
 // appId, templateKey, path under the session URL. The template decides the
 // payload shape; these versions are the ones whose shape Squads parses.
-// NextGenCalling (calls) is left out: Snak cannot answer a call, and a
-// registration would route invites to an endpoint that never responds.
 const REGISTRATIONS: [(&str, &str, &str); 2] = [
     ("TeamsCDLWebWorker", "TeamsCDLWebWorker_1.9", ""),
     ("SkypeSpacesWeb", "SkypeSpacesWeb_2.3", "SkypeSpacesWeb"),
 ];
+// Calls (#56). Opt-in only: Snak cannot answer a call yet, and registering
+// routes call invites to an endpoint that never responds. The values are
+// the ones ost registers.
+const CALL_REGISTRATION: (&str, &str, &str) = (
+    "NextGenCalling",
+    "DesktopNgc_2.5:SkypeNgc",
+    "NGCallManagerWin",
+);
+const SNAK_CALL_PUSH: &str = "SNAK_CALL_PUSH";
+const SNAK_CALL_DUMP: &str = "SNAK_CALL_DUMP";
+const CONTENT_ENCODING: &str = "x-microsoft-skype-content-encoding";
+const CALL_BODY_LIMIT: u64 = 4 * 1024 * 1024;
 const REGISTRATION_TTL_SECS: u64 = 86_400;
 
 const EVENT_BUFFER: usize = 256;
@@ -263,7 +279,7 @@ struct Link {
     // Kept across reconnects so each registration replaces the previous one
     // instead of piling up stale routes.
     endpoint_id: String,
-    registration_ids: [String; REGISTRATIONS.len()],
+    registration_ids: [String; REGISTRATIONS.len() + 1],
 }
 
 #[derive(Deserialize)]
@@ -285,7 +301,7 @@ impl Link {
             http,
             tls: tls_connector()?,
             endpoint_id: random_uuid(),
-            registration_ids: [random_uuid(), random_uuid()],
+            registration_ids: [random_uuid(), random_uuid(), random_uuid()],
         })
     }
 
@@ -461,8 +477,12 @@ impl Link {
 
     /// Tells the registrar which Trouter path should receive pushes for each app.
     async fn register(&self, skype: &str, surl: &str) -> Result<()> {
+        let calls = std::env::var_os(SNAK_CALL_PUSH).is_some();
+        let registrations = REGISTRATIONS
+            .iter()
+            .chain(calls.then_some(&CALL_REGISTRATION));
         for ((app_id, template_key, suffix), registration_id) in
-            REGISTRATIONS.iter().zip(&self.registration_ids)
+            registrations.zip(&self.registration_ids)
         {
             let path = if suffix.is_empty() {
                 surl.to_string()
@@ -773,7 +793,18 @@ fn handle_frame(text: &str) -> Handled {
                 handled.replies.push(format!("3:::{response}"));
             }
             let body = request.get("body");
-            if tracing::enabled!(tracing::Level::DEBUG) {
+            let to_calls = request
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| url.contains(CALL_REGISTRATION.2));
+            if to_calls {
+                let decoded = call_push_body(&request);
+                let shape = decoded
+                    .as_ref()
+                    .map_or_else(|| "undecodable".into(), call_push_shape);
+                tracing::debug!(%shape, "call push");
+                save_call_push(&request, decoded.as_ref());
+            } else if tracing::enabled!(tracing::Level::DEBUG) {
                 log_push_shape(body.unwrap_or(&request));
             }
             if let Some(event) = body.and_then(parse_notification) {
@@ -842,6 +873,132 @@ fn log_push_shape(body: &Value) {
             }
         }
     }
+}
+
+fn header<'a>(request: &'a Value, name: &str) -> Option<&'a str> {
+    request
+        .get("headers")?
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.as_str())
+}
+
+/// Call callbacks carry their JSON as base64 of gzip when the relayed
+/// content-encoding header says gzip; other bodies are inline or a JSON string.
+fn call_push_body(request: &Value) -> Option<Value> {
+    let body = request.get("body")?;
+    let Value::String(raw) = body else {
+        return Some(body.clone());
+    };
+    let gzipped = header(request, CONTENT_ENCODING).is_some_and(|e| e.eq_ignore_ascii_case("gzip"));
+    if !gzipped {
+        return serde_json::from_str(raw).ok();
+    }
+    let compressed = BASE64_STANDARD.decode(raw).ok()?;
+    let mut json = Vec::new();
+    GzDecoder::new(compressed.as_slice())
+        .take(CALL_BODY_LIMIT)
+        .read_to_end(&mut json)
+        .ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+fn call_dump_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os(SNAK_CALL_DUMP)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+/// With `SNAK_CALL_DUMP=<dir>`, each call push is written whole to its own
+/// owner-only file there, for building call handling (#56). Never to the log.
+fn save_call_push(request: &Value, body: Option<&Value>) {
+    let Some(dir) = call_dump_dir() else {
+        return;
+    };
+    let url = request
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = call_dump_name(url, chrono::Utc::now());
+    let record = json!({
+        "receivedAt": chrono::Utc::now().to_rfc3339(),
+        "method": request.get("method"),
+        "url": url,
+        "headers": request.get("headers"),
+        "body": body.or(request.get("body")),
+    });
+    match write_private(dir, &name, &record) {
+        Ok(()) => tracing::info!(file = %name, "call push saved"),
+        Err(error) => tracing::warn!(kind = ?error.kind(), "could not save call push"),
+    }
+}
+
+fn call_dump_name(url: &str, at: chrono::DateTime<chrono::Utc>) -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let mut words: Vec<&str> = path
+        .rsplit('/')
+        .filter(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_alphabetic()))
+        .take(2)
+        .collect();
+    words.reverse();
+    let kind = if words.is_empty() {
+        "push".into()
+    } else {
+        words.join("-")
+    };
+    format!("{}-{count:03}-{kind}.json", at.format("%Y%m%dT%H%M%S%.3fZ"))
+}
+
+fn write_private(dir: &Path, name: &str, record: &Value) -> std::io::Result<()> {
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(dir.join(name))?;
+    serde_json::to_writer_pretty(file, record).map_err(std::io::Error::other)
+}
+
+/// Field names two levels deep, for learning the shape of call pushes (#56)
+/// without logging a value: `top{child,child},top`.
+fn call_push_shape(body: &Value) -> String {
+    let parsed;
+    let body = match body {
+        Value::String(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => {
+                parsed = value;
+                &parsed
+            }
+            Err(_) => return "not json".into(),
+        },
+        other => other,
+    };
+    let Some(object) = body.as_object() else {
+        return "non object".into();
+    };
+    field_names(object)
+        .split(',')
+        .map(|name| match object.get(name) {
+            Some(Value::Object(child)) => format!("{name}{{{}}}", field_names(child)),
+            Some(Value::Array(items)) => match items.first() {
+                Some(Value::Object(child)) => format!("{name}[{{{}}}]", field_names(child)),
+                _ => format!("{name}[]"),
+            },
+            _ => name.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Turns the relayed request body into an event. Squads sends it as a JSON
@@ -1233,6 +1390,100 @@ mod tests {
             format!("7:::{TOKEN} {BODY}"),
             format!("5:{TOKEN}+::{}", json!({ "name": BODY })),
         ]
+    }
+
+    fn gzip_base64(value: &Value) -> String {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(value.to_string().as_bytes()).unwrap();
+        BASE64_STANDARD.encode(encoder.finish().unwrap())
+    }
+
+    #[test]
+    fn call_push_body_unzips_when_the_relayed_header_says_gzip_in_any_case() {
+        let inner = json!({ "callAcceptance": { "state": "ok" } });
+        for name in [
+            "x-microsoft-skype-content-encoding",
+            "X-Microsoft-Skype-Content-Encoding",
+        ] {
+            let request = json!({
+                "headers": { name: "gzip" },
+                "body": gzip_base64(&inner),
+            });
+            assert_eq!(call_push_body(&request), Some(inner.clone()));
+        }
+    }
+
+    #[test]
+    fn call_push_body_reads_plain_json_strings_and_rejects_bad_gzip() {
+        let plain = json!({ "body": r#"{"callEnd":{}}"# });
+        assert_eq!(call_push_body(&plain), Some(json!({ "callEnd": {} })));
+        let broken = json!({
+            "headers": { CONTENT_ENCODING: "gzip" },
+            "body": "not base64 at all",
+        });
+        assert_eq!(call_push_body(&broken), None);
+    }
+
+    #[test]
+    fn call_dump_name_is_a_flat_file_name_from_the_url_words() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        let name = call_dump_name(
+            "https://x.invalid/v4/f/abc123/NGCallManagerWin/call/acceptance/?t=1",
+            at,
+        );
+        assert!(name.starts_with("20261204T100000.000Z-"), "{name}");
+        assert!(name.ends_with("-call-acceptance.json"), "{name}");
+        assert!(!name.contains('/'), "{name}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_dumps_are_readable_only_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("snak-call-dump-{}", random_uuid()));
+        write_private(&dir, "push.json", &json!({ "a": 1 })).unwrap();
+        let mode = std::fs::metadata(dir.join("push.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn call_push_shape_names_nested_fields_not_values() {
+        let body = json!({
+            "callNotification": {
+                "from": "8:orgid:secret-caller",
+                "displayName": "Someone Private",
+                "links": { "acceptance": "https://example.invalid/accept" },
+            },
+            "participants": [{ "id": "8:orgid:x" }],
+            "time": "2026-01-01T10:00:00Z",
+        })
+        .to_string();
+        let shape = call_push_shape(&Value::String(body));
+        for part in [
+            "callNotification{",
+            "from",
+            "displayName",
+            "links",
+            "participants[{id}]",
+            "time",
+        ] {
+            assert!(shape.contains(part), "{shape}");
+        }
+        for secret in [
+            "secret-caller",
+            "Someone Private",
+            "example.invalid",
+            "2026",
+        ] {
+            assert!(!shape.contains(secret), "{shape}");
+        }
     }
 
     #[test]

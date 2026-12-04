@@ -6404,7 +6404,9 @@ dependencies = [
 name = "snak-teams"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
  "html-escape",
  "keyring",

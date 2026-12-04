@@ -26,6 +26,7 @@ open -n target/Snak.app \
   --env SNAK_DEMO_STILL=1 \
   --env SNAK_OPEN="$conversation" \
   --env SNAK_WINDOW_SIZE="$window_size" \
+  ${SNAK_DEMO_CALL:+--env SNAK_DEMO_CALL="$SNAK_DEMO_CALL"} \
   --args --demo
 
 pid=""

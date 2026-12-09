@@ -54,6 +54,8 @@ pub struct TeamsBackend {
     /// The live push session, so DM partners found after it connected can
     /// still be subscribed to presence.
     push_session: Mutex<Option<crate::trouter::PushSession>>,
+    #[cfg(feature = "calls")]
+    calls: Arc<crate::call_control::CallControl>,
 }
 
 impl TeamsBackend {
@@ -67,7 +69,48 @@ impl TeamsBackend {
             me,
             directory: Mutex::new(Directory::default()),
             push_session: Mutex::new(None),
+            #[cfg(feature = "calls")]
+            calls: Arc::default(),
         }
+    }
+
+    #[cfg(feature = "calls")]
+    fn push_session(&self) -> Option<crate::trouter::PushSession> {
+        self.push_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The other person in a one-on-one chat, as a call goes to them.
+    #[cfg(feature = "calls")]
+    fn callee(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<(crate::calls::Callee, String), ChatError> {
+        let directory = self.directory();
+        let Some(Address::Chat { id, others }) = directory.addresses.get(conversation) else {
+            return Err(ChatError::Other("only chats can be called".into()));
+        };
+        let [other] = others.as_slice() else {
+            return Err(ChatError::Other(
+                "only one-on-one chats can be called from Snak yet".into(),
+            ));
+        };
+        let mri = directory
+            .mris
+            .get(other)
+            .cloned()
+            .unwrap_or_else(|| format!("8:orgid:{other}"));
+        let with = directory.names.get(other).cloned().unwrap_or_default();
+        Ok((
+            crate::calls::Callee::Person {
+                mri,
+                thread_id: id.clone(),
+                video: false,
+            },
+            with,
+        ))
     }
 
     // A poisoned lock only means a panic elsewhere; the maps are still usable.
@@ -500,8 +543,78 @@ impl ChatBackend for TeamsBackend {
         Some(TEAMS_WEB.into())
     }
 
+    #[cfg(feature = "calls")]
+    fn calls_in_app(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "calls")]
+    fn answers_in_app(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "calls")]
+    fn offers_sound_test(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "calls")]
+    fn place_call<'a>(&'a self, conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
+        Box::pin(async move {
+            let (callee, with) = self.callee(conversation)?;
+            let session = self.push_session();
+            self.calls.place(&self.client, session, callee, with).await
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    fn place_sound_test_call(&self) -> BoxFuture<'_, CallId> {
+        Box::pin(async move {
+            let session = self.push_session();
+            self.calls
+                .place(
+                    &self.client,
+                    session,
+                    crate::calls::Callee::EchoBot,
+                    crate::call_control::CallControl::sound_test_name(),
+                )
+                .await
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    fn answer<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async {
+            Err(ChatError::Other(
+                "Snak can't answer Teams calls yet; answer this one in Teams".into(),
+            ))
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    fn decline<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async {
+            Err(ChatError::Other(
+                "Snak can't decline Teams calls yet; it only stops ringing here".into(),
+            ))
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    fn hang_up<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.calls.hang_up(&self.client, call).await })
+    }
+
+    #[cfg(feature = "calls")]
+    fn set_muted<'a>(&'a self, call: &'a CallId, muted: bool) -> BoxFuture<'a, ()> {
+        let result = self.calls.set_muted(call, muted);
+        Box::pin(async move { result })
+    }
+
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(64);
+        #[cfg(feature = "calls")]
+        self.calls.set_events(tx.clone());
         let client = self.client.clone();
         tokio::spawn(async move {
             let mut push = match client.subscribe().await {
@@ -534,6 +647,17 @@ impl ChatBackend for TeamsBackend {
                         Some(session.clone());
                     self.directory().subscribed.clear();
                     self.subscribe_new_presences().await;
+                }
+                #[cfg(feature = "calls")]
+                if let PushEvent::CallSignal(signal) = &event {
+                    let (backend, signal) = (self.clone(), signal.clone());
+                    tokio::spawn(async move {
+                        let session = backend.push_session();
+                        backend
+                            .calls
+                            .on_signal(&backend.client, session, signal)
+                            .await;
+                    });
                 }
                 let names = self.directory().names.clone();
                 for event in translate(event, &names, &self.me.id) {

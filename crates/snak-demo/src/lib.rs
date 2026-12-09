@@ -23,6 +23,7 @@ const DEMO_CALL_AFTER: Duration = Duration::from_secs(5);
 const DEMO_RING_FOR: Duration = Duration::from_secs(30);
 const DEMO_PICKS_UP_AFTER: Duration = Duration::from_secs(2);
 const DEMO_CONNECTS_AFTER: Duration = Duration::from_millis(600);
+const SOUND_TEST: &str = "Sound test";
 /// The demo pages like a real service, so scrolling up has history to load.
 const PAGE: usize = 20;
 const QUICK_REACTIONS: &[QuickReaction] = &[
@@ -401,6 +402,19 @@ impl ChatBackend for DemoBackend {
         let events = self.events();
         Box::pin(async move {
             connect_later(events, call.clone(), with, DEMO_PICKS_UP_AFTER);
+            Ok(call)
+        })
+    }
+
+    fn offers_sound_test(&self) -> bool {
+        true
+    }
+
+    fn place_sound_test_call(&self) -> BoxFuture<'_, CallId> {
+        let call = CallId(format!("demo-sound-test-{}", self.state().new_id().0));
+        let events = self.events();
+        Box::pin(async move {
+            connect_later(events, call.clone(), SOUND_TEST.into(), DEMO_CONNECTS_AFTER);
             Ok(call)
         })
     }

@@ -215,6 +215,12 @@ impl Ringing {
     }
 }
 
+/// Where an outgoing call goes.
+enum Outgoing {
+    Conversation(ConversationId),
+    SoundTest,
+}
+
 /// A call running inside Snak, from answering or placing it until it ends.
 struct ActiveCall {
     /// `None` while a placed call waits for the service to name it.
@@ -746,7 +752,7 @@ impl Snak {
             caller,
             group,
         };
-        let in_app = self.calls_in_app();
+        let in_app = self.answers_in_app();
         cx.show_system_notification(SystemNotification {
             tag: ringing.tag(),
             title: ringing.title().into(),
@@ -793,8 +799,18 @@ impl Snak {
         cfg!(feature = "calls") && self.backend.as_ref().is_some_and(|b| b.calls_in_app())
     }
 
+    /// Answering in Snak needs the backend to support it too; Teams can
+    /// place calls from Snak before it can answer them.
+    fn answers_in_app(&self) -> bool {
+        self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.answers_in_app())
+    }
+
+    pub(crate) fn offers_sound_test(&self) -> bool {
+        self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.offers_sound_test())
+    }
+
     fn answer_call(&mut self, cx: &mut Context<Self>) {
-        if self.calls_in_app() {
+        if self.answers_in_app() {
             self.answer_in_app(cx);
             return;
         }
@@ -846,7 +862,7 @@ impl Snak {
     }
 
     fn decline_call(&mut self, cx: &mut Context<Self>) {
-        if self.calls_in_app()
+        if self.answers_in_app()
             && let (Some(backend), Some(ringing)) = (self.backend.clone(), self.ringing.as_ref())
         {
             let call = ringing.call.clone();
@@ -861,18 +877,28 @@ impl Snak {
     }
 
     fn place_call_in_app(&mut self, conversation: ConversationId, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.active_call.is_some() {
-            return;
-        }
         let with = self
             .conversations
             .iter()
             .find(|c| c.id == conversation)
             .map(|c| c.title.clone())
             .unwrap_or_default();
+        self.place_outgoing(Outgoing::Conversation(conversation), with, cx);
+    }
+
+    fn place_sound_test(&mut self, cx: &mut Context<Self>) {
+        if self.offers_sound_test() {
+            self.place_outgoing(Outgoing::SoundTest, "Sound test".into(), cx);
+        }
+    }
+
+    fn place_outgoing(&mut self, to: Outgoing, with: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.active_call.is_some() {
+            return;
+        }
         self.active_call = Some(ActiveCall {
             call: None,
             with,
@@ -883,7 +909,13 @@ impl Snak {
         cx.notify();
         let session = self.session;
         cx.spawn(async move |this, cx| {
-            let result = io(async move { backend.place_call(&conversation).await }).await;
+            let result = io(async move {
+                match to {
+                    Outgoing::Conversation(conversation) => backend.place_call(&conversation).await,
+                    Outgoing::SoundTest => backend.place_sound_test_call().await,
+                }
+            })
+            .await;
             this.update(cx, |this, cx| {
                 if this.session != session {
                     return;
@@ -1055,7 +1087,7 @@ impl Snak {
 
     fn render_ringing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ringing = self.ringing.as_ref()?;
-        let in_app = self.calls_in_app();
+        let in_app = self.answers_in_app();
         let theme = cx.theme();
         Some(
             h_flex()
@@ -5619,6 +5651,9 @@ impl Render for Snak {
             .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
                 this.toggle_pref_for_selected(cx, Prefs::toggle_muted)
             }))
+            .on_action(cx.listener(|this, _: &SoundTestCall, _, cx| {
+                this.place_sound_test(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleHide, _, cx| {
                 this.toggle_pref_for_selected(cx, Prefs::toggle_hidden)
             }))
@@ -6300,6 +6335,24 @@ mod ui_tests {
             .update(cx, |snak, _, cx| snak.toggle_mute(cx))
             .expect("window open");
         assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.3)));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_sound_test_command_places_a_call_that_connects(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        let offered = window
+            .read_with(cx, |snak, _| snak.offers_sound_test())
+            .expect("window open");
+        assert!(offered);
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::SoundTestCall), cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(
+            |(id, with, connected, _)| id.is_some() && with == "Sound test" && connected
+        )));
     }
 
     #[cfg(feature = "calls")]

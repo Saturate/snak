@@ -4,6 +4,7 @@
 //! drives this crate. Where it fits is in `docs/decisions/0001-calls.md`.
 
 pub mod ice;
+pub mod media;
 pub mod rtcp;
 pub mod rtp;
 pub mod sdp;

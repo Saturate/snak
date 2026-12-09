@@ -40,6 +40,7 @@ actions!(
         ToggleStar,
         ToggleMute,
         ToggleHide,
+        SoundTestCall,
         CollapseAll,
         ExpandAll,
         CycleTheme,

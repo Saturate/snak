@@ -32,8 +32,8 @@ fn command(label: &str, keywords: &[&str], action: impl Action + Clone) -> (Comm
     (item, Entry::Action(Rc::new(move || action.boxed_clone())))
 }
 
-fn commands() -> Vec<(CommandItem, Entry)> {
-    vec![
+fn commands(sound_test: bool) -> Vec<(CommandItem, Entry)> {
+    let mut commands = vec![
         command("Jump to conversation", &["go", "switch", "search"], JumpTo),
         command(
             "New message…",
@@ -63,12 +63,21 @@ fn commands() -> Vec<(CommandItem, Entry)> {
         command("Open log file", &["debug", "errors", "console"], OpenLog),
         command("Sign out", &["logout"], SignOut),
         command("Quit Snak", &["exit"], Quit),
-    ]
+    ];
+    if sound_test {
+        commands.push(command(
+            "Sound test call",
+            &["echo", "audio", "microphone", "test", "call"],
+            SoundTestCall,
+        ));
+    }
+    commands
 }
 
 impl Snak {
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut groups: Vec<(&str, Vec<(CommandItem, Entry)>)> = vec![("Commands", commands())];
+        let mut groups: Vec<(&str, Vec<(CommandItem, Entry)>)> =
+            vec![("Commands", commands(self.offers_sound_test()))];
 
         let conversations = self
             .conversations()
@@ -214,5 +223,15 @@ impl Snak {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::commands;
+
+    #[test]
+    fn the_sound_test_command_shows_only_when_offered() {
+        assert_eq!(commands(true).len(), commands(false).len() + 1);
     }
 }

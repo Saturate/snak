@@ -330,6 +330,23 @@ pub trait ChatBackend: Send + Sync {
         Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
     }
 
+    /// A ringing call can be answered in Snak. When calls run in Snak but
+    /// this is false, answering still hands off through
+    /// [`ChatBackend::answer_url`].
+    fn answers_in_app(&self) -> bool {
+        self.calls_in_app()
+    }
+
+    /// The service has a test line that plays back what it hears.
+    fn offers_sound_test(&self) -> bool {
+        false
+    }
+
+    /// Calls the sound test line. [`Event::CallConnected`] follows.
+    fn place_sound_test_call(&self) -> BoxFuture<'_, CallId> {
+        Box::pin(async { Err(ChatError::Other("no sound test line".into())) })
+    }
+
     /// Answers a ringing call. [`Event::CallConnected`] follows.
     fn answer<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
         Box::pin(async { Err(ChatError::Other("calls not supported".into())) })

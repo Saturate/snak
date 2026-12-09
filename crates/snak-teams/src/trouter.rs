@@ -130,6 +130,12 @@ pub enum PushEvent {
         call_id: String,
         reason: CallStopReason,
     },
+    /// How to answer a call that is ringing; sent with [`PushEvent::IncomingCall`].
+    #[cfg(feature = "calls")]
+    IncomingOffer(Box<crate::calls::IncomingOffer>),
+    /// An event for a call Snak placed or answered.
+    #[cfg(feature = "calls")]
+    CallSignal(crate::calls::CallSignal),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +170,18 @@ pub struct Presence {
     pub activity: Option<String>,
     pub last_active_time: Option<String>,
     pub out_of_office: bool,
+}
+
+impl PushSession {
+    #[cfg(feature = "calls")]
+    pub(crate) fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    #[cfg(feature = "calls")]
+    pub(crate) fn surl(&self) -> &str {
+        &self.surl
+    }
 }
 
 impl TeamsClient {
@@ -284,7 +302,7 @@ fn random_u64() -> u64 {
     std::collections::hash_map::RandomState::new().hash_one(0u8)
 }
 
-fn random_uuid() -> String {
+pub(crate) fn random_uuid() -> String {
     let hi = (random_u64() & 0xffff_ffff_ffff_0fff) | 0x4000;
     let lo = (random_u64() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
     format!(
@@ -604,7 +622,7 @@ fn socket_url(
     Ok(url)
 }
 
-fn trusted_url(raw: &str) -> Result<Url> {
+pub(crate) fn trusted_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).map_err(|e| CoreError::Push(format!("bad Trouter URL: {e}")))?;
     let host = url.host_str().unwrap_or_default();
     let trusted = url.scheme() == "https"
@@ -823,10 +841,17 @@ fn handle_frame(text: &str) -> Handled {
                 handled.replies.push(format!("3:::{response}"));
             }
             let body = request.get("body");
-            let to_calls = request
-                .get("url")
-                .and_then(Value::as_str)
-                .is_some_and(|url| url.contains(CALL_REGISTRATION.2));
+            let url = request.get("url").and_then(Value::as_str);
+            let to_calls = url.is_some_and(|url| url.contains(CALL_REGISTRATION.2));
+            #[cfg(feature = "calls")]
+            if url.is_some_and(crate::calls::is_callback_url) {
+                let signal = call_push_body(&request)
+                    .as_ref()
+                    .and_then(crate::calls::parse_call_signal);
+                tracing::debug!(known = signal.is_some(), "call callback");
+                handled.events.extend(signal.map(PushEvent::CallSignal));
+                return handled;
+            }
             if to_calls {
                 let decoded = call_push_body(&request);
                 let shape = decoded
@@ -837,6 +862,10 @@ fn handle_frame(text: &str) -> Handled {
                 handled
                     .events
                     .extend(decoded.as_ref().and_then(parse_call_push));
+                #[cfg(feature = "calls")]
+                handled
+                    .events
+                    .extend(decoded.as_ref().and_then(incoming_offer));
             } else if tracing::enabled!(tracing::Level::DEBUG) {
                 log_push_shape(body.unwrap_or(&request));
             }
@@ -972,6 +1001,20 @@ fn parse_call_push(body: &Value) -> Option<PushEvent> {
             None
         }
     }
+}
+
+#[cfg(feature = "calls")]
+fn incoming_offer(body: &Value) -> Option<PushEvent> {
+    if body.get("evt")?.as_i64()? != EVT_INCOMING_CALL {
+        return None;
+    }
+    let payload = gunzip_base64(body.get("cp")?.as_str()?)?;
+    let call_id = body
+        .get("callId")
+        .or_else(|| payload.pointer("/debugContent/callId"))?
+        .as_str()?;
+    crate::calls::parse_incoming_offer(call_id, &payload)
+        .map(|offer| PushEvent::IncomingOffer(Box::new(offer)))
 }
 
 fn call_dump_dir() -> Option<&'static Path> {
@@ -1557,6 +1600,25 @@ mod tests {
             "body": "not base64 at all",
         });
         assert_eq!(call_push_body(&broken), None);
+    }
+
+    #[cfg(feature = "calls")]
+    #[test]
+    fn callback_frames_become_call_signals_and_are_answered() {
+        let request = json!({
+            "id": 7,
+            "url": "https://x.invalid/v4/f/abc/callAgent/ep/0123abcd/call/end/",
+            "body": json!({ "callEnd": { "code": 0, "phrase": "Bye" } }).to_string(),
+        });
+        let handled = handle_frame(&format!("3:::{request}"));
+        assert_eq!(
+            handled.replies,
+            [format!("3:::{}", json!({ "id": 7, "status": 200 }))]
+        );
+        assert!(matches!(
+            handled.events.as_slice(),
+            [PushEvent::CallSignal(crate::calls::CallSignal::Ended(_))]
+        ));
     }
 
     #[test]

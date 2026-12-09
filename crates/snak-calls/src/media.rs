@@ -183,6 +183,8 @@ pub struct VideoConfig {
     /// `None` shares the audio socket. Teams gives video its own ICE
     /// credentials and port (no BUNDLE), which needs `Some`.
     pub transport: Option<VideoTransport>,
+    /// The video SSRC our SDP advertised; `None` picks one at random.
+    pub ssrc: Option<u32>,
 }
 
 impl std::fmt::Debug for VideoConfig {
@@ -234,6 +236,8 @@ pub struct SessionConfig {
     pub ice: Option<IceAgent>,
     /// `None` makes an audio-only session.
     pub video: Option<VideoConfig>,
+    /// The audio SSRC our SDP advertised; `None` picks one at random.
+    pub ssrc: Option<u32>,
 }
 
 impl std::fmt::Debug for SessionConfig {
@@ -373,7 +377,7 @@ impl MediaSession {
             .socket
             .local_addr()
             .context("media socket has no local address")?;
-        let ssrc = random_ssrc()?;
+        let ssrc = config.ssrc.map_or_else(random_ssrc, Ok)?;
         let shared = Arc::new(Shared {
             srtp: Mutex::new(srtp::create_context(&config.local_key, &config.remote_key)),
             stats: Mutex::new(MediaStats::default()),
@@ -404,7 +408,7 @@ impl MediaSession {
                 anyhow::bail!("video can't use the audio payload type");
             }
             let packetizer = Packetizer::new(
-                random_ssrc()?,
+                video.ssrc.map_or_else(random_ssrc, Ok)?,
                 video.payload_type,
                 video.mtu,
                 video.wrapping,
@@ -747,6 +751,43 @@ mod tests {
         Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"))
     }
 
+    #[tokio::test]
+    async fn audio_goes_out_with_the_ssrc_our_sdp_advertised() {
+        const ADVERTISED: u32 = 0x5EED_CAFE;
+        let (sock, peer) = (bind().await, bind().await);
+        let session = MediaSession::start(
+            SessionConfig {
+                socket: sock,
+                remote_addr: peer.local_addr().expect("peer address"),
+                local_key: key(0x11),
+                remote_key: key(0x22),
+                ice: None,
+                video: None,
+                ssrc: Some(ADVERTISED),
+            },
+            Box::new(ToneSource::default()),
+            Box::new(NullSink),
+        )
+        .expect("starts");
+        let mut buf = [0u8; 1500];
+        let len = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (len, _) = peer.recv_from(&mut buf).await.expect("recv");
+                if len >= 12 && buf[1] & 0x7F == rtp::PT_PCMU {
+                    return len;
+                }
+            }
+        })
+        .await
+        .expect("an RTP packet within 2 s");
+        assert!(len >= 12);
+        assert_eq!(
+            u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            ADVERTISED
+        );
+        session.stop().await;
+    }
+
     fn zero_crossings(frame: &[i16]) -> usize {
         frame
             .windows(2)
@@ -807,6 +848,7 @@ mod tests {
                 remote_key: key_b.clone(),
                 ice: Some(agent_a),
                 video: None,
+                ssrc: None,
             },
             Box::new(ToneSource::default()),
             Box::new(NullSink),
@@ -821,6 +863,7 @@ mod tests {
                 remote_key: key_a,
                 ice: Some(agent_b),
                 video: None,
+                ssrc: None,
             },
             Box::new(SilenceSource),
             Box::new(sink),
@@ -922,6 +965,7 @@ mod tests {
                 remote_key: key_peer.clone(),
                 ice: None,
                 video: None,
+                ssrc: None,
             },
             Box::new(SilenceSource),
             Box::new(sink),
@@ -1077,6 +1121,7 @@ mod tests {
             source,
             sink,
             transport,
+            ssrc: None,
         }
     }
 
@@ -1111,6 +1156,7 @@ mod tests {
                     Box::new(ChannelVideoSink(null_tx)),
                     video_transports.0,
                 )),
+                ssrc: None,
             },
             Box::new(ToneSource::default()),
             Box::new(NullSink),
@@ -1131,6 +1177,7 @@ mod tests {
                     Box::new(ChannelVideoSink(shown_tx)),
                     video_transports.1,
                 )),
+                ssrc: None,
             },
             Box::new(SilenceSource),
             Box::new(sink),
@@ -1282,6 +1329,7 @@ mod tests {
                     remote_key: key(2),
                     ice: None,
                     video: Some(config),
+                    ssrc: None,
                 },
                 Box::new(SilenceSource),
                 Box::new(NullSink),

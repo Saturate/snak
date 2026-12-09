@@ -86,6 +86,8 @@ struct Active {
     muted: bool,
     heard: Arc<AtomicU64>,
     video: Option<LocalVideo>,
+    /// The audio SSRC our offer advertised, if it advertised one.
+    audio_ssrc: Option<u32>,
 }
 
 /// Our side of the video m-line: Teams gives it its own port, ICE and key.
@@ -94,6 +96,8 @@ struct LocalVideo {
     ice: IceCredentials,
     key: SrtpKeyingMaterial,
     seen: Arc<VideoCounts>,
+    /// First SSRC of the range our offer advertised for video.
+    ssrc: u32,
 }
 
 #[derive(Default)]
@@ -249,12 +253,13 @@ impl CallControl {
         } else {
             None
         };
-        let (offer_sdp, local_key, video) = match video_socket {
+        let (offer_sdp, local_key, video, audio_ssrc) = match video_socket {
             Some((socket, video_candidates)) => {
                 let video_ice = IceCredentials {
                     ufrag: sdp::generate_ice_ufrag(),
                     pwd: sdp::generate_ice_pwd(),
                 };
+                let (audio_ssrc, video_ssrc) = (random_ssrc(), random_ssrc());
                 let video_port = socket
                     .local_addr()
                     .map_err(|e| other(format!("video socket has no address: {e}")))?
@@ -269,8 +274,8 @@ impl CallControl {
                     video_pwd: &video_ice.pwd,
                     audio_candidates: &candidates,
                     video_candidates: &video_candidates,
-                    video_ssrc_base: random_ssrc(),
-                    audio_ssrc: random_ssrc(),
+                    video_ssrc_base: video_ssrc,
+                    audio_ssrc,
                 });
                 let audio_key = srtp::parse_crypto_line(&offer.audio_crypto_line)
                     .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
@@ -281,8 +286,9 @@ impl CallControl {
                     ice: video_ice,
                     key: video_key,
                     seen: Arc::default(),
+                    ssrc: video_ssrc,
                 };
-                (offer.sdp, audio_key, Some(video))
+                (offer.sdp, audio_key, Some(video), Some(audio_ssrc))
             }
             None => {
                 let offer = sdp::generate_sdp_offer(
@@ -294,7 +300,7 @@ impl CallControl {
                 );
                 let key = srtp::parse_crypto_line(&offer.crypto_line)
                     .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
-                (offer.sdp, key, None)
+                (offer.sdp, key, None, None)
             }
         };
 
@@ -317,6 +323,7 @@ impl CallControl {
                 muted: false,
                 heard: Arc::new(AtomicU64::new(0)),
                 video,
+                audio_ssrc,
             });
         }
         let caller = calls.caller();
@@ -433,7 +440,7 @@ impl CallControl {
 
         let ice_for_media =
             IceAgent::new(local_ice, remote.ice, true).map_err(|e| e.to_string())?;
-        let (tone, heard, muted, local_video) = {
+        let (tone, heard, muted, local_video, audio_ssrc) = {
             let active = lock(&self.active);
             let active = active
                 .as_ref()
@@ -445,9 +452,16 @@ impl CallControl {
                     v.ice.clone(),
                     v.key.clone(),
                     v.seen.clone(),
+                    v.ssrc,
                 )
             });
-            (active.tone, active.heard.clone(), active.muted, local_video)
+            (
+                active.tone,
+                active.heard.clone(),
+                active.muted,
+                local_video,
+                active.audio_ssrc,
+            )
         };
         let video = match local_video {
             Some(local) => connect_video(local, answer).await,
@@ -466,6 +480,7 @@ impl CallControl {
                 remote_key: remote.key,
                 ice: Some(ice_for_media),
                 video,
+                ssrc: audio_ssrc,
             },
             source,
             Box::new(LevelSink { heard }),
@@ -652,11 +667,12 @@ impl RemoteVideo {
 /// Runs ICE on the video socket and builds the video half of the session.
 /// Any failure leaves the call audio-only rather than ending it.
 async fn connect_video(
-    (socket, local_ice, local_key, seen): (
+    (socket, local_ice, local_key, seen, ssrc): (
         Arc<UdpSocket>,
         IceCredentials,
         SrtpKeyingMaterial,
         Arc<VideoCounts>,
+        u32,
     ),
     answer: &str,
 ) -> Option<VideoConfig> {
@@ -687,6 +703,7 @@ async fn connect_video(
             remote_addr: path.remote_addr,
             ice: Some(ice),
         }),
+        ssrc: Some(ssrc),
     })
 }
 
@@ -876,6 +893,7 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
             muted: false,
             heard: Arc::new(AtomicU64::new(0)),
             video: None,
+            audio_ssrc: None,
         });
         assert!(control.finish(&CallId("other".into())).await.is_none());
         assert!(lock(&control.active).is_some());

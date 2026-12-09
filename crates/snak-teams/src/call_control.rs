@@ -15,11 +15,13 @@ use std::time::Duration;
 use reqwest::Url;
 use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
 use snak_calls::media::{
-    AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, ToneSource,
+    AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, ToneSource, VideoConfig,
+    VideoSink, VideoSource, VideoTransport,
 };
 use snak_calls::sdp;
 use snak_calls::srtp::{self, SrtpKeyingMaterial};
 use snak_calls::turn::{RelayConfig, TurnTransport, gather_relay_candidate};
+use snak_calls::video::{self, AccessUnit, SvcConfig, Wrapping};
 use snak_chat::{CallId, ChatError, Event};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -37,6 +39,9 @@ const SOUND_TEST_TONE_HZ: f64 = 440.0;
 /// A received frame louder than this counts as heard.
 const HEARD_LEVEL: i16 = 1_000;
 const SOUND_TEST: &str = "Sound test";
+/// Offers video in calls to people. Off until a decoder can show what
+/// arrives (#68): until then the far end's video is only counted.
+const OFFER_VIDEO: bool = false;
 
 /// Where a call is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +85,47 @@ struct Active {
     media: Option<MediaSession>,
     muted: bool,
     heard: Arc<AtomicU64>,
+    video: Option<LocalVideo>,
+}
+
+/// Our side of the video m-line: Teams gives it its own port, ICE and key.
+struct LocalVideo {
+    socket: Arc<UdpSocket>,
+    ice: IceCredentials,
+    key: SrtpKeyingMaterial,
+    seen: Arc<VideoCounts>,
+}
+
+#[derive(Default)]
+struct VideoCounts {
+    frames: AtomicU64,
+    keyframes: AtomicU64,
+}
+
+/// Stands in for a decoder: counts what arrives, so a call's log shows
+/// whether the far end's video got through.
+struct CountingSink {
+    seen: Arc<VideoCounts>,
+}
+
+impl VideoSink for CountingSink {
+    fn show(&mut self, unit: AccessUnit) {
+        self.seen.frames.fetch_add(1, Ordering::Relaxed);
+        if unit.is_keyframe() {
+            self.seen.keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Sends no video until there is a camera and an encoder.
+struct NoCamera;
+
+impl VideoSource for NoCamera {
+    fn next_access_unit(&mut self) -> Option<snak_calls::media::VideoFrame> {
+        None
+    }
+
+    fn request_keyframe(&mut self) {}
 }
 
 /// Counts frames loud enough to be someone talking (or the echo of our tone).
@@ -195,17 +241,62 @@ impl CallControl {
             ufrag: sdp::generate_ice_ufrag(),
             pwd: sdp::generate_ice_pwd(),
         };
-        let offer = sdp::generate_sdp_offer(
-            &candidates
-                .first()
-                .map_or_else(sdp::get_local_ip, |c| c.address.clone()),
-            local_addr.port(),
-            &local_ice.ufrag,
-            &local_ice.pwd,
-            &candidates,
-        );
-        let local_key = srtp::parse_crypto_line(&offer.crypto_line)
-            .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
+        let local_ip = candidates
+            .first()
+            .map_or_else(sdp::get_local_ip, |c| c.address.clone());
+        let video_socket = if OFFER_VIDEO && !tone {
+            Some(open_video_socket().await?)
+        } else {
+            None
+        };
+        let (offer_sdp, local_key, video) = match video_socket {
+            Some((socket, video_candidates)) => {
+                let video_ice = IceCredentials {
+                    ufrag: sdp::generate_ice_ufrag(),
+                    pwd: sdp::generate_ice_pwd(),
+                };
+                let video_port = socket
+                    .local_addr()
+                    .map_err(|e| other(format!("video socket has no address: {e}")))?
+                    .port();
+                let offer = sdp::generate_av_sdp_offer(&sdp::AvSdpParams {
+                    local_ip: &local_ip,
+                    audio_port: local_addr.port(),
+                    video_port,
+                    audio_ufrag: &local_ice.ufrag,
+                    audio_pwd: &local_ice.pwd,
+                    video_ufrag: &video_ice.ufrag,
+                    video_pwd: &video_ice.pwd,
+                    audio_candidates: &candidates,
+                    video_candidates: &video_candidates,
+                    video_ssrc_base: random_ssrc(),
+                    audio_ssrc: random_ssrc(),
+                });
+                let audio_key = srtp::parse_crypto_line(&offer.audio_crypto_line)
+                    .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
+                let video_key = srtp::parse_crypto_line(&offer.video_crypto_line)
+                    .map_err(|e| other(format!("bad local video SRTP key: {e}")))?;
+                let video = LocalVideo {
+                    socket: Arc::new(socket),
+                    ice: video_ice,
+                    key: video_key,
+                    seen: Arc::default(),
+                };
+                (offer.sdp, audio_key, Some(video))
+            }
+            None => {
+                let offer = sdp::generate_sdp_offer(
+                    &local_ip,
+                    local_addr.port(),
+                    &local_ice.ufrag,
+                    &local_ice.pwd,
+                    &candidates,
+                );
+                let key = srtp::parse_crypto_line(&offer.crypto_line)
+                    .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
+                (offer.sdp, key, None)
+            }
+        };
 
         let id = CallId(random_uuid());
         {
@@ -225,12 +316,17 @@ impl CallControl {
                 media: None,
                 muted: false,
                 heard: Arc::new(AtomicU64::new(0)),
+                video,
             });
         }
         let caller = calls.caller();
-        tracing::debug!(sound_test = tone, "call: placing");
+        tracing::debug!(
+            sound_test = tone,
+            video = OFFER_VIDEO && !tone,
+            "call: placing"
+        );
         if let Err(e) = calls
-            .place_call(&caller, &session, &callee, &offer.sdp)
+            .place_call(&caller, &session, &callee, &offer_sdp)
             .await
         {
             tracing::warn!(error = %kind(&e), "call: placing failed");
@@ -337,13 +433,25 @@ impl CallControl {
 
         let ice_for_media =
             IceAgent::new(local_ice, remote.ice, true).map_err(|e| e.to_string())?;
-        let (tone, heard, muted) = {
+        let (tone, heard, muted, local_video) = {
             let active = lock(&self.active);
             let active = active
                 .as_ref()
                 .filter(|a| a.id == id)
                 .ok_or("call went away")?;
-            (active.tone, active.heard.clone(), active.muted)
+            let local_video = active.video.as_ref().map(|v| {
+                (
+                    v.socket.clone(),
+                    v.ice.clone(),
+                    v.key.clone(),
+                    v.seen.clone(),
+                )
+            });
+            (active.tone, active.heard.clone(), active.muted, local_video)
+        };
+        let video = match local_video {
+            Some(local) => connect_video(local, answer).await,
+            None => None,
         };
         let source: Box<dyn AudioSource> = if tone {
             Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
@@ -357,7 +465,7 @@ impl CallControl {
                 local_key,
                 remote_key: remote.key,
                 ice: Some(ice_for_media),
-                video: None,
+                video,
             },
             source,
             Box::new(LevelSink { heard }),
@@ -399,6 +507,16 @@ impl CallControl {
                 heard,
                 "call: media stopped"
             );
+            if let Some(video) = &active.video {
+                tracing::info!(
+                    packets = stats.video_packets_received,
+                    frames = video.seen.frames.load(Ordering::Relaxed),
+                    keyframes = video.seen.keyframes.load(Ordering::Relaxed),
+                    dropped = stats.video_frames_dropped,
+                    pli = stats.pli_sent,
+                    "call: video received"
+                );
+            }
         }
         self.emit(Event::CallEnded(id.clone())).await;
         active.end
@@ -472,6 +590,104 @@ impl RemoteMedia {
             candidates,
         })
     }
+}
+
+/// A second socket for the video m-line, with its host candidates.
+async fn open_video_socket() -> Result<(UdpSocket, Vec<IceCandidate>), ChatError> {
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| other(format!("cannot open a video socket: {e}")))?;
+    let addr = socket
+        .local_addr()
+        .map_err(|e| other(format!("video socket has no address: {e}")))?;
+    Ok((socket, ice::gather_host_candidates(addr)))
+}
+
+fn random_ssrc() -> u32 {
+    let uuid = random_uuid();
+    u32::from_str_radix(uuid.get(..8).unwrap_or_default(), 16).unwrap_or(1)
+}
+
+/// What the far end's answer says about its video m-line.
+struct RemoteVideo {
+    ice: IceCredentials,
+    key: SrtpKeyingMaterial,
+    candidates: Vec<IceCandidate>,
+    format: video::H264Format,
+}
+
+impl RemoteVideo {
+    /// `None` when the answer declines video or leaves out something it needs.
+    fn from_sdp(answer: &str) -> Option<Self> {
+        let info = sdp::parse_sdp_offer(answer).ok()?.video?;
+        let format = info.h264?;
+        let key = info
+            .crypto_lines
+            .iter()
+            .find_map(|line| srtp::parse_crypto_line(line).ok())?;
+        let candidates = ice::parse_candidates_from_sdp_section(answer, "video");
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(Self {
+            ice: IceCredentials {
+                ufrag: info.ice_ufrag,
+                pwd: info.ice_pwd,
+            },
+            key,
+            candidates,
+            format,
+        })
+    }
+
+    fn wrapping(&self) -> Wrapping {
+        if self.format.microsoft_svc {
+            Wrapping::MicrosoftSvc(SvcConfig::default())
+        } else {
+            Wrapping::Plain
+        }
+    }
+}
+
+/// Runs ICE on the video socket and builds the video half of the session.
+/// Any failure leaves the call audio-only rather than ending it.
+async fn connect_video(
+    (socket, local_ice, local_key, seen): (
+        Arc<UdpSocket>,
+        IceCredentials,
+        SrtpKeyingMaterial,
+        Arc<VideoCounts>,
+    ),
+    answer: &str,
+) -> Option<VideoConfig> {
+    let Some(remote) = RemoteVideo::from_sdp(answer) else {
+        tracing::debug!("call: answer has no usable video");
+        return None;
+    };
+    let agent = IceAgent::new(local_ice.clone(), remote.ice.clone(), true).ok()?;
+    let Ok(path) = agent.check_connectivity(&socket, &remote.candidates).await else {
+        tracing::warn!("call: video ICE failed; audio only");
+        return None;
+    };
+    tracing::debug!(
+        svc = remote.format.microsoft_svc,
+        "call: video ICE connected"
+    );
+    let ice = IceAgent::new(local_ice, remote.ice.clone(), true).ok()?;
+    Some(VideoConfig {
+        payload_type: remote.format.payload_type,
+        wrapping: remote.wrapping(),
+        mtu: video::DEFAULT_MTU,
+        local_key,
+        remote_key: remote.key,
+        source: Box::new(NoCamera),
+        sink: Box::new(CountingSink { seen }),
+        transport: Some(VideoTransport {
+            socket,
+            remote_addr: path.remote_addr,
+            ice: Some(ice),
+        }),
+    })
 }
 
 async fn stun_server(relay: &RelayConfig) -> Option<SocketAddr> {
@@ -581,6 +797,58 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n"
         assert_eq!(remote.key.master_key, [7u8; 16]);
     }
 
+    fn av_answer(video_format: &str) -> String {
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 30]);
+        let video_key =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 30]);
+        format!(
+            "v=0\r\nm=audio 5000 RTP/SAVP 0\r\na=ice-ufrag:au\r\na=ice-pwd:apwd\r\n\
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^31\r\n\
+a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n\
+m=video 5002 RTP/SAVP 122\r\na=ice-ufrag:vu\r\na=ice-pwd:vpwd\r\n\
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{video_key}|2^31\r\n\
+a=rtpmap:122 {video_format}/90000\r\n\
+a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
+        )
+    }
+
+    #[test]
+    fn a_microsoft_svc_answer_gets_svc_wrapping_and_the_video_key() {
+        let remote = RemoteVideo::from_sdp(&av_answer("X-H264UC")).expect("video");
+        assert_eq!(remote.ice.ufrag, "vu");
+        assert_eq!(remote.key.master_key, [9u8; 16]);
+        assert_eq!(remote.format.payload_type, 122);
+        assert!(matches!(remote.wrapping(), Wrapping::MicrosoftSvc(_)));
+        assert_eq!(remote.candidates.len(), 1);
+    }
+
+    #[test]
+    fn a_plain_h264_answer_is_sent_unwrapped() {
+        let remote = RemoteVideo::from_sdp(&av_answer("H264")).expect("video");
+        assert!(matches!(remote.wrapping(), Wrapping::Plain));
+    }
+
+    #[test]
+    fn an_answer_without_h264_video_stays_audio_only() {
+        assert!(RemoteVideo::from_sdp(&av_answer("H263")).is_none());
+    }
+
+    #[test]
+    fn the_counting_sink_tells_keyframes_from_other_frames() {
+        let seen = Arc::new(VideoCounts::default());
+        let mut sink = CountingSink { seen: seen.clone() };
+        sink.show(AccessUnit {
+            timestamp: 0,
+            nals: vec![vec![0x65, 0x88]],
+        });
+        sink.show(AccessUnit {
+            timestamp: 3000,
+            nals: vec![vec![0x41, 0x9a]],
+        });
+        assert_eq!(seen.frames.load(Ordering::Relaxed), 2);
+        assert_eq!(seen.keyframes.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn signals_end_the_active_call_and_tell_the_app() {
         let control = Arc::new(CallControl::default());
@@ -607,6 +875,7 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n"
             media: None,
             muted: false,
             heard: Arc::new(AtomicU64::new(0)),
+            video: None,
         });
         assert!(control.finish(&CallId("other".into())).await.is_none());
         assert!(lock(&control.active).is_some());

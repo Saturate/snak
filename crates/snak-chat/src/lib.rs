@@ -282,6 +282,28 @@ pub enum Event {
     MissedUpdates,
 }
 
+/// One decoded picture from the other side of a call, BGRA, row by row
+/// with no padding.
+#[derive(Clone)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<[u8]>,
+    /// Grows with every new frame, so a viewer can tell a new one from the
+    /// one it already shows.
+    pub sequence: u64,
+}
+
+impl std::fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A signed-in chat service.
 pub trait ChatBackend: Send + Sync {
     fn me(&self) -> &Me;
@@ -365,6 +387,22 @@ pub trait ChatBackend: Send + Sync {
     /// Stops (`true`) or resumes sending the microphone.
     fn set_muted<'a>(&'a self, _call: &'a CallId, _muted: bool) -> BoxFuture<'a, ()> {
         Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Calls in Snak carry video both ways.
+    fn video_in_calls(&self) -> bool {
+        false
+    }
+
+    /// Starts (`true`) or stops sending the camera.
+    fn set_camera<'a>(&'a self, _call: &'a CallId, _on: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("video not supported".into())) })
+    }
+
+    /// The newest picture from the other side, or `None` while their camera
+    /// is off. Only the newest is kept, so a slow viewer skips frames.
+    fn remote_video(&self, _call: &CallId) -> Option<VideoFrame> {
+        None
     }
 
     /// People in the directory whose name or mail matches, never the user.

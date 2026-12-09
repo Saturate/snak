@@ -16,10 +16,10 @@ getrandom = "0.3"
 hmac = "0.12.1"
 md-5 = "0.10.6"
 sha1 = "0.10.7"
-tokio = { version = "1", features = ["net", "time"] }
+tokio = { version = "1", features = ["net", "time", "rt", "sync"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "time", "rt", "macros"] }
+tokio = { version = "1", features = ["net", "time", "rt", "sync", "macros"] }

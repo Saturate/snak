@@ -97,8 +97,19 @@ pub struct ImageRef {
 
 #[derive(Debug, Clone)]
 pub struct Reaction {
+    /// The service's id for the reaction, passed back to [`ChatBackend::react`].
+    pub key: String,
     pub emoji: String,
     pub count: usize,
+    /// The signed-in user is one of the people who reacted.
+    pub mine: bool,
+}
+
+/// A reaction offered on every message without opening a picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickReaction {
+    pub key: &'static str,
+    pub emoji: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +132,30 @@ pub struct Message {
 }
 
 impl Message {
+    /// Adds (`on`) or removes the user's reaction `key` in place, the way the
+    /// service will once it has the change.
+    pub fn set_my_reaction(&mut self, key: &str, emoji: &str, on: bool) {
+        match self.reactions.iter_mut().find(|r| r.key == key) {
+            Some(r) if r.mine != on => {
+                r.mine = on;
+                if on {
+                    r.count += 1;
+                } else {
+                    r.count = r.count.saturating_sub(1);
+                }
+            }
+            Some(_) => {}
+            None if on => self.reactions.push(Reaction {
+                key: key.to_string(),
+                emoji: emoji.to_string(),
+                count: 1,
+                mine: true,
+            }),
+            None => {}
+        }
+        self.reactions.retain(|r| r.count > 0);
+    }
+
     /// Slack groups a run of messages from one person; the header shows once.
     pub fn continues(&self, previous: &Message) -> bool {
         const GROUP_WINDOW_SECS: i64 = 5 * 60;
@@ -318,6 +353,31 @@ pub trait ChatBackend: Send + Sync {
         Box::pin(async { Err(ChatError::Other("deleting not supported".into())) })
     }
 
+    /// Reactions to offer on every message, in order. Empty hides the row.
+    fn quick_reactions(&self) -> &'static [QuickReaction] {
+        &[]
+    }
+
+    /// Adds the user's reaction `key` (a [`Reaction::key`] or [`QuickReaction::key`]).
+    fn react<'a>(
+        &'a self,
+        _conversation: &'a ConversationId,
+        _message: &'a MessageId,
+        _key: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("reactions not supported".into())) })
+    }
+
+    /// Removes the user's reaction `key`.
+    fn unreact<'a>(
+        &'a self,
+        _conversation: &'a ConversationId,
+        _message: &'a MessageId,
+        _key: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("reactions not supported".into())) })
+    }
+
     /// Searches message history. Returns up to `limit` results matching `query`.
     fn search<'a>(&'a self, _query: &'a str, _limit: usize) -> BoxFuture<'a, Vec<SearchResult>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -400,6 +460,56 @@ mod tests {
             pending: false,
             mentions_me: false,
         }
+    }
+
+    fn like(count: usize, mine: bool) -> Reaction {
+        Reaction {
+            key: "like".into(),
+            emoji: "👍".into(),
+            count,
+            mine,
+        }
+    }
+
+    #[test]
+    fn reacting_adds_a_new_reaction_as_mine() {
+        let mut m = message("a", 0);
+        m.set_my_reaction("like", "👍", true);
+        assert_eq!(m.reactions.len(), 1);
+        assert!(m.reactions[0].mine);
+        assert_eq!(m.reactions[0].count, 1);
+    }
+
+    #[test]
+    fn reacting_joins_someone_elses_reaction() {
+        let mut m = message("a", 0);
+        m.reactions = vec![like(2, false)];
+        m.set_my_reaction("like", "👍", true);
+        assert_eq!((m.reactions[0].count, m.reactions[0].mine), (3, true));
+    }
+
+    #[test]
+    fn reacting_twice_counts_once() {
+        let mut m = message("a", 0);
+        m.reactions = vec![like(1, true)];
+        m.set_my_reaction("like", "👍", true);
+        assert_eq!(m.reactions[0].count, 1);
+    }
+
+    #[test]
+    fn unreacting_the_last_one_removes_the_reaction() {
+        let mut m = message("a", 0);
+        m.reactions = vec![like(1, true)];
+        m.set_my_reaction("like", "👍", false);
+        assert!(m.reactions.is_empty());
+    }
+
+    #[test]
+    fn unreacting_leaves_others_reactions() {
+        let mut m = message("a", 0);
+        m.reactions = vec![like(2, false)];
+        m.set_my_reaction("like", "👍", false);
+        assert_eq!((m.reactions[0].count, m.reactions[0].mine), (2, false));
     }
 
     #[test]

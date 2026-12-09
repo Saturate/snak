@@ -555,6 +555,37 @@ impl TeamsClient {
         Ok(())
     }
 
+    /// Adds (`on`) or removes the user's reaction. Teams keeps reactions in
+    /// the message's `emotions` property, keyed by name such as `like`.
+    pub async fn set_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        key: &str,
+        on: bool,
+    ) -> Result<()> {
+        let url = format!(
+            "{TEAMS}/api/chatsvc/{}/v1/users/ME/conversations/{}/messages/{}/properties?name=emotions",
+            self.region,
+            urlencode(conversation_id),
+            urlencode(message_id)
+        );
+        let body = json!({
+            "emotions": { "key": key, "value": chrono::Utc::now().timestamp_millis() }
+        });
+        let _: Value = self
+            .call(scope::CHAT, &url, |http, token| {
+                let request = if on {
+                    http.put(&url)
+                } else {
+                    http.delete(&url)
+                };
+                request.bearer_auth(token).json(&body)
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Searches message history via the Graph search API.
     pub async fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         let query: String = query

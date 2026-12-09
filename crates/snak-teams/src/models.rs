@@ -222,7 +222,9 @@ impl Message {
             .collect()
     }
 
-    pub fn reactions(&self) -> Vec<Reaction> {
+    /// Reactions with at least one person; `mine` when `me_id` (the bare
+    /// id, not the `8:orgid:` MRI) is among them.
+    pub fn reactions(&self, me_id: &str) -> Vec<Reaction> {
         let Some(raw) = self.properties.as_ref().and_then(|p| p.get("emotions")) else {
             return Vec::new();
         };
@@ -235,8 +237,13 @@ impl Message {
             .into_iter()
             .filter(|e| !e.users.is_empty())
             .map(|e| Reaction {
-                key: e.key,
+                mine: e.users.iter().any(|u| {
+                    u["mri"]
+                        .as_str()
+                        .is_some_and(|mri| mri.rsplit(':').next() == Some(me_id))
+                }),
                 count: e.users.len(),
+                key: e.key,
             })
             .collect()
     }
@@ -261,6 +268,7 @@ struct RawEmotion {
 pub struct Reaction {
     pub key: String,
     pub count: usize,
+    pub mine: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -325,6 +333,28 @@ pub struct Person {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactions_know_which_ones_are_mine() {
+        let emotions = serde_json::json!([
+            { "key": "like", "users": [
+                { "mri": "8:orgid:someone", "time": 1, "value": "" },
+                { "mri": "8:orgid:me-guid", "time": 2, "value": "" }
+            ]},
+            { "key": "heart", "users": [ { "mri": "8:orgid:someone", "time": 3, "value": "" } ]},
+            { "key": "sad", "users": [] }
+        ]);
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "properties": { "emotions": emotions.to_string() }
+        }))
+        .expect("parses");
+        let reactions = message.reactions("me-guid");
+        let summary: Vec<_> = reactions
+            .iter()
+            .map(|r| (r.key.as_str(), r.count, r.mine))
+            .collect();
+        assert_eq!(summary, [("like", 2, true), ("heart", 1, false)]);
+    }
 
     #[test]
     fn both_spellings_of_a_field_still_parse() {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Message,
-    MessageId, MessagesPage, PersonMatch, Profile, Reaction, SearchResult,
+    MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, SearchResult,
 };
 use tokio::sync::mpsc;
 
@@ -401,6 +401,46 @@ impl ChatBackend for TeamsBackend {
                 Address::Chat { id, .. } => id,
             };
             Ok(self.client.delete_message(&target, &message.0).await?)
+        })
+    }
+
+    fn quick_reactions(&self) -> &'static [QuickReaction] {
+        QUICK_REACTIONS
+    }
+
+    fn react<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        message: &'a MessageId,
+        key: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let target = match self.address(id)? {
+                Address::Channel { channel_id, .. } => channel_id,
+                Address::Chat { id, .. } => id,
+            };
+            Ok(self
+                .client
+                .set_reaction(&target, &message.0, key, true)
+                .await?)
+        })
+    }
+
+    fn unreact<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        message: &'a MessageId,
+        key: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let target = match self.address(id)? {
+                Address::Channel { channel_id, .. } => channel_id,
+                Address::Chat { id, .. } => id,
+            };
+            Ok(self
+                .client
+                .set_reaction(&target, &message.0, key, false)
+                .await?)
         })
     }
 
@@ -922,11 +962,13 @@ fn to_message(message: &models::Message, me_id: &str) -> Option<Message> {
         body,
         edited: message.is_edited(),
         reactions: message
-            .reactions()
+            .reactions(me_id)
             .into_iter()
             .map(|r| Reaction {
                 emoji: reaction_glyph(&r.key),
                 count: r.count,
+                mine: r.mine,
+                key: r.key,
             })
             .collect(),
         images: if message_type.starts_with("RichText/Html") {
@@ -1478,6 +1520,34 @@ fn invisible(c: char) -> bool {
             | '\u{e0000}'..='\u{e007f}')
         || (c as u32 & 0xfffe) == 0xfffe
 }
+
+/// The six reactions every Teams client offers on hover.
+const QUICK_REACTIONS: &[QuickReaction] = &[
+    QuickReaction {
+        key: "like",
+        emoji: "👍",
+    },
+    QuickReaction {
+        key: "heart",
+        emoji: "❤️",
+    },
+    QuickReaction {
+        key: "laugh",
+        emoji: "😆",
+    },
+    QuickReaction {
+        key: "surprised",
+        emoji: "😮",
+    },
+    QuickReaction {
+        key: "sad",
+        emoji: "😢",
+    },
+    QuickReaction {
+        key: "angry",
+        emoji: "😠",
+    },
+];
 
 /// Teams' reaction names, with the aliases other clients send, and the
 /// emoji each one shows as.

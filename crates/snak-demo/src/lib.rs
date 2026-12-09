@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, LoginPrompt, Me, Message, MessageId, MessagesPage,
-    PersonMatch, Profile, Reaction,
+    PersonMatch, Profile, QuickReaction, Reaction,
 };
 use tokio::sync::mpsc;
 
@@ -23,6 +23,51 @@ const DEMO_CALL_AFTER: Duration = Duration::from_secs(5);
 const DEMO_RING_FOR: Duration = Duration::from_secs(30);
 /// The demo pages like a real service, so scrolling up has history to load.
 const PAGE: usize = 20;
+const QUICK_REACTIONS: &[QuickReaction] = &[
+    QuickReaction {
+        key: "like",
+        emoji: "👍",
+    },
+    QuickReaction {
+        key: "heart",
+        emoji: "❤️",
+    },
+    QuickReaction {
+        key: "laugh",
+        emoji: "😆",
+    },
+    QuickReaction {
+        key: "surprised",
+        emoji: "😮",
+    },
+    QuickReaction {
+        key: "sad",
+        emoji: "😢",
+    },
+    QuickReaction {
+        key: "angry",
+        emoji: "😠",
+    },
+];
+
+fn find_message<'a>(messages: &'a mut [Message], id: &MessageId) -> Option<&'a mut Message> {
+    for message in messages {
+        if &message.id == id {
+            return Some(message);
+        }
+        if let Some(reply) = message.replies.iter_mut().find(|r| &r.id == id) {
+            return Some(reply);
+        }
+    }
+    None
+}
+
+fn quick_emoji(key: &str) -> String {
+    QUICK_REACTIONS
+        .iter()
+        .find(|q| q.key == key)
+        .map_or_else(|| format!(":{key}:"), |q| q.emoji.to_string())
+}
 
 struct Person {
     id: &'static str,
@@ -102,6 +147,22 @@ impl DemoBackend {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn with_message(
+        &self,
+        conversation: &ConversationId,
+        id: &MessageId,
+        change: impl FnOnce(&mut Message),
+    ) -> Result<(), ChatError> {
+        let mut state = self.state();
+        let thread = state
+            .thread(conversation)
+            .ok_or_else(|| ChatError::Other(format!("no conversation {}", conversation.0)))?;
+        let found = find_message(&mut thread.messages, id)
+            .ok_or_else(|| ChatError::Other("no such message".into()))?;
+        change(found);
+        Ok(())
+    }
+
     /// Posts the next scripted message; returns where it landed.
     fn simulate_activity(&self) -> Option<ConversationId> {
         const SCRIPT: [(&str, &str, &str); 4] = [
@@ -152,6 +213,34 @@ impl Default for DemoBackend {
 impl ChatBackend for DemoBackend {
     fn me(&self) -> &Me {
         &self.me
+    }
+
+    fn quick_reactions(&self) -> &'static [QuickReaction] {
+        QUICK_REACTIONS
+    }
+
+    fn react<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        message: &'a MessageId,
+        key: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        let result = self.with_message(id, message, |m| {
+            m.set_my_reaction(key, &quick_emoji(key), true)
+        });
+        Box::pin(async move { result })
+    }
+
+    fn unreact<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        message: &'a MessageId,
+        key: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        let result = self.with_message(id, message, |m| {
+            m.set_my_reaction(key, &quick_emoji(key), false)
+        });
+        Box::pin(async move { result })
     }
 
     fn conversations(&self) -> BoxFuture<'_, Vec<Conversation>> {
@@ -527,12 +616,16 @@ fn seed(now: DateTime<Utc>) -> State {
     );
     releases_post.reactions = vec![
         Reaction {
+            key: "partypopper".into(),
             emoji: "🎉".into(),
             count: 4,
+            mine: false,
         },
         Reaction {
+            key: "like".into(),
             emoji: "👍".into(),
             count: 2,
+            mine: true,
         },
     ];
     releases_post.replies = vec![
@@ -573,8 +666,10 @@ fn seed(now: DateTime<Utc>) -> State {
     ];
 
     backend_post.reactions = vec![Reaction {
+        key: "pray".into(),
         emoji: "🙏".into(),
         count: 2,
+        mine: false,
     }];
     let mut deploy_post = message(
         id(),
@@ -583,8 +678,10 @@ fn seed(now: DateTime<Utc>) -> State {
         "<p>Heads up: the new order queue goes to <b>staging</b> at 14:00. Shout if you have anything in flight.</p>",
     );
     deploy_post.reactions = vec![Reaction {
+        key: "like".into(),
         emoji: "👍".into(),
         count: 3,
+        mine: false,
     }];
     // The markup Teams sends for a code block: the language on the <pre>,
     // <br> between lines.

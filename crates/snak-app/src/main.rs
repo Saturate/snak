@@ -89,7 +89,7 @@ fn connector() -> Arc<dyn Connector> {
 }
 
 // Lucide icons Snak uses beyond GPUI Kit's default set.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Users, Phone]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Users, Phone, PhoneOff, MicOff]);
 
 /// GPUI Kit's default icons, then [`ExtraIcons`].
 struct SnakAssets;

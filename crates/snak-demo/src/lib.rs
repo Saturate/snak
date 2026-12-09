@@ -21,6 +21,8 @@ const ACTIVITY_EVERY: Duration = Duration::from_secs(40);
 const SNAK_DEMO_CALL: &str = "SNAK_DEMO_CALL";
 const DEMO_CALL_AFTER: Duration = Duration::from_secs(5);
 const DEMO_RING_FOR: Duration = Duration::from_secs(30);
+const DEMO_PICKS_UP_AFTER: Duration = Duration::from_secs(2);
+const DEMO_CONNECTS_AFTER: Duration = Duration::from_millis(600);
 /// The demo pages like a real service, so scrolling up has history to load.
 const PAGE: usize = 20;
 const QUICK_REACTIONS: &[QuickReaction] = &[
@@ -135,6 +137,7 @@ impl State {
 pub struct DemoBackend {
     me: Me,
     state: Mutex<State>,
+    events: Mutex<Option<mpsc::Sender<Event>>>,
 }
 
 impl DemoBackend {
@@ -161,6 +164,13 @@ impl DemoBackend {
             .ok_or_else(|| ChatError::Other("no such message".into()))?;
         change(found);
         Ok(())
+    }
+
+    fn events(&self) -> Option<mpsc::Sender<Event>> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Posts the next scripted message; returns where it landed.
@@ -206,6 +216,7 @@ impl Default for DemoBackend {
                 display_name: "Demo User".into(),
             },
             state: Mutex::new(seed(Utc::now())),
+            events: Mutex::new(None),
         }
     }
 }
@@ -367,6 +378,66 @@ impl ChatBackend for DemoBackend {
         Some("https://example.com/demo-call".into())
     }
 
+    fn calls_in_app(&self) -> bool {
+        true
+    }
+
+    fn place_call<'a>(&'a self, conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
+        let mut state = self.state();
+        let call = CallId(format!("demo-out-{}", state.new_id().0));
+        let with = match state.thread(conversation) {
+            Some(thread) if !thread.conversation.is_channel() => thread.conversation.title.clone(),
+            Some(_) => {
+                return Box::pin(async {
+                    Err(ChatError::Other("channels can't be called".into()))
+                });
+            }
+            None => {
+                let missing = format!("no conversation {}", conversation.0);
+                return Box::pin(async move { Err(ChatError::Other(missing)) });
+            }
+        };
+        drop(state);
+        let events = self.events();
+        Box::pin(async move {
+            connect_later(events, call.clone(), with, DEMO_PICKS_UP_AFTER);
+            Ok(call)
+        })
+    }
+
+    fn answer<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        let events = self.events();
+        let call = call.clone();
+        Box::pin(async move {
+            connect_later(
+                events,
+                call,
+                person("maja").to_string(),
+                DEMO_CONNECTS_AFTER,
+            );
+            Ok(())
+        })
+    }
+
+    fn decline<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn hang_up<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        let events = self.events();
+        let ended = Event::CallEnded(call.clone());
+        Box::pin(async move {
+            if let Some(events) = events {
+                events.send(ended).await.ok();
+            }
+            Ok(())
+        })
+    }
+
+    fn set_muted<'a>(&'a self, _call: &'a CallId, _muted: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
         let query = query.trim().to_lowercase();
         let found = PEOPLE
@@ -411,6 +482,7 @@ impl ChatBackend for DemoBackend {
 
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(16);
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         let weak = Arc::downgrade(&self);
         tokio::spawn(async move {
             if tx.send(Event::Connected).await.is_err() {
@@ -442,6 +514,18 @@ impl ChatBackend for DemoBackend {
         });
         rx
     }
+}
+
+/// Reports `call` as connected after `after`, the way a service would once
+/// the other side picks up.
+fn connect_later(events: Option<mpsc::Sender<Event>>, call: CallId, with: String, after: Duration) {
+    let Some(events) = events else {
+        return;
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        events.send(Event::CallConnected { call, with }).await.ok();
+    });
 }
 
 /// `SNAK_DEMO_CALL=<seconds>` rings once that long after connecting
@@ -836,6 +920,76 @@ fn seed(now: DateTime<Utc>) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn next_call_event(events: &mut mpsc::Receiver<Event>) -> Event {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("call event within 5 s")
+                .expect("event stream stays open");
+            if matches!(event, Event::CallConnected { .. } | Event::CallEnded(_)) {
+                return event;
+            }
+        }
+    }
+
+    fn run<T>(test: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(test)
+    }
+
+    #[test]
+    fn answering_a_demo_call_connects_it_with_the_caller() {
+        run(async {
+            let backend = Arc::new(DemoBackend::default());
+            let mut events = backend.clone().subscribe();
+            let call = CallId("demo-call".into());
+            backend.answer(&call).await.expect("answers");
+            match next_call_event(&mut events).await {
+                Event::CallConnected {
+                    call: connected,
+                    with,
+                } => {
+                    assert_eq!(connected, call);
+                    assert_eq!(with, "Maja Holm");
+                }
+                other => panic!("expected CallConnected, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn placing_a_call_connects_and_hanging_up_ends_it() {
+        run(async {
+            let backend = Arc::new(DemoBackend::default());
+            let mut events = backend.clone().subscribe();
+            let call = backend
+                .place_call(&ConversationId("dm-maja".into()))
+                .await
+                .expect("places");
+            let first = next_call_event(&mut events).await;
+            assert!(matches!(first, Event::CallConnected { call: ref c, .. } if *c == call));
+            backend.hang_up(&call).await.expect("hangs up");
+            let ended = next_call_event(&mut events).await;
+            assert!(matches!(ended, Event::CallEnded(ref c) if *c == call));
+        });
+    }
+
+    #[test]
+    fn channels_cannot_be_called() {
+        let backend = DemoBackend::default();
+        let channel = backend
+            .state()
+            .threads
+            .iter()
+            .find(|t| t.conversation.is_channel())
+            .map(|t| t.conversation.id.clone())
+            .expect("demo has a channel");
+        assert!(block_on(backend.place_call(&channel)).is_err());
+    }
 
     fn block_on<T>(future: BoxFuture<'_, T>) -> snak_chat::Result<T> {
         tokio::runtime::Builder::new_current_thread()

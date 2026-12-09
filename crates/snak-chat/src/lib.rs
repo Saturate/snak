@@ -270,6 +270,14 @@ pub enum Event {
     },
     /// The call stopped ringing: answered on another device, or ended.
     CallStopped(CallId),
+    /// A call answered or placed in Snak has media flowing. `with` is a
+    /// display name, empty when unknown.
+    CallConnected {
+        call: CallId,
+        with: String,
+    },
+    /// A call in Snak is over, hung up by either side or dropped.
+    CallEnded(CallId),
     /// The service says it dropped pushes; refetch what is on screen.
     MissedUpdates,
 }
@@ -309,6 +317,38 @@ pub trait ChatBackend: Send + Sync {
 
     /// Link that hands a call for this conversation to another app, if any.
     fn call_url(&self, id: &ConversationId) -> Option<String>;
+
+    /// Calls can run inside Snak rather than being handed to another app
+    /// through [`ChatBackend::call_url`] and [`ChatBackend::answer_url`].
+    fn calls_in_app(&self) -> bool {
+        false
+    }
+
+    /// Starts a call in this conversation. [`Event::CallConnected`] follows
+    /// once the other side picks up.
+    fn place_call<'a>(&'a self, _conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Answers a ringing call. [`Event::CallConnected`] follows.
+    fn answer<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Turns a ringing call down, so the caller stops waiting.
+    fn decline<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Leaves a call placed or answered in Snak.
+    fn hang_up<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Stops (`true`) or resumes sending the microphone.
+    fn set_muted<'a>(&'a self, _call: &'a CallId, _muted: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
 
     /// People in the directory whose name or mail matches, never the user.
     fn search_people<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {

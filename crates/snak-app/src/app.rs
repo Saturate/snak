@@ -6246,6 +6246,84 @@ mod ui_tests {
             == Some((1, false))));
     }
 
+    #[cfg(feature = "calls")]
+    fn call(snak: &Snak) -> Option<(Option<String>, String, bool, bool)> {
+        snak.active_call.as_ref().map(|c| {
+            (
+                c.call.as_ref().map(|id| id.0.clone()),
+                c.with.clone(),
+                c.connected_at.is_some(),
+                c.muted,
+            )
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn answering_a_ringing_call_connects_it_and_hanging_up_ends_it(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        window
+            .update(cx, |snak, _, cx| {
+                snak.ring(
+                    super::CallId("demo-call".into()),
+                    "Maja Holm".into(),
+                    false,
+                    cx,
+                );
+                snak.answer_call(cx);
+                assert!(snak.ringing.is_none());
+                assert_eq!(
+                    call(snak),
+                    Some((Some("demo-call".into()), "Maja Holm".into(), false, false))
+                );
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.2)));
+        window
+            .update(cx, |snak, _, cx| snak.hang_up(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.active_call.is_none()));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_placed_call_connects_and_can_be_muted(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(
+            |(id, with, connected, _)| id.is_some() && with == "Maja Holm" && connected
+        )));
+        window
+            .update(cx, |snak, _, cx| snak.toggle_mute(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.3)));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_second_ring_cannot_be_answered_during_a_call(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        window
+            .update(cx, |snak, _, cx| {
+                snak.ring(
+                    super::CallId("second".into()),
+                    "Jonas Berg".into(),
+                    false,
+                    cx,
+                );
+                snak.answer_call(cx);
+                assert!(call(snak).is_some_and(|(id, ..)| id.as_deref() != Some("second")));
+            })
+            .expect("window open");
+    }
+
     #[gpui_kit::test]
     fn demo_signs_in_and_lists_its_conversations(cx: &mut TestAppContext) {
         let window = signed_in(cx);

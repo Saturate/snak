@@ -7,6 +7,11 @@
 //! inbound SRTP decoded to PCM for an [`AudioSink`]. The same socket keeps
 //! answering the peer's ICE checks (RFC 7983 demultiplexing) and carries
 //! SRTCP sender reports.
+//!
+//! An optional H.264 video stream runs next to the audio, on the same socket
+//! (told apart by payload type) or on its own, with its own SSRC and SRTP
+//! context. Loss on the inbound video sends a PLI; a PLI or FIR from the
+//! peer asks the [`VideoSource`] for a keyframe.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,12 +27,16 @@ use crate::ice::IceAgent;
 use crate::rtcp::{self, RtpRecvStats, RtpSendStats};
 use crate::rtp;
 use crate::srtp::{self, SrtpContext, SrtpKeyingMaterial};
+use crate::video::{self, AccessUnit, Depacketizer, Packetizer, Wrapping};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(rtp::PACKET_INTERVAL_MS);
 const RTCP_INTERVAL: Duration = Duration::from_secs(5);
 const RECV_BUFFER_LEN: usize = 2048;
 const RTCP_CNAME: &str = "snak";
 const SAMPLE_RATE_HZ: f64 = 8000.0;
+const VIDEO_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MIN_PLI_INTERVAL: Duration = Duration::from_millis(250);
+const RTP_PAYLOAD_TYPE_MASK: u8 = 0x7F;
 
 /// Gives the send loop one 20 ms frame (160 samples at 8 kHz) per tick.
 /// `None` sends silence for that tick. Called on the runtime, so it must
@@ -120,6 +129,71 @@ impl AudioSink for NullSink {
     fn play(&mut self, _frame: Vec<i16>) {}
 }
 
+/// One encoded frame for the video send loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrame {
+    /// NAL units behind 3- or 4-byte start codes (Annex B).
+    pub annex_b: Vec<u8>,
+    /// 90 kHz RTP timestamp; [`video::VideoClock`] gives one.
+    pub timestamp: u32,
+}
+
+/// Gives the send loop encoded frames. Polled every 10 ms; `None` means no
+/// frame is ready yet. Called on the runtime, so it must not block.
+pub trait VideoSource: Send + 'static {
+    fn next_access_unit(&mut self) -> Option<VideoFrame>;
+    /// The peer lost data or can't decode: make the next frame a keyframe.
+    fn request_keyframe(&mut self);
+}
+
+/// Receives each complete access unit a decoder can start from or continue
+/// with. Called on the runtime, so it must not block; drop frames rather
+/// than wait.
+pub trait VideoSink: Send + 'static {
+    fn show(&mut self, unit: AccessUnit);
+}
+
+/// A socket of its own for video, when its m-line has its own ICE and port.
+pub struct VideoTransport {
+    pub socket: Arc<UdpSocket>,
+    pub remote_addr: SocketAddr,
+    /// Answers the peer's ICE checks on this socket. `None` ignores them.
+    pub ice: Option<IceAgent>,
+}
+
+impl std::fmt::Debug for VideoTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoTransport").finish_non_exhaustive()
+    }
+}
+
+/// The video half of a session.
+pub struct VideoConfig {
+    /// From the peer's SDP; must differ from the audio payload type.
+    pub payload_type: u8,
+    pub wrapping: Wrapping,
+    /// Largest RTP payload; [`video::DEFAULT_MTU`] suits most paths.
+    pub mtu: usize,
+    /// Our SDES key from the video m-line.
+    pub local_key: SrtpKeyingMaterial,
+    /// The peer's SDES key from its video m-line.
+    pub remote_key: SrtpKeyingMaterial,
+    pub source: Box<dyn VideoSource>,
+    pub sink: Box<dyn VideoSink>,
+    /// `None` shares the audio socket. Teams gives video its own ICE
+    /// credentials and port (no BUNDLE), which needs `Some`.
+    pub transport: Option<VideoTransport>,
+}
+
+impl std::fmt::Debug for VideoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoConfig")
+            .field("payload_type", &self.payload_type)
+            .field("mtu", &self.mtu)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Counters for one session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MediaStats {
@@ -134,6 +208,17 @@ pub struct MediaStats {
     /// Datagrams from an address other than the selected peer, or that are
     /// none of STUN, RTP or RTCP.
     pub ignored: u64,
+    pub video_packets_sent: u64,
+    pub video_packets_received: u64,
+    /// Access units handed to the [`VideoSink`].
+    pub video_frames_received: u64,
+    /// Access units thrown away as incomplete, malformed, oversized, or
+    /// waiting for a keyframe.
+    pub video_frames_dropped: u64,
+    /// Picture loss indications sent to the peer.
+    pub pli_sent: u64,
+    /// PLI and FIR from the peer handed to the [`VideoSource`].
+    pub keyframe_requests: u64,
 }
 
 /// What a session needs once ICE has picked a path.
@@ -147,12 +232,15 @@ pub struct SessionConfig {
     pub remote_key: SrtpKeyingMaterial,
     /// Answers the peer's ICE checks during the call. `None` ignores them.
     pub ice: Option<IceAgent>,
+    /// `None` makes an audio-only session.
+    pub video: Option<VideoConfig>,
 }
 
 impl std::fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionConfig")
             .field("remote_addr", &self.remote_addr)
+            .field("video", &self.video)
             .finish_non_exhaustive()
     }
 }
@@ -163,6 +251,89 @@ struct Shared {
     send: Mutex<RtpSendStats>,
     recv: Mutex<RecvState>,
     muted: AtomicBool,
+}
+
+struct VideoShared {
+    srtp: Mutex<SrtpContext>,
+    ssrc: u32,
+    payload_type: u8,
+    remote_ssrc: Mutex<Option<u32>>,
+    keyframe_requested: AtomicBool,
+}
+
+impl VideoShared {
+    fn take_feedback(&self, blocks: &[rtcp::RtcpBlock]) {
+        let asked = blocks.iter().any(|block| match block {
+            rtcp::RtcpBlock::PictureLoss { media, .. } => *media == self.ssrc,
+            rtcp::RtcpBlock::FullIntraRequest { targets, .. } => targets.contains(&self.ssrc),
+            _ => false,
+        });
+        if asked {
+            self.keyframe_requested.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct VideoRx {
+    shared: Arc<VideoShared>,
+    depacketizer: Depacketizer,
+    sink: Box<dyn VideoSink>,
+    last_pli: Option<time::Instant>,
+}
+
+impl VideoRx {
+    async fn receive(
+        &mut self,
+        socket: &UdpSocket,
+        remote: SocketAddr,
+        shared: &Shared,
+        data: &[u8],
+    ) {
+        let plain = srtp::unprotect(&mut lock(&self.shared.srtp), data);
+        let Some(plain) = plain.ok().filter(|p| p.len() >= rtp::RTP_HEADER_SIZE) else {
+            lock(&shared.stats).rejected += 1;
+            return;
+        };
+        let ssrc = u32::from_be_bytes([plain[8], plain[9], plain[10], plain[11]]);
+        let previous = lock(&self.shared.remote_ssrc).replace(ssrc);
+        if previous.is_some_and(|p| p != ssrc) {
+            self.depacketizer = Depacketizer::new();
+        }
+        let out = self.depacketizer.push_packet(&plain);
+        {
+            let mut stats = lock(&shared.stats);
+            stats.video_packets_received += 1;
+            stats.video_frames_received += out.frames.len() as u64;
+            stats.video_frames_dropped = self.depacketizer.stats().dropped_frames;
+        }
+        for frame in out.frames {
+            self.sink.show(frame);
+        }
+        if out.keyframe_needed {
+            self.send_pli(socket, remote, shared).await;
+        }
+    }
+
+    async fn send_pli(&mut self, socket: &UdpSocket, remote: SocketAddr, shared: &Shared) {
+        let now = time::Instant::now();
+        if self
+            .last_pli
+            .is_some_and(|sent| now.duration_since(sent) < MIN_PLI_INTERVAL)
+        {
+            return;
+        }
+        let Some(media) = *lock(&self.shared.remote_ssrc) else {
+            return;
+        };
+        let pli = rtcp::build_pli(self.shared.ssrc, media);
+        let protected = srtp::protect_rtcp(&mut lock(&self.shared.srtp), &pli);
+        if let Ok(protected) = protected
+            && socket.send_to(&protected, remote).await.is_ok()
+        {
+            self.last_pli = Some(now);
+            lock(&shared.stats).pli_sent += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -213,7 +384,7 @@ impl MediaSession {
             recv: Mutex::new(RecvState::default()),
             muted: AtomicBool::new(false),
         });
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(send_loop(
                 config.socket.clone(),
                 config.remote_addr,
@@ -226,14 +397,65 @@ impl MediaSession {
                 config.remote_addr,
                 shared.clone(),
             )),
-            tokio::spawn(recv_loop(
-                config.socket,
-                config.remote_addr,
-                shared.clone(),
-                config.ice,
-                sink,
-            )),
         ];
+        let mut video_on_audio_socket = None;
+        if let Some(video) = config.video {
+            if video.payload_type == rtp::PT_PCMU {
+                anyhow::bail!("video can't use the audio payload type");
+            }
+            let packetizer = Packetizer::new(
+                random_ssrc()?,
+                video.payload_type,
+                video.mtu,
+                video.wrapping,
+            )?;
+            let video_shared = Arc::new(VideoShared {
+                srtp: Mutex::new(srtp::create_context(&video.local_key, &video.remote_key)),
+                ssrc: packetizer.ssrc(),
+                payload_type: video.payload_type,
+                remote_ssrc: Mutex::new(None),
+                keyframe_requested: AtomicBool::new(false),
+            });
+            let rx = VideoRx {
+                shared: video_shared.clone(),
+                depacketizer: Depacketizer::new(),
+                sink: video.sink,
+                last_pli: None,
+            };
+            let (socket, remote) = match video.transport {
+                Some(transport) => {
+                    tasks.push(tokio::spawn(recv_loop(
+                        transport.socket.clone(),
+                        transport.remote_addr,
+                        shared.clone(),
+                        transport.ice,
+                        None,
+                        Some(rx),
+                    )));
+                    (transport.socket, transport.remote_addr)
+                }
+                None => {
+                    video_on_audio_socket = Some(rx);
+                    (config.socket.clone(), config.remote_addr)
+                }
+            };
+            tasks.push(tokio::spawn(video_send_loop(
+                socket,
+                remote,
+                shared.clone(),
+                video_shared,
+                packetizer,
+                video.source,
+            )));
+        }
+        tasks.push(tokio::spawn(recv_loop(
+            config.socket,
+            config.remote_addr,
+            shared.clone(),
+            config.ice,
+            Some(sink),
+            video_on_audio_socket,
+        )));
         Ok(Self {
             shared,
             local_addr,
@@ -345,6 +567,37 @@ async fn send_loop(
     }
 }
 
+async fn video_send_loop(
+    socket: Arc<UdpSocket>,
+    remote: SocketAddr,
+    shared: Arc<Shared>,
+    video: Arc<VideoShared>,
+    mut packetizer: Packetizer,
+    mut source: Box<dyn VideoSource>,
+) {
+    let mut interval = time::interval(VIDEO_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if video.keyframe_requested.swap(false, Ordering::Relaxed) {
+            source.request_keyframe();
+            lock(&shared.stats).keyframe_requests += 1;
+        }
+        let Some(frame) = source.next_access_unit() else {
+            continue;
+        };
+        let nals = video::split_annex_b(&frame.annex_b);
+        for packet in packetizer.packetize(&nals, frame.timestamp) {
+            let protected = srtp::protect(&mut lock(&video.srtp), &packet);
+            if let Ok(protected) = protected
+                && socket.send_to(&protected, remote).await.is_ok()
+            {
+                lock(&shared.stats).video_packets_sent += 1;
+            }
+        }
+    }
+}
+
 async fn rtcp_loop(socket: Arc<UdpSocket>, remote: SocketAddr, shared: Arc<Shared>) {
     let mut interval = time::interval(RTCP_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -370,7 +623,8 @@ async fn recv_loop(
     remote: SocketAddr,
     shared: Arc<Shared>,
     ice: Option<IceAgent>,
-    mut sink: Box<dyn AudioSink>,
+    mut audio: Option<Box<dyn AudioSink>>,
+    mut video: Option<VideoRx>,
 ) {
     let mut buf = [0u8; RECV_BUFFER_LEN];
     loop {
@@ -393,46 +647,64 @@ async fn recv_loop(
                 }
             }
             Datagram::Rtp if from == remote => {
-                let plain = srtp::unprotect(&mut lock(&shared.srtp), data);
-                let packet = plain.and_then(|p| rtp::decode(&p));
-                match packet {
-                    Ok(packet) => {
-                        lock(&shared.stats).packets_received += 1;
-                        {
-                            let mut recv = lock(&shared.recv);
-                            recv.remote_ssrc = packet.ssrc;
-                            recv.stats.packets_received =
-                                recv.stats.packets_received.wrapping_add(1);
-                            recv.stats.highest_seq = recv
-                                .stats
-                                .highest_seq
-                                .max(u32::from(packet.sequence_number));
-                        }
-                        if packet.payload_type == rtp::PT_PCMU {
-                            sink.play(
-                                packet
-                                    .payload
-                                    .iter()
-                                    .map(|&b| rtp::ulaw_to_linear(b))
-                                    .collect(),
-                            );
-                        }
+                let payload_type = data[1] & RTP_PAYLOAD_TYPE_MASK;
+                match (&mut video, &mut audio) {
+                    (Some(video), _) if video.shared.payload_type == payload_type => {
+                        video.receive(&socket, remote, &shared, data).await;
                     }
-                    Err(_) => lock(&shared.stats).rejected += 1,
+                    (_, Some(sink)) => receive_audio(&shared, sink.as_mut(), data),
+                    _ => lock(&shared.stats).ignored += 1,
                 }
             }
             Datagram::Rtcp if from == remote => {
-                let plain = srtp::unprotect_rtcp(&mut lock(&shared.srtp), data);
-                match plain {
-                    Ok(report) => {
-                        let _ = rtcp::parse_rtcp(&report);
+                let report = audio
+                    .as_ref()
+                    .and_then(|_| srtp::unprotect_rtcp(&mut lock(&shared.srtp), data).ok())
+                    .or_else(|| {
+                        let video = video.as_ref()?;
+                        srtp::unprotect_rtcp(&mut lock(&video.shared.srtp), data).ok()
+                    });
+                match report {
+                    Some(report) => {
+                        let blocks = rtcp::parse_rtcp(&report);
+                        if let Some(video) = &video {
+                            video.shared.take_feedback(&blocks);
+                        }
                         lock(&shared.stats).rtcp_received += 1;
                     }
-                    Err(_) => lock(&shared.stats).rejected += 1,
+                    None => lock(&shared.stats).rejected += 1,
                 }
             }
             _ => lock(&shared.stats).ignored += 1,
         }
+    }
+}
+
+fn receive_audio(shared: &Shared, sink: &mut dyn AudioSink, data: &[u8]) {
+    let plain = srtp::unprotect(&mut lock(&shared.srtp), data);
+    let packet = plain.and_then(|p| rtp::decode(&p));
+    let Ok(packet) = packet else {
+        lock(&shared.stats).rejected += 1;
+        return;
+    };
+    lock(&shared.stats).packets_received += 1;
+    {
+        let mut recv = lock(&shared.recv);
+        recv.remote_ssrc = packet.ssrc;
+        recv.stats.packets_received = recv.stats.packets_received.wrapping_add(1);
+        recv.stats.highest_seq = recv
+            .stats
+            .highest_seq
+            .max(u32::from(packet.sequence_number));
+    }
+    if packet.payload_type == rtp::PT_PCMU {
+        sink.play(
+            packet
+                .payload
+                .iter()
+                .map(|&b| rtp::ulaw_to_linear(b))
+                .collect(),
+        );
     }
 }
 
@@ -534,6 +806,7 @@ mod tests {
                 local_key: key_a.clone(),
                 remote_key: key_b.clone(),
                 ice: Some(agent_a),
+                video: None,
             },
             Box::new(ToneSource::default()),
             Box::new(NullSink),
@@ -547,6 +820,7 @@ mod tests {
                 local_key: key_b,
                 remote_key: key_a,
                 ice: Some(agent_b),
+                video: None,
             },
             Box::new(SilenceSource),
             Box::new(sink),
@@ -647,6 +921,7 @@ mod tests {
                 local_key: key_b.clone(),
                 remote_key: key_peer.clone(),
                 ice: None,
+                video: None,
             },
             Box::new(SilenceSource),
             Box::new(sink),
@@ -712,6 +987,313 @@ mod tests {
         );
         pair.a.stop().await;
         pair.b.stop().await;
+    }
+
+    const VIDEO_PT: u8 = 96;
+    const TICKS_PER_FRAME: u32 = 3000;
+
+    fn synthetic_nal(header: u8, len: usize, index: u32) -> Vec<u8> {
+        std::iter::once(header)
+            .chain((1..len).map(|j| ((index as usize * 7 + j) % 255 + 1) as u8))
+            .collect()
+    }
+
+    struct ScriptedVideo {
+        index: u32,
+        keyframe_next: bool,
+        sent: Arc<Mutex<Vec<AccessUnit>>>,
+        keyframe_requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VideoSource for ScriptedVideo {
+        fn next_access_unit(&mut self) -> Option<VideoFrame> {
+            let i = self.index;
+            self.index += 1;
+            let nals = if std::mem::replace(&mut self.keyframe_next, false) {
+                vec![
+                    synthetic_nal(0x67, 10, i),
+                    synthetic_nal(0x68, 4, i),
+                    synthetic_nal(0x65, 3000, i),
+                ]
+            } else {
+                vec![synthetic_nal(0x41, 1500, i)]
+            };
+            let timestamp = i * TICKS_PER_FRAME;
+            lock(&self.sent).push(AccessUnit {
+                timestamp,
+                nals: nals.clone(),
+            });
+            Some(VideoFrame {
+                annex_b: video::to_annex_b(&nals),
+                timestamp,
+            })
+        }
+
+        fn request_keyframe(&mut self) {
+            self.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+            self.keyframe_next = true;
+        }
+    }
+
+    struct NoVideo;
+
+    impl VideoSource for NoVideo {
+        fn next_access_unit(&mut self) -> Option<VideoFrame> {
+            None
+        }
+        fn request_keyframe(&mut self) {}
+    }
+
+    struct ChannelVideoSink(tokio::sync::mpsc::Sender<AccessUnit>);
+
+    impl VideoSink for ChannelVideoSink {
+        fn show(&mut self, unit: AccessUnit) {
+            let _ = self.0.try_send(unit);
+        }
+    }
+
+    struct VideoCall {
+        a: MediaSession,
+        b: MediaSession,
+        heard_by_b: Receiver<Vec<i16>>,
+        shown_at_b: Receiver<AccessUnit>,
+        sent_by_a: Arc<Mutex<Vec<AccessUnit>>>,
+        keyframe_requests_at_a: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn video_config(
+        local: u8,
+        remote: u8,
+        source: Box<dyn VideoSource>,
+        sink: Box<dyn VideoSink>,
+        transport: Option<VideoTransport>,
+    ) -> VideoConfig {
+        VideoConfig {
+            payload_type: VIDEO_PT,
+            wrapping: Wrapping::Plain,
+            mtu: video::DEFAULT_MTU,
+            local_key: key(local),
+            remote_key: key(remote),
+            source,
+            sink,
+            transport,
+        }
+    }
+
+    /// A sends a tone and video to B. Both ends talk to `a_remote` and
+    /// `b_remote`, so a relay can sit between them.
+    fn start_video_call(
+        sockets: (Arc<UdpSocket>, Arc<UdpSocket>),
+        remotes: (SocketAddr, SocketAddr),
+        video_transports: (Option<VideoTransport>, Option<VideoTransport>),
+    ) -> VideoCall {
+        let sent_by_a = Arc::new(Mutex::new(Vec::new()));
+        let keyframe_requests_at_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = ScriptedVideo {
+            index: 0,
+            keyframe_next: true,
+            sent: sent_by_a.clone(),
+            keyframe_requests: keyframe_requests_at_a.clone(),
+        };
+        let (shown_tx, shown_at_b) = tokio::sync::mpsc::channel(4096);
+        let (null_tx, _) = tokio::sync::mpsc::channel(1);
+        let a = MediaSession::start(
+            SessionConfig {
+                socket: sockets.0,
+                remote_addr: remotes.0,
+                local_key: key(0x11),
+                remote_key: key(0x22),
+                ice: None,
+                video: Some(video_config(
+                    0x55,
+                    0x66,
+                    Box::new(source),
+                    Box::new(ChannelVideoSink(null_tx)),
+                    video_transports.0,
+                )),
+            },
+            Box::new(ToneSource::default()),
+            Box::new(NullSink),
+        )
+        .expect("a starts");
+        let (sink, heard_by_b) = ChannelSink::new(1024);
+        let b = MediaSession::start(
+            SessionConfig {
+                socket: sockets.1,
+                remote_addr: remotes.1,
+                local_key: key(0x22),
+                remote_key: key(0x11),
+                ice: None,
+                video: Some(video_config(
+                    0x66,
+                    0x55,
+                    Box::new(NoVideo),
+                    Box::new(ChannelVideoSink(shown_tx)),
+                    video_transports.1,
+                )),
+            },
+            Box::new(SilenceSource),
+            Box::new(sink),
+        )
+        .expect("b starts");
+        VideoCall {
+            a,
+            b,
+            heard_by_b,
+            shown_at_b,
+            sent_by_a,
+            keyframe_requests_at_a,
+        }
+    }
+
+    /// Forwards between `a` and `b`, dropping the `drop_nth` video packet
+    /// from `a`. Payload type and order are readable without the keys.
+    async fn relay(socket: Arc<UdpSocket>, a: SocketAddr, b: SocketAddr, drop_nth: usize) {
+        let mut buf = [0u8; RECV_BUFFER_LEN];
+        let mut video_from_a = 0;
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                continue;
+            };
+            let data = &buf[..len];
+            let to = if from == a { b } else { a };
+            if from == a
+                && classify(data) == Datagram::Rtp
+                && data[1] & RTP_PAYLOAD_TYPE_MASK == VIDEO_PT
+            {
+                video_from_a += 1;
+                if video_from_a == drop_nth {
+                    continue;
+                }
+            }
+            let _ = socket.send_to(data, to).await;
+        }
+    }
+
+    async fn next_unit(rx: &mut Receiver<AccessUnit>) -> AccessUnit {
+        time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a video frame within 2 s")
+            .expect("sink open")
+    }
+
+    fn assert_sent_intact(unit: &AccessUnit, sent: &Mutex<Vec<AccessUnit>>) {
+        let index = (unit.timestamp / TICKS_PER_FRAME) as usize;
+        assert_eq!(Some(unit), lock(sent).get(index), "frame {index} intact");
+    }
+
+    #[tokio::test]
+    async fn video_runs_next_to_audio_and_loss_brings_a_keyframe() {
+        const DROPPED_VIDEO_PACKET: usize = 20;
+        let (sock_a, sock_b, relay_sock) = (bind().await, bind().await, bind().await);
+        let addr_a = sock_a.local_addr().expect("a");
+        let addr_b = sock_b.local_addr().expect("b");
+        let relay_addr = relay_sock.local_addr().expect("relay");
+        let relay = tokio::spawn(relay(relay_sock, addr_a, addr_b, DROPPED_VIDEO_PACKET));
+        let mut call = start_video_call((sock_a, sock_b), (relay_addr, relay_addr), (None, None));
+
+        let first = next_unit(&mut call.shown_at_b).await;
+        assert_eq!(first.timestamp, 0);
+        assert!(first.is_keyframe());
+        assert_sent_intact(&first, &call.sent_by_a);
+
+        let mut last = first.timestamp;
+        let mut gap_seen = false;
+        let mut keyframe_after_gap = false;
+        let mut after_recovery = 0;
+        while after_recovery < 5 {
+            let unit = next_unit(&mut call.shown_at_b).await;
+            assert!(unit.timestamp > last, "frames arrive in order");
+            assert_sent_intact(&unit, &call.sent_by_a);
+            gap_seen |= unit.timestamp != last + TICKS_PER_FRAME;
+            if gap_seen && unit.is_keyframe() {
+                keyframe_after_gap = true;
+            }
+            if keyframe_after_gap {
+                after_recovery += 1;
+            }
+            assert!(
+                !gap_seen || keyframe_after_gap,
+                "the first frame after a gap is a keyframe"
+            );
+            last = unit.timestamp;
+        }
+        assert!(gap_seen && keyframe_after_gap);
+        assert!(
+            call.keyframe_requests_at_a.load(Ordering::Relaxed) >= 1,
+            "the PLI reached the source"
+        );
+        assert!(rms(&next_frame(&mut call.heard_by_b).await) > 10_000.0);
+
+        let at_a = call.a.stop().await;
+        let at_b = call.b.stop().await;
+        relay.abort();
+        assert!(at_b.pli_sent >= 1);
+        assert!(at_b.video_frames_dropped >= 1);
+        assert!(at_a.keyframe_requests >= 1);
+        assert_eq!(at_b.rejected, 0);
+        assert!(at_b.packets_received > 0 && at_b.video_packets_received > 0);
+    }
+
+    #[tokio::test]
+    async fn video_can_run_on_its_own_socket() {
+        let (audio_a, audio_b) = (bind().await, bind().await);
+        let (video_a, video_b) = (bind().await, bind().await);
+        let remotes = (
+            audio_b.local_addr().expect("b"),
+            audio_a.local_addr().expect("a"),
+        );
+        let transport = |socket: &Arc<UdpSocket>, peer: &Arc<UdpSocket>| VideoTransport {
+            socket: socket.clone(),
+            remote_addr: peer.local_addr().expect("peer"),
+            ice: None,
+        };
+        let transports = (
+            Some(transport(&video_a, &video_b)),
+            Some(transport(&video_b, &video_a)),
+        );
+        let mut call = start_video_call((audio_a, audio_b), remotes, transports);
+        for index in 0..5 {
+            let unit = next_unit(&mut call.shown_at_b).await;
+            assert_eq!(unit.timestamp, index * TICKS_PER_FRAME);
+            assert_sent_intact(&unit, &call.sent_by_a);
+        }
+        assert!(rms(&next_frame(&mut call.heard_by_b).await) > 10_000.0);
+        call.a.stop().await;
+        let at_b = call.b.stop().await;
+        assert_eq!(at_b.rejected, 0);
+        assert_eq!(at_b.pli_sent, 0);
+    }
+
+    #[test]
+    fn video_shares_no_payload_type_with_audio() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut config = video_config(1, 2, Box::new(NoVideo), Box::new(NullVideo), None);
+            config.payload_type = rtp::PT_PCMU;
+            let started = MediaSession::start(
+                SessionConfig {
+                    socket: bind().await,
+                    remote_addr: "127.0.0.1:9".parse().expect("addr"),
+                    local_key: key(1),
+                    remote_key: key(2),
+                    ice: None,
+                    video: Some(config),
+                },
+                Box::new(SilenceSource),
+                Box::new(NullSink),
+            );
+            assert!(started.is_err());
+        });
+    }
+
+    struct NullVideo;
+
+    impl VideoSink for NullVideo {
+        fn show(&mut self, _unit: AccessUnit) {}
     }
 
     #[test]

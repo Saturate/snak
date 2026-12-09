@@ -357,6 +357,7 @@ impl CallControl {
                 local_key,
                 remote_key: remote.key,
                 ice: Some(ice_for_media),
+                video: None,
             },
             source,
             Box::new(LevelSink { heard }),

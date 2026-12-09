@@ -5873,6 +5873,62 @@ mod ui_tests {
         }));
     }
 
+    fn releases_post(snak: &Snak) -> Option<&super::Message> {
+        snak.rows.iter().find(|m| match &m.body {
+            Body::Html(html) => html.contains("Release 4.2"),
+            _ => false,
+        })
+    }
+
+    fn reaction(snak: &Snak, key: &str) -> Option<(usize, bool)> {
+        releases_post(snak)?
+            .reactions
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| (r.count, r.mine))
+    }
+
+    fn react(
+        cx: &mut TestAppContext,
+        window: gpui_kit::WindowHandle<Snak>,
+        key: &str,
+        emoji: &str,
+        on: bool,
+    ) {
+        let (key, emoji) = (key.to_string(), emoji.to_string());
+        window
+            .update(cx, |snak, _, cx| {
+                let id = releases_post(snak).expect("release post shown").id.clone();
+                snak.set_reaction(id, key, emoji, on, cx);
+            })
+            .expect("window open");
+    }
+
+    #[gpui_kit::test]
+    fn reacting_adds_mine_and_survives_the_refetch(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-releases");
+        assert!(wait_for(cx, window, |snak| releases_post(snak).is_some()));
+        react(cx, window, "heart", "❤️", true);
+        let shown_at_once = window
+            .read_with(cx, |snak, _| reaction(snak, "heart"))
+            .expect("window open");
+        assert_eq!(shown_at_once, Some((1, true)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(wait_for(cx, window, |snak| reaction(snak, "heart")
+            == Some((1, true))));
+    }
+
+    #[gpui_kit::test]
+    fn taking_back_my_reaction_leaves_the_others(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-releases");
+        assert!(wait_for(cx, window, |snak| reaction(snak, "like") == Some((2, true))));
+        react(cx, window, "like", "👍", false);
+        assert!(wait_for(cx, window, |snak| reaction(snak, "like")
+            == Some((1, false))));
+    }
+
     #[gpui_kit::test]
     fn demo_signs_in_and_lists_its_conversations(cx: &mut TestAppContext) {
         let window = signed_in(cx);

@@ -28,7 +28,7 @@ use crate::code_blocks;
 use snak_chat::{
     Body, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId,
-    MessagesPage, Profile, QuickReaction,
+    MessagesPage, Profile, QuickReaction, VideoFrame,
 };
 
 use crate::prefs::{Placement, Prefs, group_key, team_key};
@@ -228,10 +228,37 @@ struct ActiveCall {
     with: String,
     connected_at: Option<std::time::Instant>,
     muted: bool,
+    camera_on: bool,
+    /// The far end's newest picture, and the frame number it came from.
+    video: Option<(u64, Arc<RenderImage>)>,
     _tick: Option<Task<()>>,
+    _video_tick: Option<Task<()>>,
+}
+
+/// About 15 frames a second: smooth enough for a face, light on redraws.
+const VIDEO_POLL: Duration = Duration::from_millis(66);
+const CALL_VIDEO_HEIGHT: f32 = 240.;
+
+/// A GPUI image of a BGRA frame; `None` when the buffer doesn't match its size.
+fn video_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 impl ActiveCall {
+    fn new(call: Option<CallId>, with: String) -> Self {
+        Self {
+            call,
+            with,
+            connected_at: None,
+            muted: false,
+            camera_on: false,
+            video: None,
+            _tick: None,
+            _video_tick: None,
+        }
+    }
+
     fn is(&self, call: &CallId) -> bool {
         self.call.as_ref() == Some(call)
     }
@@ -636,7 +663,7 @@ impl Snak {
         // the background, and the sign-out already counts from here.
         self.connector.sign_out();
         self.stop_ringing(cx);
-        self.active_call = None;
+        self.clear_call(cx);
         self.backend = None;
         self.events_task = None;
         self.poll_task = None;
@@ -833,13 +860,7 @@ impl Snak {
             return;
         }
         let call = ringing.call.clone();
-        self.active_call = Some(ActiveCall {
-            call: Some(call.clone()),
-            with: ringing.caller.clone(),
-            connected_at: None,
-            muted: false,
-            _tick: None,
-        });
+        self.active_call = Some(ActiveCall::new(Some(call.clone()), ringing.caller.clone()));
         self.stop_ringing(cx);
         let session = self.session;
         cx.spawn(async move |this, cx| {
@@ -851,7 +872,7 @@ impl Snak {
                 }
                 if let Err(e) = result {
                     if this.active_call.as_ref().is_some_and(|c| c.is(&call)) {
-                        this.active_call = None;
+                        this.clear_call(cx);
                     }
                     this.show_error(e, cx);
                 }
@@ -899,13 +920,7 @@ impl Snak {
         if self.active_call.is_some() {
             return;
         }
-        self.active_call = Some(ActiveCall {
-            call: None,
-            with,
-            connected_at: None,
-            muted: false,
-            _tick: None,
-        });
+        self.active_call = Some(ActiveCall::new(None, with));
         cx.notify();
         let session = self.session;
         cx.spawn(async move |this, cx| {
@@ -929,7 +944,7 @@ impl Snak {
                         }
                     }
                     Err(e) => {
-                        this.active_call = None;
+                        this.clear_call(cx);
                         this.show_error(e, cx);
                     }
                 }
@@ -962,21 +977,76 @@ impl Snak {
                 }
             }
         }));
+        if self.video_in_calls() {
+            let watched = call.clone();
+            if let Some(active) = self.active_call.as_mut() {
+                active._video_tick = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(VIDEO_POLL).await;
+                        if this
+                            .update(cx, |this, cx| this.show_remote_video(&watched, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }));
+            }
+        }
         cx.notify();
+    }
+
+    fn video_in_calls(&self) -> bool {
+        self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.video_in_calls())
+    }
+
+    /// Swaps in the far end's newest picture, if there is a new one, and
+    /// frees the one it replaces.
+    fn show_remote_video(&mut self, call: &CallId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let frame = backend.remote_video(call);
+        let Some(active) = self.active_call.as_mut().filter(|a| a.is(call)) else {
+            return;
+        };
+        let shown = active.video.as_ref().map(|(sequence, _)| *sequence);
+        let replaced = match frame {
+            Some(frame) if Some(frame.sequence) != shown => {
+                let Some(image) = video_image(&frame) else {
+                    return;
+                };
+                active.video.replace((frame.sequence, image))
+            }
+            Some(_) => return,
+            None => active.video.take(),
+        };
+        if let Some((_, old)) = replaced {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+    }
+
+    /// Ends the call locally: the bar goes and its last picture is freed.
+    fn clear_call(&mut self, cx: &mut Context<Self>) -> Option<ActiveCall> {
+        let mut active = self.active_call.take()?;
+        if let Some((_, image)) = active.video.take() {
+            cx.drop_image(image, None);
+        }
+        cx.notify();
+        Some(active)
     }
 
     fn call_ended(&mut self, call: &CallId, cx: &mut Context<Self>) {
         if self.active_call.as_ref().is_some_and(|c| c.is(call)) {
-            self.active_call = None;
-            cx.notify();
+            self.clear_call(cx);
         }
     }
 
     fn hang_up(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.active_call.take() else {
+        let Some(active) = self.clear_call(cx) else {
             return;
         };
-        cx.notify();
         let (Some(backend), Some(call)) = (self.backend.clone(), active.call) else {
             return;
         };
@@ -1030,8 +1100,61 @@ impl Snak {
         .detach();
     }
 
+    fn toggle_camera(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(active) = self.active_call.as_mut() else {
+            return;
+        };
+        let Some(call) = active.call.clone() else {
+            return;
+        };
+        let on = !active.camera_on;
+        active.camera_on = on;
+        cx.notify();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let target = call.clone();
+            let result = io(async move { backend.set_camera(&target, on).await }).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                if let Err(e) = result {
+                    if let Some(active) = this.active_call.as_mut()
+                        && active.is(&call)
+                    {
+                        active.camera_on = !on;
+                    }
+                    this.show_error(e, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_call_video(&self) -> Option<impl IntoElement> {
+        let (_, image) = self.active_call.as_ref()?.video.as_ref()?;
+        Some(
+            div()
+                .id("call-video")
+                .flex()
+                .justify_center()
+                .h(px(CALL_VIDEO_HEIGHT))
+                .bg(gpui_kit::black())
+                .child(
+                    img(ImageSource::Render(image.clone()))
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+        )
+    }
+
     fn render_call_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let active = self.active_call.as_ref()?;
+        let video = self.video_in_calls();
         let theme = cx.theme();
         let who = if active.with.is_empty() {
             "Call".to_string()
@@ -1074,6 +1197,25 @@ impl Snak {
                         .disabled(active.call.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                 )
+                .when(video, |el| {
+                    el.child(
+                        Button::new("call-camera")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(if active.camera_on {
+                                gpui_kit::assets::IconName::Video
+                            } else {
+                                gpui_kit::assets::IconName::VideoOff
+                            }))
+                            .label(if active.camera_on {
+                                "Stop video"
+                            } else {
+                                "Start video"
+                            })
+                            .disabled(active.call.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx))),
+                    )
+                })
                 .child(
                     Button::new("call-hang-up")
                         .small()
@@ -5731,6 +5873,7 @@ impl Render for Snak {
                     v_flex()
                         .size_full()
                         .child(self.render_title_bar(cx))
+                        .children(self.render_call_video())
                         .children(self.render_call_bar(cx))
                         .children(self.render_ringing(cx))
                         .child(
@@ -6158,13 +6301,15 @@ mod ui_tests {
         window: gpui_kit::WindowHandle<Snak>,
         ready: impl Fn(&Snak) -> bool,
     ) -> bool {
+        const STEP: Duration = Duration::from_millis(20);
         let start = std::time::Instant::now();
         while start.elapsed() < DEMO_READY_WITHIN {
             cx.run_until_parked();
             if window.read_with(cx, |snak, _| ready(snak)).unwrap_or(false) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(STEP);
+            cx.executor().advance_clock(STEP);
         }
         false
     }
@@ -6318,6 +6463,77 @@ mod ui_tests {
             .update(cx, |snak, _, cx| snak.hang_up(cx))
             .expect("window open");
         assert!(wait_for(cx, window, |snak| snak.active_call.is_none()));
+    }
+
+    #[cfg(feature = "calls")]
+    fn video_shown(snak: &Snak) -> Option<u64> {
+        snak.active_call
+            .as_ref()?
+            .video
+            .as_ref()
+            .map(|(sequence, _)| *sequence)
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_video_call_shows_the_far_end_and_keeps_it_moving(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| video_shown(snak).is_some()));
+        let first = window
+            .read_with(cx, |snak, _| video_shown(snak))
+            .expect("window open")
+            .unwrap_or_default();
+        assert!(wait_for(cx, window, |snak| video_shown(snak)
+            .is_some_and(|n| n > first)));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_camera_button_turns_my_video_on_and_off(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.2)));
+        let camera = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |snak, _| snak.active_call.as_ref().map(|c| c.camera_on))
+                .expect("window open")
+        };
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert_eq!(camera(cx), Some(true));
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert_eq!(camera(cx), Some(false));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn hanging_up_a_video_call_clears_the_picture(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| video_shown(snak).is_some()));
+        window
+            .update(cx, |snak, _, cx| snak.hang_up(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.active_call.is_none()));
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        let still_none = window
+            .read_with(cx, |snak, _| snak.active_call.is_none())
+            .expect("window open");
+        assert!(still_none);
     }
 
     #[cfg(feature = "calls")]

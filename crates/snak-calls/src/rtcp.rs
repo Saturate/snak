@@ -15,6 +15,12 @@ const NTP_EPOCH_OFFSET: u64 = 2_208_988_800;
 const PT_SR: u8 = 200;
 const PT_RR: u8 = 201;
 const PT_SDES: u8 = 202;
+const PT_PSFB: u8 = 206;
+const FMT_PLI: u8 = 1;
+const FMT_FIR: u8 = 4;
+const RTCP_VERSION_BITS: u8 = 0x80;
+const RTCP_COUNT_MASK: u8 = 0x1F;
+const FIR_ENTRY_LEN: usize = 8;
 
 /// SDES item types.
 const SDES_CNAME: u8 = 1;
@@ -57,7 +63,63 @@ pub enum RtcpBlock {
         ssrc: u32,
     },
     Sdes,
+    /// RFC 4585 picture loss indication: `sender` lost data from `media`.
+    PictureLoss {
+        sender: u32,
+        media: u32,
+    },
+    /// RFC 5104 full intra request for each listed SSRC.
+    FullIntraRequest {
+        sender: u32,
+        targets: Vec<u32>,
+    },
     Unknown(u8),
+}
+
+/// RFC 4585 PLI asking the sender of `media_ssrc` for a keyframe.
+pub fn build_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12);
+    buf.push(RTCP_VERSION_BITS | FMT_PLI);
+    buf.push(PT_PSFB);
+    buf.extend_from_slice(&2u16.to_be_bytes());
+    buf.extend_from_slice(&sender_ssrc.to_be_bytes());
+    buf.extend_from_slice(&media_ssrc.to_be_bytes());
+    buf
+}
+
+/// RFC 5104 FIR asking `target_ssrc` for a keyframe; `seq` must change for
+/// each new request.
+pub fn build_fir(sender_ssrc: u32, target_ssrc: u32, seq: u8) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(20);
+    buf.push(RTCP_VERSION_BITS | FMT_FIR);
+    buf.push(PT_PSFB);
+    buf.extend_from_slice(&4u16.to_be_bytes());
+    buf.extend_from_slice(&sender_ssrc.to_be_bytes());
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&target_ssrc.to_be_bytes());
+    buf.extend_from_slice(&[seq, 0, 0, 0]);
+    buf
+}
+
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn payload_feedback(pkt: &[u8]) -> Option<RtcpBlock> {
+    let sender = be_u32(pkt, 4)?;
+    let media = be_u32(pkt, 8)?;
+    match pkt[0] & RTCP_COUNT_MASK {
+        FMT_PLI => Some(RtcpBlock::PictureLoss { sender, media }),
+        FMT_FIR => Some(RtcpBlock::FullIntraRequest {
+            sender,
+            targets: pkt[12..]
+                .chunks_exact(FIR_ENTRY_LEN)
+                .filter_map(|entry| be_u32(entry, 0))
+                .collect(),
+        }),
+        _ => None,
+    }
 }
 
 /// Check if a UDP packet is RTCP (demux from RTP/STUN on same port).
@@ -328,6 +390,9 @@ pub fn parse_rtcp(data: &[u8]) -> Vec<RtcpBlock> {
             PT_SDES => {
                 blocks.push(RtcpBlock::Sdes);
             }
+            PT_PSFB if pkt.len() >= 12 => {
+                blocks.push(payload_feedback(pkt).unwrap_or(RtcpBlock::Unknown(PT_PSFB)));
+            }
             other => {
                 blocks.push(RtcpBlock::Unknown(other));
             }
@@ -342,6 +407,37 @@ pub fn parse_rtcp(data: &[u8]) -> Vec<RtcpBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pli_and_fir_round_trip_through_the_parser() {
+        let mut compound = build_pli(1, 2);
+        compound.extend(build_fir(3, 4, 9));
+        let blocks = parse_rtcp(&compound);
+        assert!(matches!(
+            blocks[0],
+            RtcpBlock::PictureLoss {
+                sender: 1,
+                media: 2
+            }
+        ));
+        assert!(matches!(
+            &blocks[1],
+            RtcpBlock::FullIntraRequest { sender: 3, targets } if targets == &[4]
+        ));
+    }
+
+    #[test]
+    fn truncated_feedback_does_not_panic() {
+        for len in 0..12 {
+            let mut pkt = build_pli(1, 2);
+            pkt.truncate(len);
+            let _ = parse_rtcp(&pkt);
+        }
+        let mut odd = build_fir(1, 2, 0);
+        odd[3] = 3;
+        odd.truncate(16);
+        let _ = parse_rtcp(&odd);
+    }
 
     #[test]
     fn test_ntp_timestamp_reasonable() {

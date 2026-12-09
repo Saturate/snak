@@ -5627,3 +5627,110 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ui_tests {
+    use std::time::Duration;
+
+    use gpui_kit::TestAppContext;
+
+    use super::{Body, ConversationId, Screen, Snak};
+    use crate::{settings::Settings, theme};
+
+    const DEMO_READY_WITHIN: Duration = Duration::from_secs(10);
+
+    fn open_demo(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<Snak> {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+            cx.set_global(Settings::default());
+        });
+        cx.add_window(|window, cx| Snak::new(crate::demo_connector(), window, cx))
+    }
+
+    /// Backend calls run on tokio threads the test scheduler can't see, so
+    /// poll in real time until `ready` holds.
+    fn wait_for(
+        cx: &mut TestAppContext,
+        window: gpui_kit::WindowHandle<Snak>,
+        ready: impl Fn(&Snak) -> bool,
+    ) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < DEMO_READY_WITHIN {
+            cx.run_until_parked();
+            if window.read_with(cx, |snak, _| ready(snak)).unwrap_or(false) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn signed_in(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<Snak> {
+        let window = open_demo(cx);
+        assert!(wait_for(cx, window, |snak| matches!(
+            snak.screen,
+            Screen::Main
+        ) && !snak
+            .conversations
+            .is_empty()));
+        window
+    }
+
+    fn open(cx: &mut TestAppContext, window: gpui_kit::WindowHandle<Snak>, id: &str) {
+        let id = ConversationId(id.into());
+        window
+            .update(cx, |snak, window, cx| snak.select(id, window, cx))
+            .expect("window open");
+    }
+
+    fn row_texts(snak: &Snak) -> Vec<String> {
+        snak.rows
+            .iter()
+            .map(|m| match &m.body {
+                Body::Html(html) => html.clone(),
+                Body::Text(text) => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_conversation_shows_its_messages(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-backend");
+        assert!(wait_for(cx, window, |snak| row_texts(snak)
+            .iter()
+            .any(|t| t.contains("Seeing timeouts on"))));
+    }
+
+    #[gpui_kit::test]
+    fn a_sent_message_shows_in_the_conversation(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, window, cx| {
+                snak.composer
+                    .update(cx, |state, cx| state.set_value("lunch at 12?", window, cx));
+                snak.send(false, window, cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| {
+            snak.rows.iter().any(|m| {
+                !m.pending && matches!(&m.body, Body::Html(h) if h.contains("lunch at 12?"))
+            })
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn demo_signs_in_and_lists_its_conversations(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        let titles: Vec<String> = window
+            .read_with(cx, |snak, _| {
+                snak.conversations.iter().map(|c| c.title.clone()).collect()
+            })
+            .unwrap_or_default();
+        assert!(titles.iter().any(|t| t == "Maja Holm"), "{titles:?}");
+    }
+}

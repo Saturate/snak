@@ -14,6 +14,7 @@ mod settings;
 mod settings_window;
 mod sidebar;
 mod theme;
+mod timeline;
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};

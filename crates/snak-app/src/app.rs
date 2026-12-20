@@ -60,6 +60,7 @@ const DEFAULT_THREAD_WIDTH: f32 = 400.;
 const MIN_THREAD_WIDTH: f32 = 280.;
 const MAX_THREAD_WIDTH: f32 = 600.;
 const SNAK_OPEN: &str = "SNAK_OPEN";
+const OPEN_TIMELINE: &str = "timeline";
 
 enum SidebarRow {
     Header(Header),
@@ -4829,7 +4830,7 @@ impl Snak {
 
     fn render_timeline_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let mut list = v_flex().gap_0p5().p_4();
+        let mut list = v_flex().w_full().gap_0p5().p_4();
         if self.timeline_entries.is_empty() {
             list = list.child(
                 div()
@@ -4856,7 +4857,7 @@ impl Snak {
                     {
                         "Yesterday".to_string()
                     }
-                    Some(d) => d.format("%A %e %B %Y").to_string(),
+                    Some(d) => d.format("%A %-d %B %Y").to_string(),
                     None => "Unknown date".to_string(),
                 };
                 list = list.child(
@@ -4896,11 +4897,25 @@ impl Snak {
                 Body::Deleted => "deleted".to_string(),
                 Body::Event(text) => text.clone(),
             };
-            let preview: String = preview.chars().take(200).collect();
-            let time = entry.message.time_label();
+            let preview: String = match preview.trim() {
+                "" => match entry.message.images.len() {
+                    0 => "No text".to_string(),
+                    1 => "Image".to_string(),
+                    n => format!("{n} images"),
+                },
+                text => text.chars().take(200).collect(),
+            };
+            let time = entry
+                .message
+                .sent_at
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_default();
             list = list.child(
                 h_flex()
-                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_3()
                     .py_0p5()
                     .text_sm()
                     .child(
@@ -5605,6 +5620,8 @@ impl Snak {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let title = match self.selected_conversation() {
+            _ if self.showing_timeline => "Timeline".to_string(),
+            _ if self.showing_threads => "Threads".to_string(),
             Some(c) if !self.showing_unreads => match c.group() {
                 Some(group) => format!("{} › #{}", group.name, c.title),
                 None => c.title.clone(),
@@ -5727,7 +5744,13 @@ impl Render for Snak {
         if !self.conversations.is_empty()
             && let Some(id) = self.open_on_load.take()
         {
-            cx.defer_in(window, move |this, window, cx| this.select(id, window, cx));
+            cx.defer_in(window, move |this, window, cx| {
+                if id.0 == OPEN_TIMELINE {
+                    this.show_timeline(&ShowTimeline, window, cx);
+                } else {
+                    this.select(id, window, cx);
+                }
+            });
         }
         // Changes queued by code that had no window at hand.
         if std::mem::take(&mut self.reset_composer) {

@@ -11,6 +11,10 @@ use tokio::sync::mpsc;
 pub type Result<T> = std::result::Result<T, ChatError>;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
+/// The most unread messages [`ChatBackend::unread_count`] tells apart; at
+/// this many the UI shows "20+".
+pub const UNREAD_COUNT_LIMIT: u32 = 20;
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ChatError {
     /// Credentials are gone or rejected; the user has to sign in again.
@@ -333,6 +337,13 @@ pub trait ChatBackend: Send + Sync {
     /// Tells the service the user has read everything up to now, so other
     /// clients stop showing it as unread.
     fn mark_read<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, ()>;
+
+    /// How many messages from other people came in after the read marker,
+    /// counted up to [`UNREAD_COUNT_LIMIT`]. `None` when the service can't
+    /// tell, and the UI keeps a plain dot.
+    fn unread_count<'a>(&'a self, _id: &'a ConversationId) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Image bytes for an [`ImageRef`]; services keep these behind auth.
     fn image<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Vec<u8>>;

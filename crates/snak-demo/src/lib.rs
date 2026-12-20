@@ -122,6 +122,7 @@ struct State {
     threads: Vec<Thread>,
     next_id: u64,
     script_step: usize,
+    unread_counts: HashMap<ConversationId, u32>,
 }
 
 impl State {
@@ -210,6 +211,7 @@ impl DemoBackend {
         state.script_step += 1;
         let id = state.new_id();
         let id_conv = ConversationId(conversation.into());
+        *state.unread_counts.entry(id_conv.clone()).or_default() += 1;
         let thread = state.thread(&id_conv)?;
         thread.messages.push(message(id, author, Utc::now(), html));
         thread.conversation.unread = true;
@@ -278,7 +280,9 @@ impl ChatBackend for DemoBackend {
     }
 
     fn messages<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, MessagesPage> {
-        let result = match self.state().thread(id) {
+        let mut state = self.state();
+        state.unread_counts.remove(id);
+        let result = match state.thread(id) {
             Some(thread) => {
                 // Opening a conversation reads it, as it would in a real client.
                 thread.conversation.unread = false;
@@ -350,10 +354,17 @@ impl ChatBackend for DemoBackend {
     }
 
     fn mark_read<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, ()> {
-        if let Some(thread) = self.state().thread(id) {
+        let mut state = self.state();
+        state.unread_counts.remove(id);
+        if let Some(thread) = state.thread(id) {
             thread.conversation.unread = false;
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn unread_count<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, Option<u32>> {
+        let count = self.state().unread_counts.get(id).copied();
+        Box::pin(async move { Ok(count) })
     }
 
     fn image<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Vec<u8>> {
@@ -1040,10 +1051,16 @@ fn seed(now: DateTime<Utc>) -> State {
             .unwrap_or(false);
     }
 
+    let unread_counts = [("eng-backend", 3), ("cx-alpha", 24), ("grp-launch", 1)]
+        .into_iter()
+        .map(|(id, n)| (ConversationId(id.into()), n))
+        .collect();
+
     State {
         threads,
         next_id: 1000,
         script_step: 0,
+        unread_counts,
     }
 }
 
@@ -1212,6 +1229,17 @@ mod tests {
         block_on(backend.messages(&id)).expect("messages");
         let after = block_on(backend.conversations()).expect("list");
         assert!(after.iter().any(|c| c.id == id && !c.unread));
+    }
+
+    #[test]
+    fn unread_counts_grow_with_new_messages_and_clear_on_read() {
+        let backend = DemoBackend::default();
+        let id = ConversationId("eng-backend".into());
+        assert_eq!(block_on(backend.unread_count(&id)).expect("count"), Some(3));
+        let quiet = ConversationId("dm-maja".into());
+        assert_eq!(block_on(backend.unread_count(&quiet)).expect("count"), None);
+        block_on(backend.mark_read(&id)).expect("read");
+        assert_eq!(block_on(backend.unread_count(&id)).expect("count"), None);
     }
 
     #[test]

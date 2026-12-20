@@ -11,11 +11,12 @@ use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Message,
     MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, SearchResult,
+    UNREAD_COUNT_LIMIT,
 };
 use tokio::sync::mpsc;
 
 use crate::auth::{self, DeviceCode};
-use crate::models::{self, Chat, ReplyChain, Team};
+use crate::models::{self, Chat, ReplyChain, Team, UserDetails};
 use crate::store::StoredLogin;
 use crate::{CoreError, PushEvent, TeamsClient, html};
 
@@ -45,6 +46,9 @@ struct Directory {
     dms: HashMap<String, ConversationId>,
     /// MRIs subscribed on the current push session.
     subscribed: std::collections::HashSet<String>,
+    /// Arrival time in epoch milliseconds of the last message read, from the
+    /// latest conversation load.
+    read_up_to: HashMap<ConversationId, i64>,
 }
 
 pub struct TeamsBackend {
@@ -232,6 +236,7 @@ impl TeamsBackend {
                 &names,
                 &mut directory,
             ));
+            directory.read_up_to = read_markers(&details);
             list
         };
         self.subscribe_new_presences().await;
@@ -494,6 +499,31 @@ impl ChatBackend for TeamsBackend {
                 Address::Chat { id, .. } => id,
             };
             Ok(self.client.mark_read(&target).await?)
+        })
+    }
+
+    fn unread_count<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, Option<u32>> {
+        Box::pin(async move {
+            let Some(read_up_to) = self.directory().read_up_to.get(id).copied() else {
+                return Ok(None);
+            };
+            let messages = match self.address(id)? {
+                Address::Channel {
+                    team_id,
+                    channel_id,
+                } => {
+                    let page = self.client.channel_posts(&team_id, &channel_id).await?;
+                    channel_messages(&page.reply_chains, &self.me.id)
+                }
+                Address::Chat { id, .. } => {
+                    let page = self
+                        .client
+                        .newest_chat_messages(&id, UNREAD_COUNT_PAGE)
+                        .await?;
+                    chat_messages(&page.messages, &self.me.id)
+                }
+            };
+            Ok(Some(count_unread(&messages, read_up_to, &self.me.id)))
         })
     }
 
@@ -1731,6 +1761,44 @@ fn chat_messages(messages: &[models::Message], me_id: &str) -> Vec<Message> {
     list
 }
 
+const UNREAD_COUNT_PAGE: u32 = 50;
+
+fn read_markers(details: &UserDetails) -> HashMap<ConversationId, i64> {
+    let channels = details
+        .teams
+        .iter()
+        .flat_map(|t| t.channels.iter())
+        .map(|c| (&c.id, &c.consumption_horizon));
+    let chats = details
+        .chats
+        .iter()
+        .map(|c| (&c.id, &c.consumption_horizon));
+    channels
+        .chain(chats)
+        .filter_map(|(id, horizon)| {
+            let at = horizon.as_ref()?.original_arrival_time?;
+            Some((ConversationId(id.clone()), at))
+        })
+        .collect()
+}
+
+fn count_unread(messages: &[Message], read_up_to: i64, me_id: &str) -> u32 {
+    let count = messages
+        .iter()
+        .flat_map(|m| std::iter::once(m).chain(m.replies.iter()))
+        .filter(|m| matches!(m.body, Body::Html(_) | Body::Text(_)))
+        .filter(|m| {
+            !m.author_id
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(me_id))
+        })
+        .filter(|m| m.sent_at.is_some_and(|t| t.timestamp_millis() > read_up_to))
+        .count();
+    u32::try_from(count)
+        .unwrap_or(u32::MAX)
+        .min(UNREAD_COUNT_LIMIT)
+}
+
 /// One message per channel post, with its replies folded in.
 fn channel_messages(chains: &[ReplyChain], me_id: &str) -> Vec<Message> {
     let mut posts: Vec<Message> = chains
@@ -2111,6 +2179,107 @@ mod tests {
             list[1].last_activity.is_none(),
             "small IDs are not timestamps"
         );
+    }
+
+    #[test]
+    fn read_markers_come_from_channels_and_chats_that_send_one() {
+        let details: UserDetails = serde_json::from_value(serde_json::json!({
+            "teams": [{ "id": "t", "displayName": "Team", "channels": [
+                { "id": "c1", "displayName": "a",
+                  "consumptionHorizon": { "originalArrivalTime": 1_760_000_000_000_i64 } },
+                { "id": "c2", "displayName": "b" }
+            ]}],
+            "chats": [
+                { "id": "19:a@thread.v2", "members": [],
+                  "consumptionHorizon": { "originalArrivalTime": "1760000000500" } },
+                { "id": "19:b@thread.v2", "members": [] }
+            ]
+        }))
+        .expect("valid details");
+        let markers = read_markers(&details);
+        assert_eq!(markers.len(), 2);
+        assert_eq!(
+            markers.get(&ConversationId("c1".into())),
+            Some(&1_760_000_000_000)
+        );
+        assert_eq!(
+            markers.get(&ConversationId("19:a@thread.v2".into())),
+            Some(&1_760_000_000_500)
+        );
+    }
+
+    #[test]
+    fn unread_counts_skip_my_messages_events_and_what_was_read() {
+        let read_up_to = chrono::DateTime::parse_from_rfc3339("2026-10-15T10:00:00Z")
+            .expect("valid time")
+            .timestamp_millis();
+        let messages = chat_messages(
+            &[
+                message(
+                    "1",
+                    "ann",
+                    "2026-10-15T09:59:00Z",
+                    "RichText/Html",
+                    "<p>read</p>",
+                ),
+                message(
+                    "2",
+                    "ann",
+                    "2026-10-15T10:01:00Z",
+                    "RichText/Html",
+                    "<p>new</p>",
+                ),
+                message(
+                    "3",
+                    "me",
+                    "2026-10-15T10:02:00Z",
+                    "RichText/Html",
+                    "<p>mine</p>",
+                ),
+                message("4", "bo", "2026-10-15T10:03:00Z", "Text", "also new"),
+                message(
+                    "5",
+                    "bo",
+                    "2026-10-15T10:04:00Z",
+                    "ThreadActivity/AddMember",
+                    "",
+                ),
+            ],
+            "me",
+        );
+        assert_eq!(count_unread(&messages, read_up_to, "ME"), 2);
+    }
+
+    #[test]
+    fn unread_counts_include_new_replies_and_stop_at_the_limit() {
+        let mut post = chat_messages(
+            &[message(
+                "1",
+                "ann",
+                "2026-10-15T09:00:00Z",
+                "Text",
+                "old post",
+            )],
+            "me",
+        );
+        post[0].replies = chat_messages(
+            &(0..30)
+                .map(|i| {
+                    message(
+                        &format!("r{i}"),
+                        "bo",
+                        &format!("2026-10-15T11:{i:02}:00Z"),
+                        "Text",
+                        "reply",
+                    )
+                })
+                .collect::<Vec<_>>(),
+            "me",
+        );
+        let read_up_to = chrono::DateTime::parse_from_rfc3339("2026-10-15T10:00:00Z")
+            .expect("valid time")
+            .timestamp_millis();
+        assert_eq!(count_unread(&post, read_up_to, "me"), UNREAD_COUNT_LIMIT);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     message_scroller::{MessageScroller, MessageScrollerState},
+    scroll::ScrollableElement as _,
     status_bar::StatusBar,
     text::{TextView, TextViewStyle},
     tooltip::Tooltip,
@@ -65,6 +66,8 @@ const SNAK_OPEN: &str = "SNAK_OPEN";
 const OPEN_TIMELINE: &str = "timeline";
 const TIMELINE_CONVERSATIONS: usize = 20;
 const TIMELINE_FETCHES_AT_ONCE: usize = 4;
+/// Older pages load once the top visible row is this close to the end.
+const TIMELINE_ROWS_BEFORE_END: usize = 40;
 const UNREAD_COUNTS_AT_ONCE: usize = 4;
 
 /// A count is fetched again only once the conversation's last activity moves.
@@ -319,15 +322,14 @@ pub struct Snak {
     /// Cross-conversation timeline, loaded on demand.
     timeline: Timeline,
     timeline_rows: Rc<Vec<timeline::Row>>,
-    timeline_scroller: Entity<MessageScrollerState>,
-    timeline_top_seen: TopSeen,
+    timeline_list: ListState,
+    timeline_drawn_top: Rc<Cell<usize>>,
+    timeline_checked_top: Rc<Cell<usize>>,
     timeline_loading: bool,
     timeline_task: Option<Task<()>>,
     timeline_older_task: Option<Task<()>>,
     timeline_date: Entity<DatePickerState>,
     timeline_jump: Option<chrono::NaiveDate>,
-    timeline_row_tops: Rc<RefCell<Vec<(usize, Pixels)>>>,
-    timeline_top_day: Rc<Cell<Option<chrono::NaiveDate>>>,
     unread_counts: HashMap<ConversationId, UnreadCount>,
     unread_count_task: Option<Task<()>>,
     unread_counting: bool,
@@ -432,7 +434,15 @@ impl Snak {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let thread_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let profile_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
-        let timeline_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let timeline_list = ListState::new(0, ListAlignment::Top, px(400.));
+        let view = cx.weak_entity();
+        timeline_list.set_scroll_handler(move |_, _, cx| {
+            let view = view.clone();
+            cx.defer(move |cx| {
+                view.update(cx, |this, cx| this.check_timeline_older(cx))
+                    .ok();
+            });
+        });
         let timeline_date = cx.new(|cx| DatePickerState::new(window, cx));
 
         let subscriptions = vec![
@@ -452,10 +462,6 @@ impl Snak {
             }),
             cx.observe(&thread_scroller, |_, _, cx| cx.notify()),
             cx.observe(&profile_scroller, |_, _, cx| cx.notify()),
-            cx.observe(&timeline_scroller, |this, _, cx| {
-                this.check_timeline_older(cx);
-                cx.notify();
-            }),
             cx.subscribe_in(&jump, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.open_first_match(window, cx),
@@ -510,15 +516,14 @@ impl Snak {
             my_threads: Vec::new(),
             timeline: Timeline::default(),
             timeline_rows: Rc::default(),
-            timeline_scroller,
-            timeline_top_seen: TopSeen::default(),
+            timeline_list,
+            timeline_drawn_top: Rc::default(),
+            timeline_checked_top: Rc::default(),
             timeline_loading: false,
             timeline_task: None,
             timeline_older_task: None,
             timeline_date,
             timeline_jump: None,
-            timeline_row_tops: Rc::default(),
-            timeline_top_day: Rc::default(),
             unread_counts: HashMap::new(),
             unread_count_task: None,
             unread_counting: false,
@@ -725,14 +730,11 @@ impl Snak {
         self.my_threads.clear();
         self.timeline.clear();
         self.timeline_rows = Rc::default();
-        self.timeline_scroller
-            .update(cx, |state, cx| state.reset(0, cx));
+        self.timeline_list.reset(0);
         self.timeline_loading = false;
         self.timeline_task = None;
         self.timeline_older_task = None;
         self.timeline_jump = None;
-        self.timeline_row_tops.borrow_mut().clear();
-        self.timeline_top_day.set(None);
         self.unread_counts.clear();
         self.unread_count_task = None;
         self.unread_counting = false;
@@ -2773,6 +2775,7 @@ impl Snak {
                 this.timeline_loading = false;
                 this.timeline_task = None;
                 this.continue_timeline_jump(cx);
+                this.check_timeline_older(cx);
                 cx.notify();
             })
             .ok();
@@ -2781,30 +2784,23 @@ impl Snak {
 
     fn refresh_timeline_rows(&mut self, cx: &mut Context<Self>) {
         let rows = self.timeline.rows();
-        let change = if self.timeline_scroller.read(cx).is_scrolled_up() {
-            timeline::change(&self.timeline_rows, &rows)
-        } else {
+        let top = self.timeline_list.logical_scroll_top();
+        let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
+        let change = if at_top {
             timeline::Change::Reset
+        } else {
+            timeline::change(&self.timeline_rows, &rows)
         };
         match change {
-            timeline::Change::Reset => {
-                let count = rows.len();
-                self.timeline_scroller
-                    .update(cx, |state, cx| state.reset(count, cx));
-                self.timeline_top_seen.set(false);
-            }
+            timeline::Change::Reset => self.timeline_list.reset(rows.len()),
             timeline::Change::Splice {
                 replace_front,
                 insert_front,
                 append,
             } => {
-                self.timeline_scroller.update(cx, |state, cx| {
-                    state.splice(0..replace_front, insert_front, cx);
-                    state.append(append, cx);
-                });
-                if insert_front > replace_front {
-                    self.timeline_top_seen.set(false);
-                }
+                self.timeline_list.splice(0..replace_front, insert_front);
+                let end = self.timeline_list.item_count();
+                self.timeline_list.splice(end..end, append);
             }
         }
         self.timeline_rows = Rc::new(rows);
@@ -2812,10 +2808,10 @@ impl Snak {
     }
 
     fn check_timeline_older(&mut self, cx: &mut Context<Self>) {
+        let top = self.timeline_list.logical_scroll_top().item_ix;
         if !self.showing_timeline
-            || !self.timeline_top_seen.get()
             || self.timeline_older_task.is_some()
-            || !self.timeline_scroller.read(cx).is_scrolled_up()
+            || top + TIMELINE_ROWS_BEFORE_END < self.timeline_rows.len()
         {
             return;
         }
@@ -2839,14 +2835,14 @@ impl Snak {
             return;
         }
         self.timeline_jump = None;
-        let target = timeline::first_row_from(&self.timeline_rows, day);
-        self.timeline_scroller
-            .update(cx, |scroller, cx| match target {
-                Some(index) => {
-                    scroller.scroll_to_item(index, cx);
-                }
-                None => scroller.scroll_to_end(cx),
-            });
+        let target = timeline::first_row_from(&self.timeline_rows, day)
+            .unwrap_or_else(|| self.timeline_rows.len().saturating_sub(1));
+        self.timeline_list.scroll_to(ListOffset {
+            item_ix: target,
+            offset_in_item: px(0.),
+        });
+        self.check_timeline_older(cx);
+        cx.notify();
     }
 
     fn fetch_timeline_older(&mut self, cx: &mut Context<Self>) {
@@ -2879,15 +2875,13 @@ impl Snak {
                         Err(e) => failed = Some(e),
                     }
                 }
-                let before = this.timeline_rows.len();
                 this.refresh_timeline_rows(cx);
                 if let Some(e) = failed {
-                    this.timeline_top_seen.set(false);
                     this.timeline_jump = None;
                     this.show_error(e, cx);
                 } else if this.timeline_jump.is_some() {
                     this.continue_timeline_jump(cx);
-                } else if this.timeline_rows.len() == before {
+                } else {
                     this.check_timeline_older(cx);
                 }
             })
@@ -5196,62 +5190,61 @@ impl Snak {
                 .into_any_element()
         } else {
             let rows = self.timeline_rows.clone();
-            let top_seen = self.timeline_top_seen.clone();
             let view = cx.entity().downgrade();
-            let tops = self.timeline_row_tops.clone();
-            let list = MessageScroller::new(
-                "timeline-list",
-                self.timeline_scroller.clone(),
-                move |index, _, cx| {
-                    if index == 0 {
-                        top_seen.set(true);
-                    }
-                    let row = match rows.get(index) {
+            let list = list(self.timeline_list.clone(), move |index, _, cx| {
+                div()
+                    .px_3()
+                    .child(match rows.get(index) {
                         Some(row) => render_timeline_row(row, index, view.clone(), cx),
                         None => div().into_any_element(),
-                    };
-                    let tops = tops.clone();
-                    div()
-                        .relative()
-                        .child(row)
-                        .child(
-                            canvas(
-                                move |bounds, _, _| tops.borrow_mut().push((index, bounds.top())),
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .size_full(),
-                        )
-                        .into_any_element()
-                },
-            )
-            .with_row_style({
-                let mut style = StyleRefinement::default();
-                style.padding.bottom = Some(px(0.).into());
-                style
-            });
-            let rows = self.timeline_rows.clone();
-            let tops = self.timeline_row_tops.clone();
-            let top_day = self.timeline_top_day.clone();
-            let sticky = top_day.get();
+                    })
+                    .into_any_element()
+            })
+            .size_full();
+            let top = self.timeline_list.logical_scroll_top();
+            self.timeline_drawn_top.set(top.item_ix);
+            let heading_in_view = top.offset_in_item <= px(0.)
+                && matches!(
+                    self.timeline_rows.get(top.item_ix),
+                    Some(timeline::Row::Day(_))
+                );
+            let sticky = (!heading_in_view)
+                .then(|| timeline::day_of_row(&self.timeline_rows, top.item_ix))
+                .flatten();
             div()
                 .relative()
                 .size_full()
                 .child(list)
-                .child(
+                .child({
+                    let state = self.timeline_list.clone();
+                    let drawn = self.timeline_drawn_top.clone();
+                    let checked = self.timeline_checked_top.clone();
+                    let view = cx.entity().downgrade();
                     canvas(
-                        move |bounds, window, _| {
-                            let day = day_at_top(&rows, &tops.borrow(), bounds.top());
-                            tops.borrow_mut().clear();
-                            if top_day.replace(day) != day {
-                                window.request_animation_frame();
+                        move |_, _, cx| {
+                            let top = state.logical_scroll_top().item_ix;
+                            let redraw = drawn.get() != top;
+                            let recheck = checked.replace(top) != top;
+                            if redraw || recheck {
+                                cx.defer(move |cx| {
+                                    view.update(cx, |this, cx| {
+                                        if recheck {
+                                            this.check_timeline_older(cx);
+                                        }
+                                        if redraw {
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                                });
                             }
                         },
                         |_, _, _, _| {},
                     )
                     .absolute()
-                    .size_full(),
-                )
+                    .size_full()
+                })
+                .vertical_scrollbar(&self.timeline_list)
                 .when_some(sticky, |el, day| {
                     el.child(
                         div()
@@ -5298,6 +5291,21 @@ impl Snak {
                             )
                         },
                     )
+                    .when(self.timeline_list.logical_scroll_top().item_ix > 0, |el| {
+                        el.child(
+                            Button::new("timeline-newest")
+                                .label("Newest")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timeline_list.scroll_to(ListOffset {
+                                        item_ix: 0,
+                                        offset_in_item: px(0.),
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         div().ml_auto().w(px(180.)).child(
                             DatePicker::new(&self.timeline_date)
@@ -6131,27 +6139,6 @@ fn timeline_preview(message: &Message) -> String {
     }
 }
 
-fn day_at_top(
-    rows: &[timeline::Row],
-    tops: &[(usize, Pixels)],
-    list_top: Pixels,
-) -> Option<chrono::NaiveDate> {
-    let (top_index, _) = tops
-        .iter()
-        .filter(|(_, top)| *top <= list_top)
-        .max_by_key(|(index, _)| *index)?;
-    if matches!(rows.get(*top_index), Some(timeline::Row::Day(_))) {
-        return None;
-    }
-    rows.get(..=*top_index)?
-        .iter()
-        .rev()
-        .find_map(|row| match row {
-            timeline::Row::Day(day) => Some(*day),
-            _ => None,
-        })
-}
-
 fn render_timeline_row(
     row: &timeline::Row,
     index: usize,
@@ -6860,7 +6847,7 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
-    fn the_timeline_runs_oldest_to_newest_and_ends_on_the_latest_message(cx: &mut TestAppContext) {
+    fn the_timeline_runs_newest_to_oldest_and_opens_on_the_latest_message(cx: &mut TestAppContext) {
         let window = signed_in(cx);
         show_timeline(cx, window);
         assert!(wait_for(cx, window, |snak| !snak.timeline_loading
@@ -6875,8 +6862,8 @@ mod ui_tests {
                 (timeline_times(snak), newest)
             })
             .expect("window open");
-        assert!(times.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(times.last().copied(), newest);
+        assert!(times.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(times.first().copied(), newest);
     }
 
     #[gpui_kit::test]
@@ -6900,6 +6887,33 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn reaching_the_end_of_the_timeline_loads_older_messages(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        show_timeline(cx, window);
+        assert!(wait_for(cx, window, |snak| !snak.timeline_loading
+            && !snak.timeline_rows.is_empty()));
+        let (before, oldest_before) = window
+            .update(cx, |snak, _, cx| {
+                let last = snak.timeline_rows.len() - 1;
+                snak.timeline_list.scroll_to(gpui_kit::ListOffset {
+                    item_ix: last,
+                    offset_in_item: gpui_kit::px(0.),
+                });
+                snak.check_timeline_older(cx);
+                (
+                    snak.timeline_rows.len(),
+                    timeline_times(snak).last().copied(),
+                )
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.timeline_rows.len() > before));
+        let oldest_after = window
+            .read_with(cx, |snak, _| timeline_times(snak).last().copied())
+            .expect("window open");
+        assert!(oldest_after < oldest_before);
+    }
+
+    #[gpui_kit::test]
     fn jumping_to_a_date_pages_back_until_that_day_shows(cx: &mut TestAppContext) {
         let window = signed_in(cx);
         show_timeline(cx, window);
@@ -6915,65 +6929,18 @@ mod ui_tests {
             .expect("window open");
         assert!(wait_for(cx, window, |snak| snak.timeline_jump.is_none()
             && snak.timeline_older_task.is_none()));
-        let (shown, scrolled_up) = window
-            .update(cx, |snak, _, cx| {
+        let (shown, top, rows) = window
+            .read_with(cx, |snak, _| {
                 (
                     snak.timeline.shows_day(day),
-                    snak.timeline_scroller.read(cx).is_scrolled_up(),
+                    snak.timeline_list.logical_scroll_top().item_ix,
+                    snak.timeline_rows.clone(),
                 )
             })
             .expect("window open");
         assert!(shown);
-        assert!(scrolled_up);
-        assert!(wait_for(cx, window, |snak| snak
-            .timeline_top_day
-            .get()
-            .is_some()));
-    }
-
-    #[test]
-    fn the_sticky_heading_names_the_day_of_the_top_row() {
-        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).expect("valid date");
-        let message = |id: &str| crate::timeline::Row::Message {
-            conversation: ConversationId("c".into()),
-            message: super::Message {
-                id: super::MessageId(id.into()),
-                author: "A".into(),
-                author_id: None,
-                sent_at: None,
-                body: Body::Text(id.into()),
-                edited: false,
-                reactions: Vec::new(),
-                images: Vec::new(),
-                replies: Vec::new(),
-                pending: false,
-                mentions_me: false,
-            },
-        };
-        let rows = vec![
-            crate::timeline::Row::Day(day(10)),
-            message("1"),
-            message("2"),
-            crate::timeline::Row::Day(day(11)),
-            message("3"),
-        ];
-        let list_top = gpui_kit::px(100.);
-        let tops = [
-            (1, gpui_kit::px(40.)),
-            (2, gpui_kit::px(90.)),
-            (3, gpui_kit::px(130.)),
-            (4, gpui_kit::px(160.)),
-        ];
-        assert_eq!(super::day_at_top(&rows, &tops, list_top), Some(day(10)));
-        let heading_on_top = [
-            (2, gpui_kit::px(70.)),
-            (3, gpui_kit::px(100.)),
-            (4, gpui_kit::px(130.)),
-        ];
-        assert_eq!(super::day_at_top(&rows, &heading_on_top, list_top), None);
-        let past_it = [(3, gpui_kit::px(80.)), (4, gpui_kit::px(95.))];
-        assert_eq!(super::day_at_top(&rows, &past_it, list_top), Some(day(11)));
-        assert_eq!(super::day_at_top(&rows, &[], list_top), None);
+        let target = crate::timeline::first_row_from(&rows, day).expect("the day's heading");
+        assert!(top > 0 && top <= target, "top {top}, heading {target}");
     }
 
     #[gpui_kit::test]

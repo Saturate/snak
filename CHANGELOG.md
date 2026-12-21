@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 - 2026-12-21
+
+The timeline shows the newest messages at the top; scroll down for older ones, or press Newest to get back.
+
+The timeline shows each message on one line with just the time, cuts long messages off at the window edge, says "Image" or "No text" for messages without text, and the title bar says Timeline or Threads when those are open.
+
+The timeline can jump to a date, and the day you're reading stays pinned at the top while you scroll.
+
+Add reactions from a message's hover toolbar (👍 ❤️ 😆 😮 😢 😠), and click a reaction under a message to add or remove your own. Your reactions are highlighted.
+
+The timeline opens on the newest messages and loads older ones as you scroll down, instead of fetching everything at once. It remembers what it loaded, so coming back is instant, and only conversations with new messages are fetched again. Right-click a conversation or a team to hide it from the timeline.
+
+Calls placed from Snak can show the other person's video. It is off until tried in a live call; set `SNAK_CALL_VIDEO=1` to offer video.
+
+Calls placed from Snak (built with `--features calls`) use your microphone and speakers. Without a microphone, a sound test call falls back to a test tone.
+
+The unread dot in the sidebar shows how many new messages are waiting, up to 20+.
+
 ## 0.2.0 - 2026-12-04
 
 #### Images are cached on disk

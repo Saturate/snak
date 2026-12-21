@@ -43,6 +43,9 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+      - name: Call media tests (devices and H.264, off in the workspace build)
+        run: cargo test -p snak-calls --all-features
+
   # Keeps the rust-version in Cargo.toml honest.
   msrv:
     runs-on: macos-latest

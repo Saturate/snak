@@ -129,6 +129,12 @@ fn window_size() -> Size<Pixels> {
         .unwrap_or_else(|| size(px(1280.), px(820.)))
 }
 
+/// The demo workspace, for UI tests: only this file may name a backend.
+#[cfg(test)]
+pub(crate) fn demo_connector() -> Arc<dyn Connector> {
+    Arc::new(snak_demo::DemoConnector)
+}
+
 fn main() {
     log::init();
     if std::env::args().any(|arg| arg == "--stdio") {

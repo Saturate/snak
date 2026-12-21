@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
     avatar::Avatar,
@@ -27,7 +28,7 @@ use crate::code_blocks;
 use snak_chat::{
     Body, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId,
-    MessagesPage, Profile,
+    MessagesPage, Profile, QuickReaction,
 };
 
 use crate::prefs::{Placement, Prefs, group_key, team_key};
@@ -141,6 +142,14 @@ type ImageCache = Rc<RefCell<HashMap<String, ImageState>>>;
 type OnThread = Rc<dyn Fn(MessageId, &mut Window, &mut App)>;
 type OnEdit = Rc<dyn Fn(MessageId, String, &mut Window, &mut App)>;
 type OnDelete = Rc<dyn Fn(MessageId, &mut Window, &mut App)>;
+/// Toggles the user's reaction: message, reaction key, its emoji, and on/off.
+type OnReact = Rc<dyn Fn(MessageId, String, String, bool, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+struct Reacting {
+    quick: &'static [QuickReaction],
+    on_react: OnReact,
+}
 type OpenProfile = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 /// Opens the image viewer over a message's images, starting at `index`.
 type OpenImageViewer = Arc<dyn Fn(Vec<ImageRef>, usize, &mut Window, &mut App) + Send + Sync>;
@@ -2452,6 +2461,71 @@ impl Snak {
         .detach();
     }
 
+    fn reacting(&self, cx: &Context<Self>) -> Option<Reacting> {
+        let quick = self.backend.as_ref()?.quick_reactions();
+        let weak = cx.entity().downgrade();
+        Some(Reacting {
+            quick,
+            on_react: Rc::new(
+                move |id: MessageId,
+                      key: String,
+                      emoji: String,
+                      on: bool,
+                      _: &mut Window,
+                      cx: &mut App| {
+                    weak.update(cx, |this, cx| this.set_reaction(id, key, emoji, on, cx))
+                        .ok();
+                },
+            ),
+        })
+    }
+
+    fn set_reaction(
+        &mut self,
+        message_id: MessageId,
+        key: String,
+        emoji: String,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(conversation)) = (self.backend.clone(), self.selected.clone())
+        else {
+            return;
+        };
+        for rows in [&mut self.rows, &mut self.thread_rows] {
+            if let Some(message) = find_row(Rc::make_mut(rows).as_mut_slice(), &message_id) {
+                message.set_my_reaction(&key, &emoji, on);
+            }
+        }
+        for scroller in [&self.scroller, &self.thread_scroller] {
+            scroller.update(cx, |state, cx| state.remeasure(cx));
+        }
+        cx.notify();
+
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = io(async move {
+                if on {
+                    backend.react(&conversation, &message_id, &key).await
+                } else {
+                    backend.unreact(&conversation, &message_id, &key).await
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                if let Err(e) = result {
+                    this.show_error(e, cx);
+                }
+                this.refetch_soon(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_call(&self, cx: &mut Context<Self>) {
         let (Some(backend), Some(id)) = (&self.backend, &self.selected) else {
             return;
@@ -2634,6 +2708,18 @@ fn thread_rows(root: &Message) -> Vec<Message> {
 
 // A refetch returns the whole page; only touch the scroller when rows changed,
 // so the reader's position survives.
+fn find_row<'a>(rows: &'a mut [Message], id: &MessageId) -> Option<&'a mut Message> {
+    for row in rows {
+        if &row.id == id {
+            return Some(row);
+        }
+        if let Some(reply) = row.replies.iter_mut().find(|r| &r.id == id) {
+            return Some(reply);
+        }
+    }
+    None
+}
+
 fn sync_scroller(
     scroller: &Entity<MessageScrollerState>,
     old: &[Message],
@@ -2958,6 +3044,7 @@ fn render_row(
     on_thread: Option<OnThread>,
     on_edit: Option<OnEdit>,
     on_delete: Option<OnDelete>,
+    reacting: Option<Reacting>,
     me_id: Option<&str>,
     open_profile: OpenProfile,
     index: usize,
@@ -3025,11 +3112,44 @@ fn render_row(
         .when(row.edited, |el| el.child("(edited)"))
         .when(!row.reactions.is_empty(), |el| {
             el.child(
-                row.reactions
-                    .iter()
-                    .map(|r| format!("{} {}", r.emoji, r.count))
-                    .collect::<Vec<_>>()
-                    .join("   "),
+                h_flex()
+                    .gap_1()
+                    .children(row.reactions.iter().enumerate().map(|(i, r)| {
+                        let on_react = reacting
+                            .as_ref()
+                            .filter(|_| !row.pending)
+                            .map(|reacting| reacting.on_react.clone());
+                        let (id, key, emoji, mine) =
+                            (row.id.clone(), r.key.clone(), r.emoji.clone(), r.mine);
+                        h_flex()
+                            .id(SharedString::from(format!("reaction-{index}-{i}")))
+                            .gap_1()
+                            .px_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .when(mine, |el| {
+                                el.border_color(theme.primary)
+                                    .bg(theme.primary.opacity(0.12))
+                                    .text_color(theme.foreground)
+                            })
+                            .when(!mine, |el| el.border_color(theme.border))
+                            .child(r.emoji.clone())
+                            .child(r.count.to_string())
+                            .when_some(on_react, |el, on_react| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.border_color(theme.primary))
+                                    .on_click(move |_, window, cx| {
+                                        on_react(
+                                            id.clone(),
+                                            key.clone(),
+                                            emoji.clone(),
+                                            !mine,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                            })
+                    })),
             )
         })
         // A pending post has no id Teams knows, so it can't be replied to yet.
@@ -3097,6 +3217,29 @@ fn render_row(
             .shadow_sm()
             .opacity(0.)
             .group_hover("msg", |s| s.opacity(1.))
+            .children(reacting.iter().flat_map(|reacting| {
+                reacting.quick.iter().enumerate().map(|(i, quick)| {
+                    let on_react = reacting.on_react.clone();
+                    let id = row.id.clone();
+                    let mine = row.reactions.iter().any(|r| r.key == quick.key && r.mine);
+                    Button::new(SharedString::from(format!("quick-{index}-{i}")))
+                        .xsmall()
+                        .ghost()
+                        .label(quick.emoji)
+                        .selected(mine)
+                        .tooltip(if mine { "Remove reaction" } else { "React" })
+                        .on_click(move |_, window, cx| {
+                            on_react(
+                                id.clone(),
+                                quick.key.to_string(),
+                                quick.emoji.to_string(),
+                                !mine,
+                                window,
+                                cx,
+                            )
+                        })
+                })
+            }))
             .child(
                 Button::new(("copy", index))
                     .xsmall()
@@ -3964,6 +4107,7 @@ impl Snak {
         on_thread: Option<OnThread>,
         on_edit: Option<OnEdit>,
         on_delete: Option<OnDelete>,
+        reacting: Option<Reacting>,
         me_id: Option<String>,
         open_profile: OpenProfile,
         images: ImageCache,
@@ -3990,6 +4134,7 @@ impl Snak {
                 on_thread.clone(),
                 on_edit.clone(),
                 on_delete.clone(),
+                reacting.clone(),
                 me_id.as_deref(),
                 open_profile.clone(),
                 index,
@@ -4485,6 +4630,7 @@ impl Snak {
                 }) as OnDelete,
             )
         };
+        let reacting = self.reacting(cx);
         let me_id = self.backend.as_ref().map(|b| b.me().id.clone());
         let open_profile: OpenProfile = {
             let weak = cx.entity().downgrade();
@@ -4548,6 +4694,7 @@ impl Snak {
                 on_thread,
                 on_edit,
                 on_delete,
+                reacting,
                 me_id,
                 open_profile.clone(),
                 self.images.clone(),
@@ -4608,6 +4755,7 @@ impl Snak {
                 }) as OnDelete,
             )
         };
+        let reacting = self.reacting(cx);
         let me_id = self.backend.as_ref().map(|b| b.me().id.clone());
         let thread_w = self.thread_width();
         v_flex()
@@ -4643,6 +4791,7 @@ impl Snak {
                 None,
                 on_edit,
                 on_delete,
+                reacting,
                 me_id,
                 open_profile.clone(),
                 self.images.clone(),
@@ -4961,6 +5110,7 @@ impl Snak {
                 "profile",
                 &self.profile_scroller,
                 self.profile_rows.clone(),
+                None,
                 None,
                 None,
                 None,
@@ -5625,5 +5775,168 @@ mod tests {
             viewer_image_size(&image, Some((100, 100)), -50., 0.),
             (64., 64.)
         );
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use std::time::Duration;
+
+    use gpui_kit::TestAppContext;
+
+    use super::{Body, ConversationId, Screen, Snak};
+    use crate::{settings::Settings, theme};
+
+    const DEMO_READY_WITHIN: Duration = Duration::from_secs(10);
+
+    fn open_demo(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<Snak> {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+            cx.set_global(Settings::default());
+        });
+        cx.add_window(|window, cx| Snak::new(crate::demo_connector(), window, cx))
+    }
+
+    /// Backend calls run on tokio threads the test scheduler can't see, so
+    /// poll in real time until `ready` holds.
+    fn wait_for(
+        cx: &mut TestAppContext,
+        window: gpui_kit::WindowHandle<Snak>,
+        ready: impl Fn(&Snak) -> bool,
+    ) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < DEMO_READY_WITHIN {
+            cx.run_until_parked();
+            if window.read_with(cx, |snak, _| ready(snak)).unwrap_or(false) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn signed_in(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<Snak> {
+        let window = open_demo(cx);
+        assert!(wait_for(cx, window, |snak| matches!(
+            snak.screen,
+            Screen::Main
+        ) && !snak
+            .conversations
+            .is_empty()));
+        window
+    }
+
+    fn open(cx: &mut TestAppContext, window: gpui_kit::WindowHandle<Snak>, id: &str) {
+        let id = ConversationId(id.into());
+        window
+            .update(cx, |snak, window, cx| snak.select(id, window, cx))
+            .expect("window open");
+    }
+
+    fn row_texts(snak: &Snak) -> Vec<String> {
+        snak.rows
+            .iter()
+            .map(|m| match &m.body {
+                Body::Html(html) => html.clone(),
+                Body::Text(text) => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_conversation_shows_its_messages(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-backend");
+        assert!(wait_for(cx, window, |snak| row_texts(snak)
+            .iter()
+            .any(|t| t.contains("Seeing timeouts on"))));
+    }
+
+    #[gpui_kit::test]
+    fn a_sent_message_shows_in_the_conversation(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, window, cx| {
+                snak.composer
+                    .update(cx, |state, cx| state.set_value("lunch at 12?", window, cx));
+                snak.send(false, window, cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| {
+            snak.rows.iter().any(|m| {
+                !m.pending && matches!(&m.body, Body::Html(h) if h.contains("lunch at 12?"))
+            })
+        }));
+    }
+
+    fn releases_post(snak: &Snak) -> Option<&super::Message> {
+        snak.rows.iter().find(|m| match &m.body {
+            Body::Html(html) => html.contains("Release 4.2"),
+            _ => false,
+        })
+    }
+
+    fn reaction(snak: &Snak, key: &str) -> Option<(usize, bool)> {
+        releases_post(snak)?
+            .reactions
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| (r.count, r.mine))
+    }
+
+    fn react(
+        cx: &mut TestAppContext,
+        window: gpui_kit::WindowHandle<Snak>,
+        key: &str,
+        emoji: &str,
+        on: bool,
+    ) {
+        let (key, emoji) = (key.to_string(), emoji.to_string());
+        window
+            .update(cx, |snak, _, cx| {
+                let id = releases_post(snak).expect("release post shown").id.clone();
+                snak.set_reaction(id, key, emoji, on, cx);
+            })
+            .expect("window open");
+    }
+
+    #[gpui_kit::test]
+    fn reacting_adds_mine_and_survives_the_refetch(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-releases");
+        assert!(wait_for(cx, window, |snak| releases_post(snak).is_some()));
+        react(cx, window, "heart", "❤️", true);
+        let shown_at_once = window
+            .read_with(cx, |snak, _| reaction(snak, "heart"))
+            .expect("window open");
+        assert_eq!(shown_at_once, Some((1, true)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(wait_for(cx, window, |snak| reaction(snak, "heart")
+            == Some((1, true))));
+    }
+
+    #[gpui_kit::test]
+    fn taking_back_my_reaction_leaves_the_others(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-releases");
+        assert!(wait_for(cx, window, |snak| reaction(snak, "like") == Some((2, true))));
+        react(cx, window, "like", "👍", false);
+        assert!(wait_for(cx, window, |snak| reaction(snak, "like")
+            == Some((1, false))));
+    }
+
+    #[gpui_kit::test]
+    fn demo_signs_in_and_lists_its_conversations(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        let titles: Vec<String> = window
+            .read_with(cx, |snak, _| {
+                snak.conversations.iter().map(|c| c.title.clone()).collect()
+            })
+            .unwrap_or_default();
+        assert!(titles.iter().any(|t| t == "Maja Holm"), "{titles:?}");
     }
 }

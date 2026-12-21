@@ -11,6 +11,7 @@ license = "GPL-3.0-or-later"
 aes = "0.8.4"
 anyhow = "1"
 base64 = "0.22"
+cpal = { version = "0.18.2", optional = true }
 ctr = "0.9.2"
 getrandom = "0.3"
 hmac = "0.12.1"
@@ -23,3 +24,6 @@ workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "time", "rt", "sync", "macros"] }
+
+[features]
+devices = ["dep:cpal"]

@@ -28,7 +28,7 @@ use crate::code_blocks;
 use snak_chat::{
     Body, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId,
-    MessagesPage, Profile, QuickReaction,
+    MessagesPage, Profile, QuickReaction, VideoFrame,
 };
 
 use crate::prefs::{Placement, Prefs, group_key, team_key};
@@ -215,6 +215,72 @@ impl Ringing {
     }
 }
 
+/// Where an outgoing call goes.
+enum Outgoing {
+    Conversation(ConversationId),
+    SoundTest,
+}
+
+/// A call running inside Snak, from answering or placing it until it ends.
+struct ActiveCall {
+    /// `None` while a placed call waits for the service to name it.
+    call: Option<CallId>,
+    with: String,
+    connected_at: Option<std::time::Instant>,
+    muted: bool,
+    camera_on: bool,
+    /// The far end's newest picture, and the frame number it came from.
+    video: Option<(u64, Arc<RenderImage>)>,
+    _tick: Option<Task<()>>,
+    _video_tick: Option<Task<()>>,
+}
+
+/// About 15 frames a second: smooth enough for a face, light on redraws.
+const VIDEO_POLL: Duration = Duration::from_millis(66);
+const CALL_VIDEO_HEIGHT: f32 = 240.;
+
+/// A GPUI image of a BGRA frame; `None` when the buffer doesn't match its size.
+fn video_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+impl ActiveCall {
+    fn new(call: Option<CallId>, with: String) -> Self {
+        Self {
+            call,
+            with,
+            connected_at: None,
+            muted: false,
+            camera_on: false,
+            video: None,
+            _tick: None,
+            _video_tick: None,
+        }
+    }
+
+    fn is(&self, call: &CallId) -> bool {
+        self.call.as_ref() == Some(call)
+    }
+
+    fn status(&self) -> String {
+        match self.connected_at {
+            Some(at) => call_duration(at.elapsed()),
+            None => "Connecting…".into(),
+        }
+    }
+}
+
+fn call_duration(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 pub struct Snak {
     focus: FocusHandle,
     connector: Arc<dyn Connector>,
@@ -225,6 +291,7 @@ pub struct Snak {
     ringing: Option<Ringing>,
     resync_pending: bool,
     ended_calls: VecDeque<CallId>,
+    active_call: Option<ActiveCall>,
     /// Bumped whenever a session ends. Detached requests (send, mark read)
     /// outlive `end_session`, so they check it before reporting back: an old
     /// session's "expired" must not sign the next one out.
@@ -398,6 +465,7 @@ impl Snak {
             ringing: None,
             resync_pending: false,
             ended_calls: VecDeque::new(),
+            active_call: None,
             session: 0,
             drafts_cleared: 0,
             conversations: Vec::new(),
@@ -595,6 +663,7 @@ impl Snak {
         // the background, and the sign-out already counts from here.
         self.connector.sign_out();
         self.stop_ringing(cx);
+        self.clear_call(cx);
         self.backend = None;
         self.events_task = None;
         self.poll_task = None;
@@ -710,18 +779,19 @@ impl Snak {
             caller,
             group,
         };
+        let in_app = self.answers_in_app();
         cx.show_system_notification(SystemNotification {
             tag: ringing.tag(),
             title: ringing.title().into(),
-            body: "Answer it in Teams".into(),
+            body: if in_app { "" } else { "Answer it in Teams" }.into(),
             actions: vec![
                 SystemNotificationAction {
                     id: ANSWER_ACTION.into(),
-                    label: "Open Teams".into(),
+                    label: if in_app { "Answer" } else { "Open Teams" }.into(),
                 },
                 SystemNotificationAction {
                     id: DISMISS_ACTION.into(),
-                    label: "Dismiss".into(),
+                    label: if in_app { "Decline" } else { "Dismiss" }.into(),
                 },
             ],
         });
@@ -750,7 +820,27 @@ impl Snak {
         }
     }
 
+    /// Calls run in Snak only in a build with the `calls` feature, so the
+    /// default build keeps handing them to Teams.
+    fn calls_in_app(&self) -> bool {
+        cfg!(feature = "calls") && self.backend.as_ref().is_some_and(|b| b.calls_in_app())
+    }
+
+    /// Answering in Snak needs the backend to support it too; Teams can
+    /// place calls from Snak before it can answer them.
+    fn answers_in_app(&self) -> bool {
+        self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.answers_in_app())
+    }
+
+    pub(crate) fn offers_sound_test(&self) -> bool {
+        self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.offers_sound_test())
+    }
+
     fn answer_call(&mut self, cx: &mut Context<Self>) {
+        if self.answers_in_app() {
+            self.answer_in_app(cx);
+            return;
+        }
         let url = self
             .ringing
             .as_ref()
@@ -762,8 +852,384 @@ impl Snak {
         self.stop_ringing(cx);
     }
 
+    fn answer_in_app(&mut self, cx: &mut Context<Self>) {
+        let (Some(backend), Some(ringing)) = (self.backend.clone(), self.ringing.as_ref()) else {
+            return;
+        };
+        if self.active_call.is_some() {
+            return;
+        }
+        let call = ringing.call.clone();
+        self.active_call = Some(ActiveCall::new(Some(call.clone()), ringing.caller.clone()));
+        self.stop_ringing(cx);
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let answered = call.clone();
+            let result = io(async move { backend.answer(&answered).await }).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                if let Err(e) = result {
+                    if this.active_call.as_ref().is_some_and(|c| c.is(&call)) {
+                        this.clear_call(cx);
+                    }
+                    this.show_error(e, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn decline_call(&mut self, cx: &mut Context<Self>) {
+        if self.answers_in_app()
+            && let (Some(backend), Some(ringing)) = (self.backend.clone(), self.ringing.as_ref())
+        {
+            let call = ringing.call.clone();
+            cx.background_spawn(async move {
+                if let Err(e) = io(async move { backend.decline(&call).await }).await {
+                    tracing::warn!(error = %e, "declining the call failed");
+                }
+            })
+            .detach();
+        }
+        self.stop_ringing(cx);
+    }
+
+    fn place_call_in_app(&mut self, conversation: ConversationId, cx: &mut Context<Self>) {
+        let with = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation)
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        self.place_outgoing(Outgoing::Conversation(conversation), with, cx);
+    }
+
+    fn place_sound_test(&mut self, cx: &mut Context<Self>) {
+        if self.offers_sound_test() {
+            self.place_outgoing(Outgoing::SoundTest, "Sound test".into(), cx);
+        }
+    }
+
+    fn place_outgoing(&mut self, to: Outgoing, with: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.active_call.is_some() {
+            return;
+        }
+        self.active_call = Some(ActiveCall::new(None, with));
+        cx.notify();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = io(async move {
+                match to {
+                    Outgoing::Conversation(conversation) => backend.place_call(&conversation).await,
+                    Outgoing::SoundTest => backend.place_sound_test_call().await,
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                match result {
+                    Ok(call) => {
+                        if let Some(active) = this.active_call.as_mut()
+                            && active.call.is_none()
+                        {
+                            active.call = Some(call);
+                        }
+                    }
+                    Err(e) => {
+                        this.clear_call(cx);
+                        this.show_error(e, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn call_connected(&mut self, call: CallId, with: String, cx: &mut Context<Self>) {
+        let Some(active) = self.active_call.as_mut() else {
+            return;
+        };
+        if active.call.is_none() {
+            active.call = Some(call.clone());
+        }
+        if !active.is(&call) || active.connected_at.is_some() {
+            return;
+        }
+        if !with.is_empty() {
+            active.with = with;
+        }
+        active.connected_at = Some(std::time::Instant::now());
+        active._tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }));
+        if self.video_in_calls() {
+            let watched = call.clone();
+            if let Some(active) = self.active_call.as_mut() {
+                active._video_tick = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(VIDEO_POLL).await;
+                        if this
+                            .update(cx, |this, cx| this.show_remote_video(&watched, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    fn video_in_calls(&self) -> bool {
+        self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.video_in_calls())
+    }
+
+    /// Swaps in the far end's newest picture, if there is a new one, and
+    /// frees the one it replaces.
+    fn show_remote_video(&mut self, call: &CallId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let frame = backend.remote_video(call);
+        let Some(active) = self.active_call.as_mut().filter(|a| a.is(call)) else {
+            return;
+        };
+        let shown = active.video.as_ref().map(|(sequence, _)| *sequence);
+        let replaced = match frame {
+            Some(frame) if Some(frame.sequence) != shown => {
+                let Some(image) = video_image(&frame) else {
+                    return;
+                };
+                active.video.replace((frame.sequence, image))
+            }
+            Some(_) => return,
+            None => active.video.take(),
+        };
+        if let Some((_, old)) = replaced {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+    }
+
+    /// Ends the call locally: the bar goes and its last picture is freed.
+    fn clear_call(&mut self, cx: &mut Context<Self>) -> Option<ActiveCall> {
+        let mut active = self.active_call.take()?;
+        if let Some((_, image)) = active.video.take() {
+            cx.drop_image(image, None);
+        }
+        cx.notify();
+        Some(active)
+    }
+
+    fn call_ended(&mut self, call: &CallId, cx: &mut Context<Self>) {
+        if self.active_call.as_ref().is_some_and(|c| c.is(call)) {
+            self.clear_call(cx);
+        }
+    }
+
+    fn hang_up(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.clear_call(cx) else {
+            return;
+        };
+        let (Some(backend), Some(call)) = (self.backend.clone(), active.call) else {
+            return;
+        };
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = io(async move { backend.hang_up(&call).await }).await;
+            this.update(cx, |this, cx| {
+                if let Err(e) = result
+                    && this.session == session
+                {
+                    this.show_error(e, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(active) = self.active_call.as_mut() else {
+            return;
+        };
+        let Some(call) = active.call.clone() else {
+            return;
+        };
+        let muted = !active.muted;
+        active.muted = muted;
+        cx.notify();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let target = call.clone();
+            let result = io(async move { backend.set_muted(&target, muted).await }).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                if let Err(e) = result {
+                    if let Some(active) = this.active_call.as_mut()
+                        && active.is(&call)
+                    {
+                        active.muted = !muted;
+                    }
+                    this.show_error(e, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_camera(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(active) = self.active_call.as_mut() else {
+            return;
+        };
+        let Some(call) = active.call.clone() else {
+            return;
+        };
+        let on = !active.camera_on;
+        active.camera_on = on;
+        cx.notify();
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let target = call.clone();
+            let result = io(async move { backend.set_camera(&target, on).await }).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                if let Err(e) = result {
+                    if let Some(active) = this.active_call.as_mut()
+                        && active.is(&call)
+                    {
+                        active.camera_on = !on;
+                    }
+                    this.show_error(e, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_call_video(&self) -> Option<impl IntoElement> {
+        let (_, image) = self.active_call.as_ref()?.video.as_ref()?;
+        Some(
+            div()
+                .id("call-video")
+                .flex()
+                .justify_center()
+                .h(px(CALL_VIDEO_HEIGHT))
+                .bg(gpui_kit::black())
+                .child(
+                    img(ImageSource::Render(image.clone()))
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+        )
+    }
+
+    fn render_call_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let active = self.active_call.as_ref()?;
+        let video = self.video_in_calls();
+        let theme = cx.theme();
+        let who = if active.with.is_empty() {
+            "Call".to_string()
+        } else {
+            active.with.clone()
+        };
+        Some(
+            h_flex()
+                .id("call-bar")
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .bg(theme.success.opacity(0.16))
+                .border_b_1()
+                .border_color(theme.success.opacity(0.5))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Phone)
+                        .small()
+                        .text_color(theme.success),
+                )
+                .child(div().truncate().child(who))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(theme.muted_foreground)
+                        .child(active.status()),
+                )
+                .child(
+                    Button::new("call-mute")
+                        .small()
+                        .outline()
+                        .icon(Icon::new(if active.muted {
+                            gpui_kit::assets::IconName::MicOff
+                        } else {
+                            gpui_kit::assets::IconName::Mic
+                        }))
+                        .label(if active.muted { "Unmute" } else { "Mute" })
+                        .disabled(active.call.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+                )
+                .when(video, |el| {
+                    el.child(
+                        Button::new("call-camera")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(if active.camera_on {
+                                gpui_kit::assets::IconName::Video
+                            } else {
+                                gpui_kit::assets::IconName::VideoOff
+                            }))
+                            .label(if active.camera_on {
+                                "Stop video"
+                            } else {
+                                "Start video"
+                            })
+                            .disabled(active.call.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx))),
+                    )
+                })
+                .child(
+                    Button::new("call-hang-up")
+                        .small()
+                        .danger()
+                        .icon(Icon::new(gpui_kit::assets::IconName::PhoneOff))
+                        .label("Hang up")
+                        .on_click(cx.listener(|this, _, _, cx| this.hang_up(cx))),
+                ),
+        )
+    }
+
     fn render_ringing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ringing = self.ringing.as_ref()?;
+        let in_app = self.answers_in_app();
         let theme = cx.theme();
         Some(
             h_flex()
@@ -786,15 +1252,16 @@ impl Snak {
                     Button::new("ringing-answer")
                         .small()
                         .primary()
-                        .label("Open Teams")
+                        .label(if in_app { "Answer" } else { "Open Teams" })
+                        .disabled(in_app && self.active_call.is_some())
                         .on_click(cx.listener(|this, _, _, cx| this.answer_call(cx))),
                 )
                 .child(
                     Button::new("ringing-dismiss")
                         .small()
                         .outline()
-                        .label("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_ringing(cx))),
+                        .label(if in_app { "Decline" } else { "Dismiss" })
+                        .on_click(cx.listener(|this, _, _, cx| this.decline_call(cx))),
                 ),
         )
     }
@@ -813,7 +1280,7 @@ impl Snak {
                         return;
                     }
                     match action {
-                        Some(DISMISS_ACTION) => this.stop_ringing(cx),
+                        Some(DISMISS_ACTION) => this.decline_call(cx),
                         Some(ANSWER_ACTION) => this.answer_call(cx),
                         _ => {}
                     }
@@ -982,6 +1449,8 @@ impl Snak {
                     self.stop_ringing(cx);
                 }
             }
+            Event::CallConnected { call, with } => self.call_connected(call, with, cx),
+            Event::CallEnded(call) => self.call_ended(&call, cx),
         }
     }
 
@@ -2526,10 +2995,15 @@ impl Snak {
         .detach();
     }
 
-    fn start_call(&self, cx: &mut Context<Self>) {
+    fn start_call(&mut self, cx: &mut Context<Self>) {
         let (Some(backend), Some(id)) = (&self.backend, &self.selected) else {
             return;
         };
+        if self.calls_in_app() {
+            let id = id.clone();
+            self.place_call_in_app(id, cx);
+            return;
+        }
         if let Some(url) = backend.call_url(id) {
             cx.open_url(&url);
         }
@@ -5319,6 +5793,9 @@ impl Render for Snak {
             .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
                 this.toggle_pref_for_selected(cx, Prefs::toggle_muted)
             }))
+            .on_action(cx.listener(|this, _: &SoundTestCall, _, cx| {
+                this.place_sound_test(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleHide, _, cx| {
                 this.toggle_pref_for_selected(cx, Prefs::toggle_hidden)
             }))
@@ -5396,6 +5873,8 @@ impl Render for Snak {
                     v_flex()
                         .size_full()
                         .child(self.render_title_bar(cx))
+                        .children(self.render_call_video())
+                        .children(self.render_call_bar(cx))
                         .children(self.render_ringing(cx))
                         .child(
                             h_flex()
@@ -5441,6 +5920,22 @@ mod tests {
         activity_text, arrived, first_frame_png, image_format, image_size, join_drafts,
         keep_older_rows, older_after_prepend, older_after_refetch, viewer_image_size,
     };
+
+    #[test]
+    fn call_duration_shows_minutes_then_hours() {
+        assert_eq!(
+            super::call_duration(std::time::Duration::from_secs(0)),
+            "0:00"
+        );
+        assert_eq!(
+            super::call_duration(std::time::Duration::from_secs(65)),
+            "1:05"
+        );
+        assert_eq!(
+            super::call_duration(std::time::Duration::from_secs(3_600 + 62)),
+            "1:01:02"
+        );
+    }
 
     #[test]
     fn ringing_title_names_the_caller_and_says_when_it_is_a_group_call() {
@@ -5806,13 +6301,15 @@ mod ui_tests {
         window: gpui_kit::WindowHandle<Snak>,
         ready: impl Fn(&Snak) -> bool,
     ) -> bool {
+        const STEP: Duration = Duration::from_millis(20);
         let start = std::time::Instant::now();
         while start.elapsed() < DEMO_READY_WITHIN {
             cx.run_until_parked();
             if window.read_with(cx, |snak, _| ready(snak)).unwrap_or(false) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(STEP);
+            cx.executor().advance_clock(STEP);
         }
         false
     }
@@ -5927,6 +6424,173 @@ mod ui_tests {
         react(cx, window, "like", "👍", false);
         assert!(wait_for(cx, window, |snak| reaction(snak, "like")
             == Some((1, false))));
+    }
+
+    #[cfg(feature = "calls")]
+    fn call(snak: &Snak) -> Option<(Option<String>, String, bool, bool)> {
+        snak.active_call.as_ref().map(|c| {
+            (
+                c.call.as_ref().map(|id| id.0.clone()),
+                c.with.clone(),
+                c.connected_at.is_some(),
+                c.muted,
+            )
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn answering_a_ringing_call_connects_it_and_hanging_up_ends_it(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        window
+            .update(cx, |snak, _, cx| {
+                snak.ring(
+                    super::CallId("demo-call".into()),
+                    "Maja Holm".into(),
+                    false,
+                    cx,
+                );
+                snak.answer_call(cx);
+                assert!(snak.ringing.is_none());
+                assert_eq!(
+                    call(snak),
+                    Some((Some("demo-call".into()), "Maja Holm".into(), false, false))
+                );
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.2)));
+        window
+            .update(cx, |snak, _, cx| snak.hang_up(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.active_call.is_none()));
+    }
+
+    #[cfg(feature = "calls")]
+    fn video_shown(snak: &Snak) -> Option<u64> {
+        snak.active_call
+            .as_ref()?
+            .video
+            .as_ref()
+            .map(|(sequence, _)| *sequence)
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_video_call_shows_the_far_end_and_keeps_it_moving(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| video_shown(snak).is_some()));
+        let first = window
+            .read_with(cx, |snak, _| video_shown(snak))
+            .expect("window open")
+            .unwrap_or_default();
+        assert!(wait_for(cx, window, |snak| video_shown(snak)
+            .is_some_and(|n| n > first)));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_camera_button_turns_my_video_on_and_off(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.2)));
+        let camera = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |snak, _| snak.active_call.as_ref().map(|c| c.camera_on))
+                .expect("window open")
+        };
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert_eq!(camera(cx), Some(true));
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert_eq!(camera(cx), Some(false));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn hanging_up_a_video_call_clears_the_picture(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| video_shown(snak).is_some()));
+        window
+            .update(cx, |snak, _, cx| snak.hang_up(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.active_call.is_none()));
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        let still_none = window
+            .read_with(cx, |snak, _| snak.active_call.is_none())
+            .expect("window open");
+        assert!(still_none);
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_placed_call_connects_and_can_be_muted(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(
+            |(id, with, connected, _)| id.is_some() && with == "Maja Holm" && connected
+        )));
+        window
+            .update(cx, |snak, _, cx| snak.toggle_mute(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.3)));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_sound_test_command_places_a_call_that_connects(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        let offered = window
+            .read_with(cx, |snak, _| snak.offers_sound_test())
+            .expect("window open");
+        assert!(offered);
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::SoundTestCall), cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(
+            |(id, with, connected, _)| id.is_some() && with == "Sound test" && connected
+        )));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_second_ring_cannot_be_answered_during_a_call(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        window
+            .update(cx, |snak, _, cx| {
+                snak.ring(
+                    super::CallId("second".into()),
+                    "Jonas Berg".into(),
+                    false,
+                    cx,
+                );
+                snak.answer_call(cx);
+                assert!(call(snak).is_some_and(|(id, ..)| id.as_deref() != Some("second")));
+            })
+            .expect("window open");
     }
 
     #[gpui_kit::test]

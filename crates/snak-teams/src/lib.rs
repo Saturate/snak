@@ -6,6 +6,10 @@
 
 pub mod auth;
 mod backend;
+#[cfg(feature = "calls")]
+mod call_control;
+#[cfg(feature = "calls")]
+pub mod calls;
 mod client;
 mod error;
 pub mod html;

@@ -33,6 +33,21 @@ pub struct SdpVideoInfo {
     pub crypto_lines: Vec<String>,
     pub candidate_ip: String,
     pub candidate_port: u16,
+    /// The first H.264 format in the m-line's order, if any.
+    pub h264: Option<super::video::H264Format>,
+}
+
+/// The first format of `formats` whose rtpmap names H.264 or X-H264UC.
+fn pick_h264(formats: &[u8], rtpmaps: &[(u8, String)]) -> Option<super::video::H264Format> {
+    formats.iter().find_map(|pt| {
+        let (_, name) = rtpmaps.iter().find(|(p, _)| p == pt)?;
+        let codec = name.split('/').next()?;
+        let microsoft_svc = codec.eq_ignore_ascii_case("X-H264UC");
+        (microsoft_svc || codec.eq_ignore_ascii_case("H264")).then_some(super::video::H264Format {
+            payload_type: *pt,
+            microsoft_svc,
+        })
+    })
 }
 
 /// Parse the SDP offer blob to extract ICE credentials, crypto, and candidates.
@@ -53,6 +68,8 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
     let mut vid_crypto_lines = Vec::new();
     let mut vid_candidate_ip = String::new();
     let mut vid_candidate_port: u16 = 0;
+    let mut vid_formats: Vec<u8> = Vec::new();
+    let mut vid_rtpmaps: Vec<(u8, String)> = Vec::new();
     let mut has_video = false;
 
     #[derive(PartialEq)]
@@ -71,6 +88,13 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
             section = Section::Audio;
         } else if line.starts_with("m=video") {
             section = Section::Video;
+            if !has_video {
+                vid_formats = line
+                    .split_whitespace()
+                    .skip(3)
+                    .filter_map(|pt| pt.parse().ok())
+                    .collect();
+            }
             has_video = true;
         } else if line.starts_with("m=") {
             section = Section::Other;
@@ -94,6 +118,14 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
                 Section::Session if ice_pwd.is_empty() => ice_pwd = val,
                 _ => {}
             }
+        }
+
+        if section == Section::Video
+            && let Some(map) = line.strip_prefix("a=rtpmap:")
+            && let Some((pt, name)) = map.split_once(' ')
+            && let Ok(pt) = pt.trim().parse::<u8>()
+        {
+            vid_rtpmaps.push((pt, name.trim().to_string()));
         }
 
         // Crypto lines
@@ -160,6 +192,7 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
             } else {
                 vid_candidate_port
             },
+            h264: pick_h264(&vid_formats, &vid_rtpmaps),
         })
     } else {
         None
@@ -734,8 +767,8 @@ pub fn generate_av_sdp_answer(
     let video_ufrag = generate_ice_ufrag();
     let video_pwd = generate_ice_pwd();
 
-    let video_ssrc_base = super::video::generate_ssrc();
-    let audio_ssrc = super::video::generate_ssrc();
+    let video_ssrc_base = u32::from_be_bytes(rand_bytes());
+    let audio_ssrc = u32::from_be_bytes(rand_bytes());
 
     generate_av_sdp_offer(&AvSdpParams {
         local_ip,
@@ -993,5 +1026,38 @@ a=rtpmap:8 PCMA/8000\r\n";
 
         // Video crypto differs from audio crypto
         assert_ne!(parsed.crypto_lines[0], video.crypto_lines[0]);
+        assert_eq!(
+            video.h264,
+            Some(super::super::video::H264Format {
+                payload_type: 122,
+                microsoft_svc: true,
+            })
+        );
+    }
+
+    #[test]
+    fn video_answer_picks_the_first_h264_format_in_m_line_order() {
+        let answer = "v=0\r\na=ice-ufrag:a\r\nm=audio 1 RTP/SAVP 0\r\n\
+            m=video 2 RTP/SAVP 34 97 96\r\na=rtpmap:34 H263/90000\r\n\
+            a=rtpmap:96 H264/90000\r\na=rtpmap:97 h264/90000\r\n";
+        let video = parse_sdp_offer(answer)
+            .expect("parses")
+            .video
+            .expect("video");
+        assert_eq!(
+            video.h264,
+            Some(super::super::video::H264Format {
+                payload_type: 97,
+                microsoft_svc: false,
+            })
+        );
+        let no_h264 = "a=ice-ufrag:a\r\nm=video 2 RTP/SAVP 34\r\na=rtpmap:34 H263/90000\r\n";
+        let video = parse_sdp_offer(no_h264)
+            .expect("parses")
+            .video
+            .expect("video");
+        assert_eq!(video.h264, None);
+        let audio_only = generate_sdp_offer("10.0.0.1", 1, "u", "p", &[]).sdp;
+        assert!(!audio_only.contains("m=video"));
     }
 }

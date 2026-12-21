@@ -270,8 +270,38 @@ pub enum Event {
     },
     /// The call stopped ringing: answered on another device, or ended.
     CallStopped(CallId),
+    /// A call answered or placed in Snak has media flowing. `with` is a
+    /// display name, empty when unknown.
+    CallConnected {
+        call: CallId,
+        with: String,
+    },
+    /// A call in Snak is over, hung up by either side or dropped.
+    CallEnded(CallId),
     /// The service says it dropped pushes; refetch what is on screen.
     MissedUpdates,
+}
+
+/// One decoded picture from the other side of a call, BGRA, row by row
+/// with no padding.
+#[derive(Clone)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<[u8]>,
+    /// Grows with every new frame, so a viewer can tell a new one from the
+    /// one it already shows.
+    pub sequence: u64,
+}
+
+impl std::fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A signed-in chat service.
@@ -309,6 +339,71 @@ pub trait ChatBackend: Send + Sync {
 
     /// Link that hands a call for this conversation to another app, if any.
     fn call_url(&self, id: &ConversationId) -> Option<String>;
+
+    /// Calls can run inside Snak rather than being handed to another app
+    /// through [`ChatBackend::call_url`] and [`ChatBackend::answer_url`].
+    fn calls_in_app(&self) -> bool {
+        false
+    }
+
+    /// Starts a call in this conversation. [`Event::CallConnected`] follows
+    /// once the other side picks up.
+    fn place_call<'a>(&'a self, _conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// A ringing call can be answered in Snak. When calls run in Snak but
+    /// this is false, answering still hands off through
+    /// [`ChatBackend::answer_url`].
+    fn answers_in_app(&self) -> bool {
+        self.calls_in_app()
+    }
+
+    /// The service has a test line that plays back what it hears.
+    fn offers_sound_test(&self) -> bool {
+        false
+    }
+
+    /// Calls the sound test line. [`Event::CallConnected`] follows.
+    fn place_sound_test_call(&self) -> BoxFuture<'_, CallId> {
+        Box::pin(async { Err(ChatError::Other("no sound test line".into())) })
+    }
+
+    /// Answers a ringing call. [`Event::CallConnected`] follows.
+    fn answer<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Turns a ringing call down, so the caller stops waiting.
+    fn decline<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Leaves a call placed or answered in Snak.
+    fn hang_up<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Stops (`true`) or resumes sending the microphone.
+    fn set_muted<'a>(&'a self, _call: &'a CallId, _muted: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("calls not supported".into())) })
+    }
+
+    /// Calls in Snak carry video both ways.
+    fn video_in_calls(&self) -> bool {
+        false
+    }
+
+    /// Starts (`true`) or stops sending the camera.
+    fn set_camera<'a>(&'a self, _call: &'a CallId, _on: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("video not supported".into())) })
+    }
+
+    /// The newest picture from the other side, or `None` while their camera
+    /// is off. Only the newest is kept, so a slow viewer skips frames.
+    fn remote_video(&self, _call: &CallId) -> Option<VideoFrame> {
+        None
+    }
 
     /// People in the directory whose name or mail matches, never the user.
     fn search_people<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {

@@ -1,7 +1,7 @@
 //! A fake workspace in memory. It lets the UI run with no account, and it
 //! posts a message now and then so unread state and push updates get exercised.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, LoginPrompt, Me, Message, MessageId, MessagesPage,
-    PersonMatch, Profile, QuickReaction, Reaction,
+    PersonMatch, Profile, QuickReaction, Reaction, VideoFrame,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +21,9 @@ const ACTIVITY_EVERY: Duration = Duration::from_secs(40);
 const SNAK_DEMO_CALL: &str = "SNAK_DEMO_CALL";
 const DEMO_CALL_AFTER: Duration = Duration::from_secs(5);
 const DEMO_RING_FOR: Duration = Duration::from_secs(30);
+const DEMO_PICKS_UP_AFTER: Duration = Duration::from_secs(2);
+const DEMO_CONNECTS_AFTER: Duration = Duration::from_millis(600);
+const SOUND_TEST: &str = "Sound test";
 /// The demo pages like a real service, so scrolling up has history to load.
 const PAGE: usize = 20;
 const QUICK_REACTIONS: &[QuickReaction] = &[
@@ -135,6 +138,17 @@ impl State {
 pub struct DemoBackend {
     me: Me,
     state: Mutex<State>,
+    events: Mutex<Option<mpsc::Sender<Event>>>,
+    video: RemoteVideo,
+    cameras_on: Mutex<HashSet<CallId>>,
+}
+
+/// The newest far-end picture of each call with video, shared with the
+/// tasks that draw them. A call's entry going away stops its task.
+type RemoteVideo = Arc<Mutex<HashMap<CallId, Option<VideoFrame>>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl DemoBackend {
@@ -161,6 +175,13 @@ impl DemoBackend {
             .ok_or_else(|| ChatError::Other("no such message".into()))?;
         change(found);
         Ok(())
+    }
+
+    fn events(&self) -> Option<mpsc::Sender<Event>> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Posts the next scripted message; returns where it landed.
@@ -206,6 +227,9 @@ impl Default for DemoBackend {
                 display_name: "Demo User".into(),
             },
             state: Mutex::new(seed(Utc::now())),
+            events: Mutex::new(None),
+            video: RemoteVideo::default(),
+            cameras_on: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -367,6 +391,108 @@ impl ChatBackend for DemoBackend {
         Some("https://example.com/demo-call".into())
     }
 
+    fn calls_in_app(&self) -> bool {
+        true
+    }
+
+    fn place_call<'a>(&'a self, conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
+        let mut state = self.state();
+        let call = CallId(format!("demo-out-{}", state.new_id().0));
+        let with = match state.thread(conversation) {
+            Some(thread) if !thread.conversation.is_channel() => thread.conversation.title.clone(),
+            Some(_) => {
+                return Box::pin(async {
+                    Err(ChatError::Other("channels can't be called".into()))
+                });
+            }
+            None => {
+                let missing = format!("no conversation {}", conversation.0);
+                return Box::pin(async move { Err(ChatError::Other(missing)) });
+            }
+        };
+        drop(state);
+        let events = self.events();
+        let video = self.video.clone();
+        Box::pin(async move {
+            connect_later(events, call.clone(), with, DEMO_PICKS_UP_AFTER, Some(video));
+            Ok(call)
+        })
+    }
+
+    fn offers_sound_test(&self) -> bool {
+        true
+    }
+
+    fn place_sound_test_call(&self) -> BoxFuture<'_, CallId> {
+        let call = CallId(format!("demo-sound-test-{}", self.state().new_id().0));
+        let events = self.events();
+        Box::pin(async move {
+            connect_later(
+                events,
+                call.clone(),
+                SOUND_TEST.into(),
+                DEMO_CONNECTS_AFTER,
+                None,
+            );
+            Ok(call)
+        })
+    }
+
+    fn answer<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        let events = self.events();
+        let call = call.clone();
+        let video = self.video.clone();
+        Box::pin(async move {
+            connect_later(
+                events,
+                call,
+                person("maja").to_string(),
+                DEMO_CONNECTS_AFTER,
+                Some(video),
+            );
+            Ok(())
+        })
+    }
+
+    fn decline<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn video_in_calls(&self) -> bool {
+        true
+    }
+
+    fn set_camera<'a>(&'a self, call: &'a CallId, on: bool) -> BoxFuture<'a, ()> {
+        let mut cameras = lock(&self.cameras_on);
+        if on {
+            cameras.insert(call.clone());
+        } else {
+            cameras.remove(call);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remote_video(&self, call: &CallId) -> Option<VideoFrame> {
+        lock(&self.video).get(call).cloned().flatten()
+    }
+
+    fn hang_up<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        lock(&self.video).remove(call);
+        lock(&self.cameras_on).remove(call);
+        let events = self.events();
+        let ended = Event::CallEnded(call.clone());
+        Box::pin(async move {
+            if let Some(events) = events {
+                events.send(ended).await.ok();
+            }
+            Ok(())
+        })
+    }
+
+    fn set_muted<'a>(&'a self, _call: &'a CallId, _muted: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
         let query = query.trim().to_lowercase();
         let found = PEOPLE
@@ -411,6 +537,7 @@ impl ChatBackend for DemoBackend {
 
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(16);
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         let weak = Arc::downgrade(&self);
         tokio::spawn(async move {
             if tx.send(Event::Connected).await.is_err() {
@@ -441,6 +568,93 @@ impl ChatBackend for DemoBackend {
             }
         });
         rx
+    }
+}
+
+/// Reports `call` as connected after `after`, the way a service would once
+/// the other side picks up.
+fn connect_later(
+    events: Option<mpsc::Sender<Event>>,
+    call: CallId,
+    with: String,
+    after: Duration,
+    video: Option<RemoteVideo>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        if let Some(video) = &video {
+            lock(video).insert(call.clone(), None);
+        }
+        let connected = Event::CallConnected {
+            call: call.clone(),
+            with,
+        };
+        if events.send(connected).await.is_err() {
+            return;
+        }
+        if let Some(video) = video {
+            draw_far_end(video, call).await;
+        }
+    });
+}
+
+const DEMO_VIDEO_WIDTH: u32 = 320;
+const DEMO_VIDEO_HEIGHT: u32 = 180;
+const DEMO_VIDEO_EVERY: Duration = Duration::from_millis(66);
+const DEMO_SQUARE: u32 = 40;
+
+/// The far end's camera: a moving square on a gradient, until the call's
+/// entry is removed or the backend goes away.
+async fn draw_far_end(video: RemoteVideo, call: CallId) {
+    let video = Arc::downgrade(&video);
+    let mut sequence = 0u64;
+    loop {
+        sequence += 1;
+        let frame = demo_frame(sequence);
+        let Some(video) = video.upgrade() else {
+            return;
+        };
+        match lock(&video).get_mut(&call) {
+            Some(slot) => *slot = Some(frame),
+            None => return,
+        }
+        drop(video);
+        tokio::time::sleep(DEMO_VIDEO_EVERY).await;
+    }
+}
+
+fn demo_frame(sequence: u64) -> VideoFrame {
+    let (w, h) = (DEMO_VIDEO_WIDTH, DEMO_VIDEO_HEIGHT);
+    let travel = u64::from(w - DEMO_SQUARE);
+    let step = sequence * 4 % (2 * travel);
+    let left = u32::try_from(if step < travel {
+        step
+    } else {
+        2 * travel - step
+    })
+    .unwrap_or(0);
+    let top = (h - DEMO_SQUARE) / 2;
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let in_square =
+                (left..left + DEMO_SQUARE).contains(&x) && (top..top + DEMO_SQUARE).contains(&y);
+            let (b, g, r) = if in_square {
+                (0x3c, 0xc8, 0xf0)
+            } else {
+                ((x * 255 / w) as u8, 0x30, (y * 255 / h) as u8)
+            };
+            bgra.extend_from_slice(&[b, g, r, 0xff]);
+        }
+    }
+    VideoFrame {
+        width: w,
+        height: h,
+        bgra: bgra.into(),
+        sequence,
     }
 }
 
@@ -836,6 +1050,121 @@ fn seed(now: DateTime<Utc>) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn next_call_event(events: &mut mpsc::Receiver<Event>) -> Event {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("call event within 5 s")
+                .expect("event stream stays open");
+            if matches!(event, Event::CallConnected { .. } | Event::CallEnded(_)) {
+                return event;
+            }
+        }
+    }
+
+    fn run<T>(test: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(test)
+    }
+
+    #[test]
+    fn answering_a_demo_call_connects_it_with_the_caller() {
+        run(async {
+            let backend = Arc::new(DemoBackend::default());
+            let mut events = backend.clone().subscribe();
+            let call = CallId("demo-call".into());
+            backend.answer(&call).await.expect("answers");
+            match next_call_event(&mut events).await {
+                Event::CallConnected {
+                    call: connected,
+                    with,
+                } => {
+                    assert_eq!(connected, call);
+                    assert_eq!(with, "Maja Holm");
+                }
+                other => panic!("expected CallConnected, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn placing_a_call_connects_and_hanging_up_ends_it() {
+        run(async {
+            let backend = Arc::new(DemoBackend::default());
+            let mut events = backend.clone().subscribe();
+            let call = backend
+                .place_call(&ConversationId("dm-maja".into()))
+                .await
+                .expect("places");
+            let first = next_call_event(&mut events).await;
+            assert!(matches!(first, Event::CallConnected { call: ref c, .. } if *c == call));
+            backend.hang_up(&call).await.expect("hangs up");
+            let ended = next_call_event(&mut events).await;
+            assert!(matches!(ended, Event::CallEnded(ref c) if *c == call));
+        });
+    }
+
+    #[test]
+    fn a_connected_call_streams_moving_frames_until_hung_up() {
+        run(async {
+            let backend = Arc::new(DemoBackend::default());
+            let mut events = backend.clone().subscribe();
+            let call = backend
+                .place_call(&ConversationId("dm-maja".into()))
+                .await
+                .expect("places");
+            next_call_event(&mut events).await;
+            tokio::time::sleep(DEMO_VIDEO_EVERY * 2).await;
+            let first = backend.remote_video(&call).expect("a frame");
+            assert_eq!((first.width, first.height), (320, 180));
+            assert_eq!(first.bgra.len(), 320 * 180 * 4);
+            tokio::time::sleep(DEMO_VIDEO_EVERY * 3).await;
+            let later = backend.remote_video(&call).expect("a frame");
+            assert!(later.sequence > first.sequence);
+            assert_ne!(later.bgra, first.bgra);
+            backend.hang_up(&call).await.expect("hangs up");
+            assert!(backend.remote_video(&call).is_none());
+        });
+    }
+
+    #[test]
+    fn the_sound_test_has_no_video() {
+        run(async {
+            let backend = Arc::new(DemoBackend::default());
+            let mut events = backend.clone().subscribe();
+            let call = backend.place_sound_test_call().await.expect("places");
+            next_call_event(&mut events).await;
+            tokio::time::sleep(DEMO_VIDEO_EVERY * 2).await;
+            assert!(backend.remote_video(&call).is_none());
+        });
+    }
+
+    #[test]
+    fn set_camera_turns_the_local_camera_on_and_off() {
+        let backend = DemoBackend::default();
+        let call = CallId("demo-call".into());
+        block_on(backend.set_camera(&call, true)).expect("on");
+        assert!(lock(&backend.cameras_on).contains(&call));
+        block_on(backend.set_camera(&call, false)).expect("off");
+        assert!(!lock(&backend.cameras_on).contains(&call));
+    }
+
+    #[test]
+    fn channels_cannot_be_called() {
+        let backend = DemoBackend::default();
+        let channel = backend
+            .state()
+            .threads
+            .iter()
+            .find(|t| t.conversation.is_channel())
+            .map(|t| t.conversation.id.clone())
+            .expect("demo has a channel");
+        assert!(block_on(backend.place_call(&channel)).is_err());
+    }
 
     fn block_on<T>(future: BoxFuture<'_, T>) -> snak_chat::Result<T> {
         tokio::runtime::Builder::new_current_thread()

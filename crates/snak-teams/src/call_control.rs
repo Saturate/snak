@@ -1,0 +1,904 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! One call at a time, from placing it to hanging up: builds the offer,
+//! drives [`TeamsCalls`], runs ICE once the far end accepts, and starts the
+//! media session. Turns call signals into [`Event::CallConnected`] and
+//! [`Event::CallEnded`].
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use reqwest::Url;
+use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
+use snak_calls::media::{
+    AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, ToneSource, VideoConfig,
+    VideoSink, VideoSource, VideoTransport,
+};
+use snak_calls::sdp;
+use snak_calls::srtp::{self, SrtpKeyingMaterial};
+use snak_calls::turn::{RelayConfig, TurnTransport, gather_relay_candidate};
+use snak_calls::video::{self, AccessUnit, SvcConfig, Wrapping};
+use snak_chat::{CallId, ChatError, Event};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+use crate::calls::{Acceptance, CallSignal, Callee, TeamsCalls};
+use crate::client::TeamsClient;
+use crate::error::CoreError;
+use crate::trouter::{PushSession, random_uuid};
+
+/// How long a placed call may go unanswered before Snak gives up.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The sound test bot plays back what it hears, so it gets a tone it can
+/// echo; people get silence until microphones arrive (#65).
+const SOUND_TEST_TONE_HZ: f64 = 440.0;
+/// A received frame louder than this counts as heard.
+const HEARD_LEVEL: i16 = 1_000;
+const SOUND_TEST: &str = "Sound test";
+/// Offers video in calls to people. Off until a decoder can show what
+/// arrives (#68): until then the far end's video is only counted.
+const OFFER_VIDEO: bool = false;
+
+/// Where a call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Placed, waiting for the far end to pick up.
+    Ringing,
+    /// Accepted; ICE and media are starting.
+    Connecting,
+    Connected,
+}
+
+/// What a call signal asks for, given where the call is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Ignore,
+    Connect,
+    End,
+}
+
+/// The call state machine, without the sockets: what to do with `signal`
+/// when the active call is at `stage` (`None` when there is none).
+pub(crate) fn step(stage: Option<Stage>, signal: &CallSignal) -> Step {
+    match (stage, signal) {
+        (None, _) => Step::Ignore,
+        (Some(Stage::Ringing), CallSignal::Accepted(_)) => Step::Connect,
+        (Some(_), CallSignal::Accepted(_)) => Step::Ignore,
+        (Some(_), CallSignal::Rejected(_) | CallSignal::Ended(_)) => Step::End,
+        (Some(_), CallSignal::Other(_)) => Step::Ignore,
+    }
+}
+
+struct Active {
+    id: CallId,
+    with: String,
+    tone: bool,
+    stage: Stage,
+    socket: Arc<UdpSocket>,
+    local_key: SrtpKeyingMaterial,
+    local_ice: IceCredentials,
+    end: Option<Url>,
+    media: Option<MediaSession>,
+    muted: bool,
+    heard: Arc<AtomicU64>,
+    video: Option<LocalVideo>,
+    /// The audio SSRC our offer advertised, if it advertised one.
+    audio_ssrc: Option<u32>,
+}
+
+/// Our side of the video m-line: Teams gives it its own port, ICE and key.
+struct LocalVideo {
+    socket: Arc<UdpSocket>,
+    ice: IceCredentials,
+    key: SrtpKeyingMaterial,
+    seen: Arc<VideoCounts>,
+    /// First SSRC of the range our offer advertised for video.
+    ssrc: u32,
+}
+
+#[derive(Default)]
+struct VideoCounts {
+    frames: AtomicU64,
+    keyframes: AtomicU64,
+}
+
+/// Stands in for a decoder: counts what arrives, so a call's log shows
+/// whether the far end's video got through.
+struct CountingSink {
+    seen: Arc<VideoCounts>,
+}
+
+impl VideoSink for CountingSink {
+    fn show(&mut self, unit: AccessUnit) {
+        self.seen.frames.fetch_add(1, Ordering::Relaxed);
+        if unit.is_keyframe() {
+            self.seen.keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Sends no video until there is a camera and an encoder.
+struct NoCamera;
+
+impl VideoSource for NoCamera {
+    fn next_access_unit(&mut self) -> Option<snak_calls::media::VideoFrame> {
+        None
+    }
+
+    fn request_keyframe(&mut self) {}
+}
+
+/// Counts frames loud enough to be someone talking (or the echo of our tone).
+struct LevelSink {
+    heard: Arc<AtomicU64>,
+}
+
+impl AudioSink for LevelSink {
+    fn play(&mut self, frame: Vec<i16>) {
+        if frame.iter().any(|s| s.saturating_abs() > HEARD_LEVEL) {
+            self.heard.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CallControl {
+    active: Mutex<Option<Active>>,
+    events: Mutex<Option<mpsc::Sender<Event>>>,
+    calls: Mutex<Option<Arc<TeamsCalls>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What went wrong, without URLs, bodies or anything else from the wire,
+/// so it can go into a log that ends up in a public issue.
+fn kind(error: &CoreError) -> String {
+    match error {
+        CoreError::Http { status, .. } => format!("HTTP {status}"),
+        CoreError::Request(e) if e.is_timeout() => "request timed out".into(),
+        CoreError::Request(e) if e.is_connect() => "could not connect".into(),
+        CoreError::Request(_) => "request failed".into(),
+        CoreError::Decode { .. } => "unexpected response".into(),
+        CoreError::MissingField { field, .. } => format!("response missing {field}"),
+        CoreError::UntrustedLink => "link outside Microsoft hosts".into(),
+        CoreError::SessionExpired(_) => "session expired".into(),
+        other => format!("{:?}", std::mem::discriminant(other)),
+    }
+}
+
+fn other(message: impl Into<String>) -> ChatError {
+    ChatError::Other(message.into())
+}
+
+impl CallControl {
+    pub(crate) fn set_events(&self, events: mpsc::Sender<Event>) {
+        *lock(&self.events) = Some(events);
+    }
+
+    async fn emit(&self, event: Event) {
+        let events = lock(&self.events).clone();
+        if let Some(events) = events {
+            events.send(event).await.ok();
+        }
+    }
+
+    fn teams_calls(&self, client: &Arc<TeamsClient>) -> Result<Arc<TeamsCalls>, ChatError> {
+        let mut calls = lock(&self.calls);
+        if let Some(calls) = calls.as_ref() {
+            return Ok(calls.clone());
+        }
+        let created = Arc::new(TeamsCalls::new(client.clone())?);
+        *calls = Some(created.clone());
+        Ok(created)
+    }
+
+    /// Places a call to `callee`; [`Event::CallConnected`] follows when it
+    /// is accepted and media flows.
+    pub(crate) async fn place(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        session: Option<PushSession>,
+        callee: Callee,
+        with: String,
+    ) -> Result<CallId, ChatError> {
+        let session = session
+            .ok_or_else(|| other("not connected to Teams push yet; try again in a moment"))?;
+        if lock(&self.active).is_some() {
+            return Err(other("a call is already running"));
+        }
+        let calls = self.teams_calls(client)?;
+        let tone = matches!(callee, Callee::EchoBot);
+
+        let socket = UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| other(format!("cannot open a media socket: {e}")))?;
+        let local_addr = socket
+            .local_addr()
+            .map_err(|e| other(format!("media socket has no address: {e}")))?;
+        let mut candidates = ice::gather_host_candidates(local_addr);
+
+        let relay = calls.relay_credentials().await;
+        match &relay {
+            Ok(_) => tracing::debug!("call: relay credentials ok"),
+            Err(e) => tracing::warn!(error = %kind(e), "call: relay credentials failed"),
+        }
+        if let Ok(relay) = &relay {
+            if let Some(stun) = stun_server(relay).await {
+                match ice::gather_srflx_candidate(&socket, stun).await {
+                    Some(candidate) => {
+                        tracing::debug!("call: public address found");
+                        candidates.push(candidate);
+                    }
+                    None => tracing::debug!("call: no public address from STUN"),
+                }
+            }
+            probe_relay(relay.clone());
+        }
+
+        let local_ice = IceCredentials {
+            ufrag: sdp::generate_ice_ufrag(),
+            pwd: sdp::generate_ice_pwd(),
+        };
+        let local_ip = candidates
+            .first()
+            .map_or_else(sdp::get_local_ip, |c| c.address.clone());
+        let video_socket = if OFFER_VIDEO && !tone {
+            Some(open_video_socket().await?)
+        } else {
+            None
+        };
+        let (offer_sdp, local_key, video, audio_ssrc) = match video_socket {
+            Some((socket, video_candidates)) => {
+                let video_ice = IceCredentials {
+                    ufrag: sdp::generate_ice_ufrag(),
+                    pwd: sdp::generate_ice_pwd(),
+                };
+                let (audio_ssrc, video_ssrc) = (random_ssrc(), random_ssrc());
+                let video_port = socket
+                    .local_addr()
+                    .map_err(|e| other(format!("video socket has no address: {e}")))?
+                    .port();
+                let offer = sdp::generate_av_sdp_offer(&sdp::AvSdpParams {
+                    local_ip: &local_ip,
+                    audio_port: local_addr.port(),
+                    video_port,
+                    audio_ufrag: &local_ice.ufrag,
+                    audio_pwd: &local_ice.pwd,
+                    video_ufrag: &video_ice.ufrag,
+                    video_pwd: &video_ice.pwd,
+                    audio_candidates: &candidates,
+                    video_candidates: &video_candidates,
+                    video_ssrc_base: video_ssrc,
+                    audio_ssrc,
+                });
+                let audio_key = srtp::parse_crypto_line(&offer.audio_crypto_line)
+                    .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
+                let video_key = srtp::parse_crypto_line(&offer.video_crypto_line)
+                    .map_err(|e| other(format!("bad local video SRTP key: {e}")))?;
+                let video = LocalVideo {
+                    socket: Arc::new(socket),
+                    ice: video_ice,
+                    key: video_key,
+                    seen: Arc::default(),
+                    ssrc: video_ssrc,
+                };
+                (offer.sdp, audio_key, Some(video), Some(audio_ssrc))
+            }
+            None => {
+                let offer = sdp::generate_sdp_offer(
+                    &local_ip,
+                    local_addr.port(),
+                    &local_ice.ufrag,
+                    &local_ice.pwd,
+                    &candidates,
+                );
+                let key = srtp::parse_crypto_line(&offer.crypto_line)
+                    .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
+                (offer.sdp, key, None, None)
+            }
+        };
+
+        let id = CallId(random_uuid());
+        {
+            let mut active = lock(&self.active);
+            if active.is_some() {
+                return Err(other("a call is already running"));
+            }
+            *active = Some(Active {
+                id: id.clone(),
+                with,
+                tone,
+                stage: Stage::Ringing,
+                socket: Arc::new(socket),
+                local_key,
+                local_ice,
+                end: None,
+                media: None,
+                muted: false,
+                heard: Arc::new(AtomicU64::new(0)),
+                video,
+                audio_ssrc,
+            });
+        }
+        let caller = calls.caller();
+        tracing::debug!(
+            sound_test = tone,
+            video = OFFER_VIDEO && !tone,
+            "call: placing"
+        );
+        if let Err(e) = calls
+            .place_call(&caller, &session, &callee, &offer_sdp)
+            .await
+        {
+            tracing::warn!(error = %kind(&e), "call: placing failed");
+            lock(&self.active).take();
+            return Err(e.into());
+        }
+        tracing::debug!("call: placed; waiting for the far end");
+        self.end_if_unanswered(id.clone());
+        Ok(id)
+    }
+
+    fn end_if_unanswered(self: &Arc<Self>, id: CallId) {
+        let control = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ANSWER_TIMEOUT).await;
+            let still_ringing = lock(&control.active)
+                .as_ref()
+                .is_some_and(|a| a.id == id && a.stage == Stage::Ringing);
+            if still_ringing {
+                tracing::warn!("call: no acceptance arrived; giving up");
+                control.finish(&id).await;
+            }
+        });
+    }
+
+    /// A push for one of our callback paths.
+    pub(crate) async fn on_signal(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        session: Option<PushSession>,
+        signal: CallSignal,
+    ) {
+        let stage = lock(&self.active).as_ref().map(|a| a.stage);
+        match (&signal, step(stage, &signal)) {
+            (CallSignal::Other(keys), _) => {
+                tracing::debug!(?keys, "call: signal not acted on");
+            }
+            (_, Step::Ignore) => tracing::debug!(?stage, "call: signal ignored"),
+            (CallSignal::Accepted(acceptance), Step::Connect) => {
+                tracing::debug!("call: accepted");
+                if let Err(e) = self.connect(client, session, acceptance).await {
+                    tracing::warn!(error = %e, "call: connecting failed");
+                    let id = lock(&self.active).as_ref().map(|a| a.id.clone());
+                    if let Some(id) = id {
+                        self.hang_up(client, &id).await.ok();
+                    }
+                }
+            }
+            (CallSignal::Rejected(end) | CallSignal::Ended(end), _) => {
+                tracing::debug!(
+                    code = end.code,
+                    sub_code = end.sub_code,
+                    "call: ended by Teams"
+                );
+                let id = lock(&self.active).as_ref().map(|a| a.id.clone());
+                if let Some(id) = id {
+                    self.finish(&id).await;
+                }
+            }
+            (_, _) => {}
+        }
+    }
+
+    async fn connect(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        session: Option<PushSession>,
+        acceptance: &Acceptance,
+    ) -> Result<(), String> {
+        let (id, socket, local_ice, local_key) = {
+            let mut active = lock(&self.active);
+            let active = active.as_mut().ok_or("call went away")?;
+            active.stage = Stage::Connecting;
+            active.end = acceptance.end_url();
+            (
+                active.id.clone(),
+                active.socket.clone(),
+                active.local_ice.clone(),
+                active.local_key.clone(),
+            )
+        };
+        if let Some(session) = &session {
+            let calls = self.teams_calls(client).map_err(|e| e.to_string())?;
+            calls
+                .confirm(session, acceptance)
+                .await
+                .map_err(|e| format!("confirming failed: {}", kind(&e)))?;
+            tracing::debug!("call: acceptance confirmed");
+        }
+        let answer = acceptance
+            .sdp_answer
+            .as_deref()
+            .ok_or("acceptance carried no SDP answer")?;
+        let remote = RemoteMedia::from_sdp(answer)?;
+        tracing::debug!(candidates = remote.candidates.len(), "call: answer read");
+
+        let agent = IceAgent::new(local_ice.clone(), remote.ice.clone(), true)
+            .map_err(|e| e.to_string())?;
+        let path = agent
+            .check_connectivity(&socket, &remote.candidates)
+            .await
+            .map_err(|_| "ICE failed: no candidate pair answered".to_string())?;
+        tracing::debug!("call: ICE connected");
+
+        let ice_for_media =
+            IceAgent::new(local_ice, remote.ice, true).map_err(|e| e.to_string())?;
+        let (tone, heard, muted, local_video, audio_ssrc) = {
+            let active = lock(&self.active);
+            let active = active
+                .as_ref()
+                .filter(|a| a.id == id)
+                .ok_or("call went away")?;
+            let local_video = active.video.as_ref().map(|v| {
+                (
+                    v.socket.clone(),
+                    v.ice.clone(),
+                    v.key.clone(),
+                    v.seen.clone(),
+                    v.ssrc,
+                )
+            });
+            (
+                active.tone,
+                active.heard.clone(),
+                active.muted,
+                local_video,
+                active.audio_ssrc,
+            )
+        };
+        let video = match local_video {
+            Some(local) => connect_video(local, answer).await,
+            None => None,
+        };
+        let source: Box<dyn AudioSource> = if tone {
+            Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
+        } else {
+            Box::new(SilenceSource)
+        };
+        let media = MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: path.remote_addr,
+                local_key,
+                remote_key: remote.key,
+                ice: Some(ice_for_media),
+                video,
+                ssrc: audio_ssrc,
+            },
+            source,
+            Box::new(LevelSink { heard }),
+        )
+        .map_err(|e| format!("media failed to start: {e}"))?;
+        media.set_muted(muted);
+        tracing::debug!("call: media started");
+
+        let with = {
+            let mut active = lock(&self.active);
+            let Some(active) = active.as_mut().filter(|a| a.id == id) else {
+                return Err("call went away".into());
+            };
+            active.media = Some(media);
+            active.stage = Stage::Connected;
+            active.with.clone()
+        };
+        self.emit(Event::CallConnected { call: id, with }).await;
+        Ok(())
+    }
+
+    /// Stops media, logs how the call went, and tells the app it's over.
+    async fn finish(&self, id: &CallId) -> Option<Url> {
+        let active = {
+            let mut active = lock(&self.active);
+            if !active.as_ref().is_some_and(|a| &a.id == id) {
+                return None;
+            }
+            active.take()?
+        };
+        let heard = active.heard.load(Ordering::Relaxed);
+        if let Some(media) = active.media {
+            let stats = media.stop().await;
+            tracing::info!(
+                sent = stats.packets_sent,
+                received = stats.packets_received,
+                rejected = stats.rejected,
+                ignored = stats.ignored,
+                heard,
+                "call: media stopped"
+            );
+            if let Some(video) = &active.video {
+                tracing::info!(
+                    packets = stats.video_packets_received,
+                    frames = video.seen.frames.load(Ordering::Relaxed),
+                    keyframes = video.seen.keyframes.load(Ordering::Relaxed),
+                    dropped = stats.video_frames_dropped,
+                    pli = stats.pli_sent,
+                    "call: video received"
+                );
+            }
+        }
+        self.emit(Event::CallEnded(id.clone())).await;
+        active.end
+    }
+
+    pub(crate) async fn hang_up(
+        &self,
+        client: &Arc<TeamsClient>,
+        id: &CallId,
+    ) -> Result<(), ChatError> {
+        let end = self.finish(id).await;
+        let Some(end) = end else {
+            tracing::debug!("call: no end link yet; dropped locally");
+            return Ok(());
+        };
+        let calls = self.teams_calls(client)?;
+        calls.hang_up(&end).await.map_err(|e| {
+            tracing::warn!(error = %kind(&e), "call: hang up failed");
+            ChatError::from(e)
+        })
+    }
+
+    pub(crate) fn set_muted(&self, id: &CallId, muted: bool) -> Result<(), ChatError> {
+        let mut active = lock(&self.active);
+        let active = active
+            .as_mut()
+            .filter(|a| &a.id == id)
+            .ok_or_else(|| other("no such call"))?;
+        active.muted = muted;
+        if let Some(media) = &active.media {
+            media.set_muted(muted);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sound_test_name() -> String {
+        SOUND_TEST.into()
+    }
+}
+
+/// What the far end's SDP says about where and how to send.
+struct RemoteMedia {
+    ice: IceCredentials,
+    key: SrtpKeyingMaterial,
+    candidates: Vec<IceCandidate>,
+}
+
+impl RemoteMedia {
+    fn from_sdp(answer: &str) -> Result<Self, String> {
+        let info = sdp::parse_sdp_offer(answer).map_err(|e| format!("bad SDP answer: {e}"))?;
+        let key = info
+            .crypto_lines
+            .iter()
+            .find_map(|line| srtp::parse_crypto_line(line).ok())
+            .ok_or("SDP answer has no usable a=crypto line (DTLS-only?)")?;
+        let candidates = ice::parse_candidates_from_sdp_section(answer, "audio");
+        let candidates = if candidates.is_empty() {
+            ice::parse_candidates_from_sdp(answer)
+        } else {
+            candidates
+        };
+        if candidates.is_empty() {
+            return Err("SDP answer has no ICE candidates".into());
+        }
+        Ok(Self {
+            ice: IceCredentials {
+                ufrag: info.ice_ufrag,
+                pwd: info.ice_pwd,
+            },
+            key,
+            candidates,
+        })
+    }
+}
+
+/// A second socket for the video m-line, with its host candidates.
+async fn open_video_socket() -> Result<(UdpSocket, Vec<IceCandidate>), ChatError> {
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| other(format!("cannot open a video socket: {e}")))?;
+    let addr = socket
+        .local_addr()
+        .map_err(|e| other(format!("video socket has no address: {e}")))?;
+    Ok((socket, ice::gather_host_candidates(addr)))
+}
+
+fn random_ssrc() -> u32 {
+    let uuid = random_uuid();
+    u32::from_str_radix(uuid.get(..8).unwrap_or_default(), 16).unwrap_or(1)
+}
+
+/// What the far end's answer says about its video m-line.
+struct RemoteVideo {
+    ice: IceCredentials,
+    key: SrtpKeyingMaterial,
+    candidates: Vec<IceCandidate>,
+    format: video::H264Format,
+}
+
+impl RemoteVideo {
+    /// `None` when the answer declines video or leaves out something it needs.
+    fn from_sdp(answer: &str) -> Option<Self> {
+        let info = sdp::parse_sdp_offer(answer).ok()?.video?;
+        let format = info.h264?;
+        let key = info
+            .crypto_lines
+            .iter()
+            .find_map(|line| srtp::parse_crypto_line(line).ok())?;
+        let candidates = ice::parse_candidates_from_sdp_section(answer, "video");
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(Self {
+            ice: IceCredentials {
+                ufrag: info.ice_ufrag,
+                pwd: info.ice_pwd,
+            },
+            key,
+            candidates,
+            format,
+        })
+    }
+
+    fn wrapping(&self) -> Wrapping {
+        if self.format.microsoft_svc {
+            Wrapping::MicrosoftSvc(SvcConfig::default())
+        } else {
+            Wrapping::Plain
+        }
+    }
+}
+
+/// Runs ICE on the video socket and builds the video half of the session.
+/// Any failure leaves the call audio-only rather than ending it.
+async fn connect_video(
+    (socket, local_ice, local_key, seen, ssrc): (
+        Arc<UdpSocket>,
+        IceCredentials,
+        SrtpKeyingMaterial,
+        Arc<VideoCounts>,
+        u32,
+    ),
+    answer: &str,
+) -> Option<VideoConfig> {
+    let Some(remote) = RemoteVideo::from_sdp(answer) else {
+        tracing::debug!("call: answer has no usable video");
+        return None;
+    };
+    let agent = IceAgent::new(local_ice.clone(), remote.ice.clone(), true).ok()?;
+    let Ok(path) = agent.check_connectivity(&socket, &remote.candidates).await else {
+        tracing::warn!("call: video ICE failed; audio only");
+        return None;
+    };
+    tracing::debug!(
+        svc = remote.format.microsoft_svc,
+        "call: video ICE connected"
+    );
+    let ice = IceAgent::new(local_ice, remote.ice.clone(), true).ok()?;
+    Some(VideoConfig {
+        payload_type: remote.format.payload_type,
+        wrapping: remote.wrapping(),
+        mtu: video::DEFAULT_MTU,
+        local_key,
+        remote_key: remote.key,
+        source: Box::new(NoCamera),
+        sink: Box::new(CountingSink { seen }),
+        transport: Some(VideoTransport {
+            socket,
+            remote_addr: path.remote_addr,
+            ice: Some(ice),
+        }),
+        ssrc: Some(ssrc),
+    })
+}
+
+async fn stun_server(relay: &RelayConfig) -> Option<SocketAddr> {
+    let server = relay
+        .servers
+        .iter()
+        .find(|s| s.transport == TurnTransport::Udp)?;
+    tokio::net::lookup_host((server.host.as_str(), server.port))
+        .await
+        .ok()?
+        .find(SocketAddr::is_ipv4)
+}
+
+/// Asks Teams' TURN service for a relay, only to log whether it works
+/// (#63). Media can't go through a relay yet, so it isn't offered.
+fn probe_relay(relay: RelayConfig) {
+    tokio::spawn(async move {
+        match gather_relay_candidate(&relay).await {
+            Ok((_, client)) => {
+                tracing::info!(lifetime = client.lifetime(), "call: TURN relay allocated");
+            }
+            Err(e) => tracing::warn!(error = %e, "call: TURN relay allocation failed"),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calls::CallEnd;
+
+    fn accepted() -> CallSignal {
+        CallSignal::Accepted(Box::new(Acceptance {
+            sdp_answer: None,
+            acknowledgement: None,
+            call_leg: None,
+            end: None,
+        }))
+    }
+
+    fn ended() -> CallSignal {
+        CallSignal::Ended(CallEnd {
+            code: 0,
+            sub_code: 0,
+            phrase: String::new(),
+        })
+    }
+
+    fn rejected() -> CallSignal {
+        CallSignal::Rejected(CallEnd {
+            code: 486,
+            sub_code: 0,
+            phrase: String::new(),
+        })
+    }
+
+    #[test]
+    fn acceptance_of_a_ringing_call_connects_it() {
+        assert_eq!(step(Some(Stage::Ringing), &accepted()), Step::Connect);
+    }
+
+    #[test]
+    fn a_second_acceptance_is_ignored() {
+        assert_eq!(step(Some(Stage::Connecting), &accepted()), Step::Ignore);
+        assert_eq!(step(Some(Stage::Connected), &accepted()), Step::Ignore);
+    }
+
+    #[test]
+    fn end_or_rejection_ends_the_call_at_any_stage() {
+        for stage in [Stage::Ringing, Stage::Connecting, Stage::Connected] {
+            assert_eq!(step(Some(stage), &ended()), Step::End);
+            assert_eq!(step(Some(stage), &rejected()), Step::End);
+        }
+    }
+
+    #[test]
+    fn signals_without_a_call_are_ignored() {
+        for signal in [accepted(), ended(), rejected()] {
+            assert_eq!(step(None, &signal), Step::Ignore);
+        }
+    }
+
+    #[test]
+    fn unknown_signals_are_ignored() {
+        let signal = CallSignal::Other(vec!["something".into()]);
+        assert_eq!(step(Some(Stage::Ringing), &signal), Step::Ignore);
+    }
+
+    #[test]
+    fn remote_media_needs_an_sdes_key() {
+        let dtls_only = "v=0\r\nm=audio 5000 RTP/SAVP 0\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\n\
+a=fingerprint:sha-256 AA\r\na=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n";
+        assert!(RemoteMedia::from_sdp(dtls_only).is_err_and(|e| e.contains("crypto")));
+    }
+
+    #[test]
+    fn remote_media_reads_key_credentials_and_candidates() {
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 30]);
+        let answer = format!(
+            "v=0\r\nm=audio 5000 RTP/SAVP 0\r\na=ice-ufrag:remoteu\r\na=ice-pwd:remotepwd\r\n\
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^31\r\n\
+a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n"
+        );
+        let remote = RemoteMedia::from_sdp(&answer).expect("parses");
+        assert_eq!(remote.ice.ufrag, "remoteu");
+        assert_eq!(remote.candidates.len(), 1);
+        assert_eq!(remote.key.master_key, [7u8; 16]);
+    }
+
+    fn av_answer(video_format: &str) -> String {
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 30]);
+        let video_key =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 30]);
+        format!(
+            "v=0\r\nm=audio 5000 RTP/SAVP 0\r\na=ice-ufrag:au\r\na=ice-pwd:apwd\r\n\
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^31\r\n\
+a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n\
+m=video 5002 RTP/SAVP 122\r\na=ice-ufrag:vu\r\na=ice-pwd:vpwd\r\n\
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{video_key}|2^31\r\n\
+a=rtpmap:122 {video_format}/90000\r\n\
+a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
+        )
+    }
+
+    #[test]
+    fn a_microsoft_svc_answer_gets_svc_wrapping_and_the_video_key() {
+        let remote = RemoteVideo::from_sdp(&av_answer("X-H264UC")).expect("video");
+        assert_eq!(remote.ice.ufrag, "vu");
+        assert_eq!(remote.key.master_key, [9u8; 16]);
+        assert_eq!(remote.format.payload_type, 122);
+        assert!(matches!(remote.wrapping(), Wrapping::MicrosoftSvc(_)));
+        assert_eq!(remote.candidates.len(), 1);
+    }
+
+    #[test]
+    fn a_plain_h264_answer_is_sent_unwrapped() {
+        let remote = RemoteVideo::from_sdp(&av_answer("H264")).expect("video");
+        assert!(matches!(remote.wrapping(), Wrapping::Plain));
+    }
+
+    #[test]
+    fn an_answer_without_h264_video_stays_audio_only() {
+        assert!(RemoteVideo::from_sdp(&av_answer("H263")).is_none());
+    }
+
+    #[test]
+    fn the_counting_sink_tells_keyframes_from_other_frames() {
+        let seen = Arc::new(VideoCounts::default());
+        let mut sink = CountingSink { seen: seen.clone() };
+        sink.show(AccessUnit {
+            timestamp: 0,
+            nals: vec![vec![0x65, 0x88]],
+        });
+        sink.show(AccessUnit {
+            timestamp: 3000,
+            nals: vec![vec![0x41, 0x9a]],
+        });
+        assert_eq!(seen.frames.load(Ordering::Relaxed), 2);
+        assert_eq!(seen.keyframes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn signals_end_the_active_call_and_tell_the_app() {
+        let control = Arc::new(CallControl::default());
+        let (tx, mut rx) = mpsc::channel(4);
+        control.set_events(tx);
+        let id = CallId("c1".into());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        *lock(&control.active) = Some(Active {
+            id: id.clone(),
+            with: "Someone".into(),
+            tone: false,
+            stage: Stage::Ringing,
+            socket: Arc::new(socket),
+            local_key: srtp::parse_crypto_line(&format!(
+                "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{}",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 30])
+            ))
+            .expect("key"),
+            local_ice: IceCredentials {
+                ufrag: "u".into(),
+                pwd: "p".into(),
+            },
+            end: None,
+            media: None,
+            muted: false,
+            heard: Arc::new(AtomicU64::new(0)),
+            video: None,
+            audio_ssrc: None,
+        });
+        assert!(control.finish(&CallId("other".into())).await.is_none());
+        assert!(lock(&control.active).is_some());
+        control.finish(&id).await;
+        assert!(lock(&control.active).is_none());
+        assert!(matches!(rx.recv().await, Some(Event::CallEnded(ref c)) if *c == id));
+    }
+}

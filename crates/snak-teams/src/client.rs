@@ -126,7 +126,7 @@ impl TeamsClient {
 
     /// Drops the Skype token only if it is still the one that was rejected,
     /// so parallel 401s don't each throw away a token another just fetched.
-    async fn forget_skype_token_if(&self, rejected: &str) {
+    pub(crate) async fn forget_skype_token_if(&self, rejected: &str) {
         let mut tokens = self.tokens.lock().await;
         if tokens
             .get(SKYPE_TOKEN_KEY)
@@ -134,6 +134,29 @@ impl TeamsClient {
         {
             tokens.remove(SKYPE_TOKEN_KEY);
         }
+    }
+
+    /// Drops a cached access token for `scope` the server has rejected,
+    /// unless a parallel request already replaced it.
+    #[cfg(feature = "calls")]
+    pub(crate) async fn forget_token(&self, scope: &'static str, rejected: &str) {
+        let mut tokens = self.tokens.lock().await;
+        if tokens.get(scope).is_some_and(|t| t.value == rejected) {
+            tokens.remove(scope);
+        }
+    }
+
+    /// The tenant's service map from authz, where the calling URLs live.
+    #[cfg(feature = "calls")]
+    pub(crate) async fn region_gtms(&self) -> Result<Value> {
+        let (body, url) = self.authz().await?;
+        self.cache_skype_token(&body).await;
+        body.get("regionGtms")
+            .cloned()
+            .ok_or(CoreError::MissingField {
+                url,
+                field: "regionGtms",
+            })
     }
 
     // The same authz response carries both the region and a Skype token, so

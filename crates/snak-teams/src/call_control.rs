@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use reqwest::Url;
+use snak_calls::devices::{Microphone, Speaker};
 use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
 use snak_calls::media::{
     AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, ToneSource, VideoConfig,
@@ -141,6 +142,22 @@ impl AudioSink for LevelSink {
     fn play(&mut self, frame: Vec<i16>) {
         if frame.iter().any(|s| s.saturating_abs() > HEARD_LEVEL) {
             self.heard.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Plays the far end on the speaker, when there is one, and counts what
+/// was heard for the log.
+struct CallSink {
+    level: LevelSink,
+    speaker: Option<Speaker>,
+}
+
+impl AudioSink for CallSink {
+    fn play(&mut self, frame: Vec<i16>) {
+        self.level.play(frame.clone());
+        if let Some(speaker) = self.speaker.as_mut() {
+            speaker.play(frame);
         }
     }
 }
@@ -467,11 +484,28 @@ impl CallControl {
             Some(local) => connect_video(local, answer).await,
             None => None,
         };
-        let source: Box<dyn AudioSource> = if tone {
-            Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
-        } else {
-            Box::new(SilenceSource)
+        let (microphone, speaker) = tokio::task::spawn_blocking(|| {
+            (
+                Microphone::open().map_err(|e| e.to_string()),
+                Speaker::open().map_err(|e| e.to_string()),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let source: Box<dyn AudioSource> = match microphone {
+            Ok(microphone) => Box::new(microphone),
+            Err(error) => {
+                tracing::debug!(%error, "call: no microphone");
+                if tone {
+                    Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
+                } else {
+                    Box::new(SilenceSource)
+                }
+            }
         };
+        let speaker = speaker
+            .inspect_err(|error| tracing::debug!(%error, "call: no speaker"))
+            .ok();
         let media = MediaSession::start(
             SessionConfig {
                 socket,
@@ -483,7 +517,10 @@ impl CallControl {
                 ssrc: audio_ssrc,
             },
             source,
-            Box::new(LevelSink { heard }),
+            Box::new(CallSink {
+                level: LevelSink { heard },
+                speaker,
+            }),
         )
         .map_err(|e| format!("media failed to start: {e}"))?;
         media.set_muted(muted);

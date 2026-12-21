@@ -3,8 +3,15 @@
 //! service's signalling (for Teams, `snak-teams` with its `calls` feature)
 //! drives this crate. Where it fits is in `docs/decisions/0001-calls.md`.
 
+#[cfg(feature = "devices")]
+pub mod devices;
 pub mod ice;
 pub mod media;
+#[cfg_attr(
+    not(feature = "devices"),
+    allow(dead_code, reason = "only the cpal devices use it")
+)]
+mod resample;
 pub mod rtcp;
 pub mod rtp;
 pub mod sdp;

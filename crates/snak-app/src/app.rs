@@ -28,7 +28,7 @@ use crate::code_blocks;
 use snak_chat::{
     Body, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId,
-    MessagesPage, Profile, QuickReaction, VideoFrame,
+    MessagesPage, Profile, QuickReaction, UNREAD_COUNT_LIMIT, VideoFrame,
 };
 
 use crate::prefs::{Placement, Prefs, group_key, team_key};
@@ -64,6 +64,13 @@ const SNAK_OPEN: &str = "SNAK_OPEN";
 const OPEN_TIMELINE: &str = "timeline";
 const TIMELINE_CONVERSATIONS: usize = 20;
 const TIMELINE_FETCHES_AT_ONCE: usize = 4;
+const UNREAD_COUNTS_AT_ONCE: usize = 4;
+
+/// A count is fetched again only once the conversation's last activity moves.
+struct UnreadCount {
+    activity: Option<chrono::DateTime<chrono::Utc>>,
+    count: Option<u32>,
+}
 
 enum SidebarRow {
     Header(Header),
@@ -316,6 +323,10 @@ pub struct Snak {
     timeline_loading: bool,
     timeline_task: Option<Task<()>>,
     timeline_older_task: Option<Task<()>>,
+    unread_counts: HashMap<ConversationId, UnreadCount>,
+    unread_count_task: Option<Task<()>>,
+    unread_counting: bool,
+    unread_counts_dirty: bool,
     /// A conversation to open once the list has loaded (`SNAK_OPEN`), so
     /// `scripts/screenshot.sh` can start on a channel without clicking.
     open_on_load: Option<ConversationId>,
@@ -491,6 +502,10 @@ impl Snak {
             timeline_loading: false,
             timeline_task: None,
             timeline_older_task: None,
+            unread_counts: HashMap::new(),
+            unread_count_task: None,
+            unread_counting: false,
+            unread_counts_dirty: false,
             open_on_load: std::env::var(SNAK_OPEN).ok().map(ConversationId),
             rows: Rc::default(),
             scroller,
@@ -698,6 +713,10 @@ impl Snak {
         self.timeline_loading = false;
         self.timeline_task = None;
         self.timeline_older_task = None;
+        self.unread_counts.clear();
+        self.unread_count_task = None;
+        self.unread_counting = false;
+        self.unread_counts_dirty = false;
         self.thread_root = None;
         self.image_viewer = None;
         self.profile = None;
@@ -1513,12 +1532,100 @@ impl Snak {
                 match result {
                     Ok(list) => {
                         this.conversations = list;
+                        this.count_unread(cx);
                         cx.notify();
                     }
                     Err(e) => this.show_error(e, cx),
                 }
                 if std::mem::take(&mut this.sidebar_dirty) {
                     this.load_conversations(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn unread_to_count(&self) -> HashMap<ConversationId, Option<chrono::DateTime<chrono::Utc>>> {
+        let open = self
+            .selected
+            .as_ref()
+            .filter(|_| !self.showing_unreads && !self.showing_threads && !self.showing_timeline);
+        self.conversations
+            .iter()
+            .filter(|c| {
+                c.unread
+                    && !self.is_muted(c)
+                    && !self.prefs.hidden.contains(&c.id.0)
+                    && open != Some(&c.id)
+            })
+            .map(|c| (c.id.clone(), c.last_activity))
+            .collect()
+    }
+
+    fn count_unread(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let unread = self.unread_to_count();
+        self.unread_counts
+            .retain(|id, known| unread.get(id) == Some(&known.activity));
+        if self.unread_counting {
+            self.unread_counts_dirty = true;
+            return;
+        }
+        let wanted: Vec<(ConversationId, Option<chrono::DateTime<chrono::Utc>>)> = unread
+            .into_iter()
+            .filter(|(id, _)| !self.unread_counts.contains_key(id))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        self.unread_counting = true;
+        self.unread_count_task = Some(cx.spawn(async move |this, cx| {
+            for batch in wanted.chunks(UNREAD_COUNTS_AT_ONCE) {
+                let pending: Vec<_> = batch
+                    .iter()
+                    .map(|(id, _)| {
+                        let backend = backend.clone();
+                        let id = id.clone();
+                        io(async move { backend.unread_count(&id).await })
+                    })
+                    .collect();
+                let mut counts = Vec::with_capacity(pending.len());
+                for count in pending {
+                    counts.push(count.await);
+                }
+                let landed = this.update(cx, |this, cx| {
+                    let still_unread = this.unread_to_count();
+                    for ((id, activity), count) in batch.iter().zip(counts) {
+                        if still_unread.get(id) != Some(activity) {
+                            continue;
+                        }
+                        let count = match count {
+                            Ok(count) => count.filter(|n| *n > 0),
+                            Err(e) => {
+                                tracing::debug!(error = %e, "unread count failed");
+                                None
+                            }
+                        };
+                        this.unread_counts.insert(
+                            id.clone(),
+                            UnreadCount {
+                                activity: *activity,
+                                count,
+                            },
+                        );
+                    }
+                    cx.notify();
+                });
+                if landed.is_err() {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.unread_counting = false;
+                if std::mem::take(&mut this.unread_counts_dirty) {
+                    this.count_unread(cx);
                 }
             })
             .ok();
@@ -2010,6 +2117,7 @@ impl Snak {
             return;
         }
         conversation.unread = false;
+        self.unread_counts.remove(id);
         let id = id.clone();
         let session = self.session;
         cx.spawn(async move |this, cx| {
@@ -4088,6 +4196,10 @@ impl Snak {
         let off_timeline = self.prefs.timeline_excluded.contains(&key);
         // Muted entries never shout; that is the point of muting.
         let unread = entry.unread && !muted;
+        let unread_count = self
+            .unread_counts
+            .get(&entry.id)
+            .and_then(|known| known.count);
         // Presence dots only make sense on a DM: a group has no one status.
         let presence_dot = if matches!(entry.kind, ConversationKind::Direct) {
             self.presences
@@ -4178,13 +4290,27 @@ impl Snak {
                 },
             )
             .when(unread && !active && Settings::get(cx).unread_dot, |el| {
-                el.child(
-                    div()
+                el.child(match unread_count {
+                    Some(count) => div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(16.))
+                        .min_w(px(16.))
+                        .px(px(5.))
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(unread_badge(count)),
+                    None => div()
                         .flex_none()
                         .size(px(7.))
                         .rounded_full()
                         .bg(theme.primary),
-                )
+                })
             })
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select(clicked.clone(), window, cx)),
@@ -5837,6 +5963,14 @@ impl Snak {
     }
 }
 
+fn unread_badge(count: u32) -> String {
+    if count >= UNREAD_COUNT_LIMIT {
+        format!("{UNREAD_COUNT_LIMIT}+")
+    } else {
+        count.to_string()
+    }
+}
+
 fn timeline_day_label(day: chrono::NaiveDate) -> String {
     let today = chrono::Local::now().date_naive();
     if day == today {
@@ -6623,6 +6757,29 @@ mod ui_tests {
             .expect("window open");
         assert!(!loading);
         assert_eq!(rows, loaded);
+    }
+
+    #[gpui_kit::test]
+    fn unread_dots_carry_the_count_until_the_conversation_is_opened(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        let count = |snak: &Snak, id: &str| {
+            snak.unread_counts
+                .get(&ConversationId(id.into()))
+                .and_then(|known| known.count)
+        };
+        assert!(wait_for(cx, window, |snak| count(snak, "eng-backend")
+            == Some(3)
+            && count(snak, "cx-alpha") == Some(24)));
+        open(cx, window, "eng-backend");
+        assert!(wait_for(cx, window, |snak| count(snak, "eng-backend").is_none()));
+    }
+
+    #[test]
+    fn unread_badges_stop_counting_at_the_limit() {
+        assert_eq!(super::unread_badge(1), "1");
+        assert_eq!(super::unread_badge(19), "19");
+        assert_eq!(super::unread_badge(20), "20+");
+        assert_eq!(super::unread_badge(24), "20+");
     }
 
     #[test]

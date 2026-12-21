@@ -100,6 +100,7 @@ pub struct Chat {
     pub members: Vec<ChatMember>,
     pub title: Option<String>,
     pub is_read: Option<bool>,
+    pub consumption_horizon: Option<ConsumptionHorizon>,
     pub is_one_on_one: Option<bool>,
     pub hidden: Option<bool>,
     pub chat_type: Option<String>,

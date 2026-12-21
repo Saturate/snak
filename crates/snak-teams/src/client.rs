@@ -283,8 +283,17 @@ impl TeamsClient {
 
     /// Newest-first page of a chat's messages.
     pub async fn chat_messages(&self, conversation_id: &str) -> Result<MessagePage> {
+        self.newest_chat_messages(conversation_id, 200).await
+    }
+
+    /// The newest `page_size` messages of a chat, newest first.
+    pub async fn newest_chat_messages(
+        &self,
+        conversation_id: &str,
+        page_size: u32,
+    ) -> Result<MessagePage> {
         let url = format!(
-            "{TEAMS}/api/chatsvc/{}/v1/users/ME/conversations/{}/messages?pageSize=200",
+            "{TEAMS}/api/chatsvc/{}/v1/users/ME/conversations/{}/messages?pageSize={page_size}",
             self.region,
             urlencode(conversation_id)
         );

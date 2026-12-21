@@ -10,7 +10,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Run against the demo workspace, no account | `cargo run -p snak-app -- --demo` |
 | Still demo, opened on a conversation, fixed size | `SNAK_DEMO_STILL=1 SNAK_OPEN=eng-backend SNAK_WINDOW_SIZE=1024x704 cargo run -p snak-app -- --demo` |
 | Demo that rings, for call UI work | `SNAK_DEMO_CALL=5 cargo run -p snak-app -- --demo`: Maja calls 5 s after start and stops ringing 30 s later |
-| Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas` |
+| Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas`, or `timeline` |
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |
 | Capture incoming-call pushes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_CALL_DUMP=<abs dir> SNAK_LOG=snak_teams=debug`; shapes go to the log as `call push`, full bodies to owner-only files in the dir, never into the repo |

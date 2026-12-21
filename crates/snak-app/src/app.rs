@@ -35,6 +35,7 @@ use crate::prefs::{Placement, Prefs, group_key, team_key};
 use crate::settings::{Appearance, Settings};
 use crate::settings_window::SettingsWindow;
 use crate::sidebar;
+use crate::timeline::{self, Timeline};
 use crate::*;
 
 // Push is the main update path; polling is the fallback when push is down
@@ -60,6 +61,9 @@ const DEFAULT_THREAD_WIDTH: f32 = 400.;
 const MIN_THREAD_WIDTH: f32 = 280.;
 const MAX_THREAD_WIDTH: f32 = 600.;
 const SNAK_OPEN: &str = "SNAK_OPEN";
+const OPEN_TIMELINE: &str = "timeline";
+const TIMELINE_CONVERSATIONS: usize = 20;
+const TIMELINE_FETCHES_AT_ONCE: usize = 4;
 
 enum SidebarRow {
     Header(Header),
@@ -164,15 +168,6 @@ struct Resizing {
     edge: ResizeEdge,
     start_x: f32,
     start_width: f32,
-}
-
-/// One message in the cross-conversation timeline, carrying enough context
-/// to render without looking up the conversation again.
-#[derive(Clone)]
-struct TimelineEntry {
-    conversation: ConversationId,
-    conversation_title: String,
-    message: Message,
 }
 
 /// A thread the user participated in, cached for the threads view.
@@ -314,8 +309,13 @@ pub struct Snak {
     /// Threads the user posted in or started, collected as channels load.
     my_threads: Vec<ThreadEntry>,
     /// Cross-conversation timeline, loaded on demand.
-    timeline_entries: Vec<TimelineEntry>,
+    timeline: Timeline,
+    timeline_rows: Rc<Vec<timeline::Row>>,
+    timeline_scroller: Entity<MessageScrollerState>,
+    timeline_top_seen: TopSeen,
+    timeline_loading: bool,
     timeline_task: Option<Task<()>>,
+    timeline_older_task: Option<Task<()>>,
     /// A conversation to open once the list has loaded (`SNAK_OPEN`), so
     /// `scripts/screenshot.sh` can start on a channel without clicking.
     open_on_load: Option<ConversationId>,
@@ -416,6 +416,7 @@ impl Snak {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let thread_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let profile_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let timeline_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
 
         let subscriptions = vec![
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -427,6 +428,10 @@ impl Snak {
             }),
             cx.observe(&thread_scroller, |_, _, cx| cx.notify()),
             cx.observe(&profile_scroller, |_, _, cx| cx.notify()),
+            cx.observe(&timeline_scroller, |this, _, cx| {
+                this.check_timeline_older(cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&jump, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.open_first_match(window, cx),
@@ -479,8 +484,13 @@ impl Snak {
             showing_threads: false,
             showing_timeline: false,
             my_threads: Vec::new(),
-            timeline_entries: Vec::new(),
+            timeline: Timeline::default(),
+            timeline_rows: Rc::default(),
+            timeline_scroller,
+            timeline_top_seen: TopSeen::default(),
+            timeline_loading: false,
             timeline_task: None,
+            timeline_older_task: None,
             open_on_load: std::env::var(SNAK_OPEN).ok().map(ConversationId),
             rows: Rc::default(),
             scroller,
@@ -681,8 +691,13 @@ impl Snak {
         self.showing_threads = false;
         self.showing_timeline = false;
         self.my_threads.clear();
-        self.timeline_entries.clear();
+        self.timeline.clear();
+        self.timeline_rows = Rc::default();
+        self.timeline_scroller
+            .update(cx, |state, cx| state.reset(0, cx));
+        self.timeline_loading = false;
         self.timeline_task = None;
+        self.timeline_older_task = None;
         self.thread_root = None;
         self.image_viewer = None;
         self.profile = None;
@@ -1356,6 +1371,10 @@ impl Snak {
             Event::MessagesChanged(id, hint) => {
                 // A message arriving ends any typing indicator for it.
                 self.typing.remove(&id);
+                self.timeline.mark_stale(&id);
+                if self.showing_timeline && self.timeline_task.is_none() {
+                    self.load_timeline(cx);
+                }
                 if self.selected.as_ref() == Some(&id)
                     && !self.showing_unreads
                     && !self.showing_threads
@@ -1674,11 +1693,37 @@ impl Snak {
     }
 
     fn update_prefs(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Prefs)) {
+        let excluded_before = self.prefs.timeline_excluded.clone();
         change(&mut self.prefs);
         if let Err(e) = self.prefs.save(self.connector.service_name()) {
             self.error = Some(format!("Could not save sidebar settings: {e}").into());
         }
+        if self.prefs.timeline_excluded != excluded_before {
+            self.apply_timeline_exclusions(cx);
+        }
         cx.notify();
+    }
+
+    fn apply_timeline_exclusions(&mut self, cx: &mut Context<Self>) {
+        let shown: HashSet<ConversationId> = self
+            .conversations
+            .iter()
+            .filter(|c| self.in_timeline(c))
+            .map(|c| c.id.clone())
+            .collect();
+        self.timeline.retain(|id| shown.contains(id));
+        self.refresh_timeline_rows(cx);
+        if self.showing_timeline {
+            self.load_timeline(cx);
+        }
+    }
+
+    fn in_timeline(&self, conversation: &Conversation) -> bool {
+        let excluded = &self.prefs.timeline_excluded;
+        !excluded.contains(&conversation.id.0)
+            && conversation
+                .group()
+                .is_none_or(|g| !excluded.contains(&team_key(&g.id)))
     }
 
     fn new_section_dialog(
@@ -2537,54 +2582,148 @@ impl Snak {
             .iter()
             .filter(|c| !c.service_hidden)
             .filter(|c| c.last_activity.is_some())
+            .filter(|c| self.in_timeline(c))
             .cloned()
             .collect();
         active.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
-        active.truncate(20);
-        let titles: HashMap<ConversationId, String> = active
+        active.truncate(TIMELINE_CONVERSATIONS);
+        let wanted: Vec<(
+            ConversationId,
+            String,
+            Option<chrono::DateTime<chrono::Utc>>,
+        )> = active
             .iter()
+            .filter(|c| self.timeline.needs_newest(&c.id, c.last_activity))
             .map(|c| {
-                let title = if c.is_channel() {
-                    match c.group() {
-                        Some(g) => format!("#{} ({})", c.title, g.name),
-                        None => format!("#{}", c.title),
-                    }
-                } else {
-                    c.title.clone()
+                let title = match c.group() {
+                    Some(g) => format!("#{} ({})", c.title, g.name),
+                    None if c.is_channel() => format!("#{}", c.title),
+                    None => c.title.clone(),
                 };
-                (c.id.clone(), title)
+                (c.id.clone(), title, c.last_activity)
             })
             .collect();
-        let ids: Vec<ConversationId> = active.iter().map(|c| c.id.clone()).collect();
+        if wanted.is_empty() {
+            self.timeline_loading = false;
+            return;
+        }
+        self.timeline_loading = true;
         self.timeline_task = Some(cx.spawn(async move |this, cx| {
-            let mut all_entries: Vec<TimelineEntry> = Vec::new();
-            for id in &ids {
-                let backend = backend.clone();
-                let id = id.clone();
-                let fetch_id = id.clone();
-                let result = io(async move { backend.messages(&fetch_id).await }).await;
-                if let Ok(page) = result {
-                    let title = titles.get(&id).cloned().unwrap_or_default();
-                    for msg in page.messages {
-                        for reply in &msg.replies {
-                            all_entries.push(TimelineEntry {
-                                conversation: id.clone(),
-                                conversation_title: title.clone(),
-                                message: reply.clone(),
-                            });
+            for batch in wanted.chunks(TIMELINE_FETCHES_AT_ONCE) {
+                let pending: Vec<_> = batch
+                    .iter()
+                    .map(|(id, _, _)| {
+                        let backend = backend.clone();
+                        let id = id.clone();
+                        io(async move { backend.messages(&id).await })
+                    })
+                    .collect();
+                let mut pages = Vec::with_capacity(pending.len());
+                for page in pending {
+                    pages.push(page.await);
+                }
+                let landed = this.update(cx, |this, cx| {
+                    for ((id, title, activity), page) in batch.iter().zip(pages) {
+                        match page {
+                            Ok(page) => {
+                                this.timeline
+                                    .add_newest(id.clone(), title.clone(), *activity, page)
+                            }
+                            Err(e) => tracing::debug!(error = %e, "timeline page failed"),
                         }
-                        all_entries.push(TimelineEntry {
-                            conversation: id.clone(),
-                            conversation_title: title.clone(),
-                            message: msg,
-                        });
                     }
+                    this.refresh_timeline_rows(cx);
+                });
+                if landed.is_err() {
+                    return;
                 }
             }
-            all_entries.sort_by_key(|e| e.message.sent_at);
             this.update(cx, |this, cx| {
-                this.timeline_entries = all_entries;
+                this.timeline_loading = false;
+                this.timeline_task = None;
                 cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn refresh_timeline_rows(&mut self, cx: &mut Context<Self>) {
+        let rows = self.timeline.rows();
+        let change = if self.timeline_scroller.read(cx).is_scrolled_up() {
+            timeline::change(&self.timeline_rows, &rows)
+        } else {
+            timeline::Change::Reset
+        };
+        match change {
+            timeline::Change::Reset => {
+                let count = rows.len();
+                self.timeline_scroller
+                    .update(cx, |state, cx| state.reset(count, cx));
+                self.timeline_top_seen.set(false);
+            }
+            timeline::Change::Splice {
+                replace_front,
+                insert_front,
+                append,
+            } => {
+                self.timeline_scroller.update(cx, |state, cx| {
+                    state.splice(0..replace_front, insert_front, cx);
+                    state.append(append, cx);
+                });
+                if insert_front > replace_front {
+                    self.timeline_top_seen.set(false);
+                }
+            }
+        }
+        self.timeline_rows = Rc::new(rows);
+        cx.notify();
+    }
+
+    fn check_timeline_older(&mut self, cx: &mut Context<Self>) {
+        if !self.showing_timeline
+            || !self.timeline_top_seen.get()
+            || self.timeline_older_task.is_some()
+            || !self.timeline_scroller.read(cx).is_scrolled_up()
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let batch = self.timeline.holding_back(TIMELINE_FETCHES_AT_ONCE);
+        if batch.is_empty() {
+            return;
+        }
+        self.timeline_older_task = Some(cx.spawn(async move |this, cx| {
+            let pending: Vec<_> = batch
+                .iter()
+                .map(|(id, cursor)| {
+                    let backend = backend.clone();
+                    let (id, cursor) = (id.clone(), cursor.clone());
+                    io(async move { backend.older_messages(&id, &cursor).await })
+                })
+                .collect();
+            let mut pages = Vec::with_capacity(pending.len());
+            for page in pending {
+                pages.push(page.await);
+            }
+            this.update(cx, |this, cx| {
+                this.timeline_older_task = None;
+                let mut failed = None;
+                for ((id, cursor), page) in batch.iter().zip(pages) {
+                    match page {
+                        Ok(page) => this.timeline.add_older(id, cursor, page),
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                let before = this.timeline_rows.len();
+                this.refresh_timeline_rows(cx);
+                if let Some(e) = failed {
+                    this.timeline_top_seen.set(false);
+                    this.show_error(e, cx);
+                } else if this.timeline_rows.len() == before {
+                    this.check_timeline_older(cx);
+                }
             })
             .ok();
         }));
@@ -3946,6 +4085,7 @@ impl Snak {
             && self.selected.as_ref() == Some(&entry.id);
         let muted = self.is_muted(entry);
         let hidden = self.prefs.hidden.contains(&key);
+        let off_timeline = self.prefs.timeline_excluded.contains(&key);
         // Muted entries never shout; that is the point of muting.
         let unread = entry.unread && !muted;
         // Presence dots only make sense on a DM: a group has no one status.
@@ -4083,6 +4223,16 @@ impl Snak {
                         .into(),
                         &key,
                         Prefs::toggle_hidden,
+                    ))
+                    .item(item(
+                        if off_timeline {
+                            "Show in timeline"
+                        } else {
+                            "Hide from timeline"
+                        }
+                        .into(),
+                        &key,
+                        Prefs::toggle_timeline_excluded,
                     ))
                     .separator();
                 for (i, name) in &sections {
@@ -4317,6 +4467,9 @@ impl Snak {
         let team = header.team.clone();
         let section = header.section;
         let team_placement = team.as_deref().map(|t| self.prefs.placement(&team_key(t)));
+        let team_off_timeline = team
+            .as_deref()
+            .is_some_and(|t| self.prefs.timeline_excluded.contains(&team_key(t)));
         let sections: Vec<(usize, String)> = self
             .prefs
             .sections
@@ -4364,7 +4517,23 @@ impl Snak {
                     return menu;
                 };
                 let key = team_key(&team);
-                let mut menu = menu;
+                let mut menu = {
+                    let key = key.clone();
+                    menu.item(
+                        PopupMenuItem::new(if team_off_timeline {
+                            "Show team in timeline"
+                        } else {
+                            "Hide team from timeline"
+                        })
+                        .on_click(window.listener_for(
+                            &view,
+                            move |this, _, _, cx| {
+                                this.update_prefs(cx, |p| p.toggle_timeline_excluded(&key))
+                            },
+                        )),
+                    )
+                    .separator()
+                };
                 for (i, name) in &sections {
                     if team_placement == Some(Placement::Section(*i)) {
                         continue;
@@ -4829,104 +4998,42 @@ impl Snak {
 
     fn render_timeline_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let mut list = v_flex().gap_0p5().p_4();
-        if self.timeline_entries.is_empty() {
-            list = list.child(
-                div()
-                    .pt_16()
-                    .w_full()
-                    .text_center()
-                    .text_color(theme.muted_foreground)
-                    .child("Loading timeline…"),
-            );
-        }
-        let mut current_day: Option<chrono::NaiveDate> = None;
-        let mut current_conversation: Option<String> = None;
-        for (i, entry) in self.timeline_entries.iter().enumerate() {
-            let day = entry
-                .message
-                .sent_at
-                .map(|t| t.with_timezone(&chrono::Local).date_naive());
-            if day != current_day {
-                current_day = day;
-                let label = match day {
-                    Some(d) if d == chrono::Local::now().date_naive() => "Today".to_string(),
-                    Some(d)
-                        if d == (chrono::Local::now() - chrono::Duration::days(1)).date_naive() =>
-                    {
-                        "Yesterday".to_string()
+        let body = if self.timeline_rows.is_empty() {
+            div()
+                .pt_16()
+                .w_full()
+                .text_center()
+                .text_color(theme.muted_foreground)
+                .child(if self.timeline_loading {
+                    "Loading timeline…"
+                } else {
+                    "Nothing in the timeline yet"
+                })
+                .into_any_element()
+        } else {
+            let rows = self.timeline_rows.clone();
+            let top_seen = self.timeline_top_seen.clone();
+            let view = cx.entity().downgrade();
+            MessageScroller::new(
+                "timeline-list",
+                self.timeline_scroller.clone(),
+                move |index, _, cx| {
+                    if index == 0 {
+                        top_seen.set(true);
                     }
-                    Some(d) => d.format("%A %e %B %Y").to_string(),
-                    None => "Unknown date".to_string(),
-                };
-                list = list.child(
-                    div()
-                        .pt_4()
-                        .pb_2()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.muted_foreground)
-                        .child(label),
-                );
-                current_conversation = None;
-            }
-            if current_conversation.as_ref() != Some(&entry.conversation_title) {
-                current_conversation = Some(entry.conversation_title.clone());
-                let title = entry.conversation_title.clone();
-                let conversation = entry.conversation.clone();
-                list = list.child(
-                    div()
-                        .id(("tl-conv", i))
-                        .pt_2()
-                        .pb_1()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.link)
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .child(title)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select(conversation.clone(), window, cx)
-                        })),
-                );
-            }
-            let preview = match &entry.message.body {
-                Body::Html(html) => strip_tags(html),
-                Body::Text(text) => text.clone(),
-                Body::Deleted => "deleted".to_string(),
-                Body::Event(text) => text.clone(),
-            };
-            let preview: String = preview.chars().take(200).collect();
-            let time = entry.message.time_label();
-            list = list.child(
-                h_flex()
-                    .gap_2()
-                    .py_0p5()
-                    .text_sm()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(40.))
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(time),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(entry.message.author.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(preview),
-                    ),
-            );
-        }
+                    match rows.get(index) {
+                        Some(row) => render_timeline_row(row, index, view.clone(), cx),
+                        None => div().into_any_element(),
+                    }
+                },
+            )
+            .with_row_style({
+                let mut style = StyleRefinement::default();
+                style.padding.bottom = Some(px(0.).into());
+                style
+            })
+            .into_any_element()
+        };
         v_flex()
             .flex_1()
             .min_w_0()
@@ -4937,18 +5044,24 @@ impl Snak {
                     .flex_none()
                     .h(px(48.))
                     .px_4()
+                    .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().font_weight(FontWeight::BOLD).child("Timeline")),
+                    .child(div().font_weight(FontWeight::BOLD).child("Timeline"))
+                    .when(
+                        self.timeline_older_task.is_some()
+                            || (self.timeline_loading && !self.timeline_rows.is_empty()),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Loading…"),
+                            )
+                        },
+                    ),
             )
-            .child(
-                div()
-                    .id("timeline-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 
@@ -5605,6 +5718,8 @@ impl Snak {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let title = match self.selected_conversation() {
+            _ if self.showing_timeline => "Timeline".to_string(),
+            _ if self.showing_threads => "Threads".to_string(),
             Some(c) if !self.showing_unreads => match c.group() {
                 Some(group) => format!("{} › #{}", group.name, c.title),
                 None => c.title.clone(),
@@ -5722,12 +5837,132 @@ impl Snak {
     }
 }
 
+fn timeline_day_label(day: chrono::NaiveDate) -> String {
+    let today = chrono::Local::now().date_naive();
+    if day == today {
+        "Today".to_string()
+    } else if Some(day) == today.pred_opt() {
+        "Yesterday".to_string()
+    } else {
+        day.format("%A %-d %B %Y").to_string()
+    }
+}
+
+const TIMELINE_LINE_BREAKS: [&str; 6] = ["<br>", "<br/>", "<br />", "</p>", "</div>", "</li>"];
+
+fn timeline_preview(message: &Message) -> String {
+    let text = match &message.body {
+        Body::Html(html) => {
+            let broken = TIMELINE_LINE_BREAKS.iter().fold(html.clone(), |html, tag| {
+                html.replace(tag, &format!("{tag}\n"))
+            });
+            strip_tags(&broken)
+        }
+        Body::Text(text) => text.clone(),
+        Body::Deleted => "deleted".to_string(),
+        Body::Event(text) => text.clone(),
+    };
+    let one_line = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    match one_line.as_str() {
+        "" => match message.images.len() {
+            0 => "No text".to_string(),
+            1 => "Image".to_string(),
+            n => format!("{n} images"),
+        },
+        text => text.chars().take(200).collect(),
+    }
+}
+
+fn render_timeline_row(
+    row: &timeline::Row,
+    index: usize,
+    view: WeakEntity<Snak>,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = cx.theme();
+    match row {
+        timeline::Row::Day(day) => div()
+            .pt_4()
+            .pb_1()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.muted_foreground)
+            .child(timeline_day_label(*day))
+            .into_any_element(),
+        timeline::Row::Conversation { id, title, .. } => {
+            let id = id.clone();
+            div()
+                .id(("tl-conv", index))
+                .pt_2()
+                .pb_1()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.link)
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child(title.clone())
+                .on_click(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.select(id.clone(), window, cx))
+                        .ok();
+                })
+                .into_any_element()
+        }
+        timeline::Row::Message { message, .. } => {
+            let time = message
+                .sent_at
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_default();
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .gap_3()
+                .py_0p5()
+                .text_sm()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(40.))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(time),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(message.author.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(timeline_preview(message)),
+                )
+                .into_any_element()
+        }
+    }
+}
+
 impl Render for Snak {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.conversations.is_empty()
             && let Some(id) = self.open_on_load.take()
         {
-            cx.defer_in(window, move |this, window, cx| this.select(id, window, cx));
+            cx.defer_in(window, move |this, window, cx| {
+                if id.0 == OPEN_TIMELINE {
+                    this.show_timeline(&ShowTimeline, window, cx);
+                } else {
+                    this.select(id, window, cx);
+                }
+            });
         }
         // Changes queued by code that had no window at hand.
         if std::mem::take(&mut self.reset_composer) {
@@ -6330,6 +6565,130 @@ mod ui_tests {
         window
             .update(cx, |snak, window, cx| snak.select(id, window, cx))
             .expect("window open");
+    }
+
+    fn show_timeline(cx: &mut TestAppContext, window: gpui_kit::WindowHandle<Snak>) {
+        window
+            .update(cx, |snak, window, cx| {
+                snak.show_timeline(&super::ShowTimeline, window, cx)
+            })
+            .expect("window open");
+    }
+
+    fn timeline_times(snak: &Snak) -> Vec<chrono::DateTime<chrono::Utc>> {
+        snak.timeline_rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::timeline::Row::Message { message, .. } => message.sent_at,
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn the_timeline_runs_oldest_to_newest_and_ends_on_the_latest_message(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        show_timeline(cx, window);
+        assert!(wait_for(cx, window, |snak| !snak.timeline_loading
+            && !snak.timeline_rows.is_empty()));
+        let (times, newest) = window
+            .read_with(cx, |snak, _| {
+                let newest = snak
+                    .conversations
+                    .iter()
+                    .filter_map(|c| c.last_activity)
+                    .max();
+                (timeline_times(snak), newest)
+            })
+            .expect("window open");
+        assert!(times.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(times.last().copied(), newest);
+    }
+
+    #[gpui_kit::test]
+    fn coming_back_to_the_timeline_reuses_what_it_loaded(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        show_timeline(cx, window);
+        assert!(wait_for(cx, window, |snak| !snak.timeline_loading
+            && !snak.timeline_rows.is_empty()));
+        let loaded = window
+            .read_with(cx, |snak, _| snak.timeline_rows.len())
+            .expect("window open");
+        open(cx, window, "eng-backend");
+        show_timeline(cx, window);
+        let (loading, rows) = window
+            .read_with(cx, |snak, _| {
+                (snak.timeline_task.is_some(), snak.timeline_rows.len())
+            })
+            .expect("window open");
+        assert!(!loading);
+        assert_eq!(rows, loaded);
+    }
+
+    #[test]
+    fn timeline_previews_squeeze_stripped_markup_onto_one_line() {
+        let message = super::Message {
+            id: super::MessageId("m".into()),
+            author: "A".into(),
+            author_id: None,
+            sent_at: None,
+            body: Body::Text("Scope agreed\n\nEstimate  due   Friday\n".into()),
+            edited: false,
+            reactions: Vec::new(),
+            images: Vec::new(),
+            replies: Vec::new(),
+            pending: false,
+            mentions_me: false,
+        };
+        assert_eq!(
+            super::timeline_preview(&message),
+            "Scope agreed · Estimate due Friday"
+        );
+        let list = super::Message {
+            body: Body::Html("<ul><li>Scope agreed</li><li>Estimate due Friday</li></ul>".into()),
+            ..message
+        };
+        assert_eq!(
+            super::timeline_preview(&list),
+            "Scope agreed · Estimate due Friday"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_team_left_out_of_the_timeline_drops_its_channels(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        show_timeline(cx, window);
+        assert!(wait_for(cx, window, |snak| !snak.timeline_loading
+            && !snak.timeline_rows.is_empty()));
+        let team = window
+            .read_with(cx, |snak, _| {
+                snak.conversations
+                    .iter()
+                    .find_map(|c| c.group().map(|g| g.id.clone()))
+            })
+            .expect("window open")
+            .expect("demo has a team");
+        window
+            .update(cx, |snak, _, cx| {
+                snak.prefs
+                    .timeline_excluded
+                    .insert(crate::prefs::team_key(&team));
+                snak.apply_timeline_exclusions(cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.timeline_task.is_none()));
+        let leaked = window
+            .read_with(cx, |snak, _| {
+                snak.timeline_rows.iter().any(|r| match r {
+                    crate::timeline::Row::Message { conversation, .. } => snak
+                        .conversations
+                        .iter()
+                        .any(|c| &c.id == conversation && c.group().is_some_and(|g| g.id == team)),
+                    _ => false,
+                })
+            })
+            .expect("window open");
+        assert!(!leaked);
     }
 
     fn row_texts(snak: &Snak) -> Vec<String> {

@@ -20,6 +20,8 @@ pub struct Prefs {
     pub sidebar_width: Option<f32>,
     /// Thread/profile panel width in pixels; `None` uses the default.
     pub thread_width: Option<f32>,
+    /// Conversations and teams (see [`team_key`]) left out of the timeline.
+    pub timeline_excluded: HashSet<String>,
 }
 
 /// Sidebar groups and whole teams share one key space with conversations,
@@ -174,6 +176,12 @@ impl Prefs {
         }
     }
 
+    pub fn toggle_timeline_excluded(&mut self, key: &str) {
+        if !self.timeline_excluded.remove(key) {
+            self.timeline_excluded.insert(key.to_string());
+        }
+    }
+
     pub fn toggle_collapsed(&mut self, key: &str) {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key.to_string());
@@ -229,6 +237,15 @@ mod tests {
         let mut prefs = Prefs::default();
         prefs.add_section("   ", Some("c1"));
         assert!(prefs.sections.is_empty());
+    }
+
+    #[test]
+    fn excluding_from_the_timeline_toggles() {
+        let mut prefs = Prefs::default();
+        prefs.toggle_timeline_excluded("team:t1");
+        assert!(prefs.timeline_excluded.contains("team:t1"));
+        prefs.toggle_timeline_excluded("team:t1");
+        assert!(prefs.timeline_excluded.is_empty());
     }
 
     #[test]

@@ -186,6 +186,14 @@ impl Timeline {
             .collect()
     }
 
+    pub fn shows_day(&self, day: NaiveDate) -> bool {
+        let Some(horizon) = self.horizon() else {
+            return true;
+        };
+        day.and_hms_opt(0, 0, 0)
+            .is_some_and(|start| horizon.with_timezone(&Local).naive_local() <= start)
+    }
+
     fn horizon(&self) -> Option<DateTime<Utc>> {
         self.sources
             .values()
@@ -235,6 +243,11 @@ impl Timeline {
     }
 }
 
+pub fn first_row_from(rows: &[Row], day: NaiveDate) -> Option<usize> {
+    rows.iter()
+        .position(|row| matches!(row, Row::Day(d) if *d >= day))
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
@@ -273,6 +286,46 @@ mod tests {
 
     fn conv(id: &str) -> ConversationId {
         ConversationId(id.into())
+    }
+
+    fn local_day(t: DateTime<Utc>) -> NaiveDate {
+        t.with_timezone(&Local).date_naive()
+    }
+
+    #[test]
+    fn a_day_counts_as_shown_once_paging_reaches_its_start() {
+        let mut timeline = Timeline::default();
+        timeline.add_newest(
+            conv("a"),
+            "A".into(),
+            None,
+            page(vec![msg("1", at(10, 12)), msg("2", at(14, 12))], Some("c")),
+        );
+        assert!(timeline.shows_day(local_day(at(14, 12))));
+        assert!(!timeline.shows_day(local_day(at(9, 12))));
+        timeline.add_newest(
+            conv("a"),
+            "A".into(),
+            Some(at(14, 13)),
+            page(vec![msg("1", at(10, 12)), msg("2", at(14, 12))], None),
+        );
+        assert!(timeline.shows_day(local_day(at(9, 12))));
+    }
+
+    #[test]
+    fn jumping_lands_on_the_first_day_at_or_after_the_date() {
+        let mut timeline = Timeline::default();
+        timeline.add_newest(
+            conv("a"),
+            "A".into(),
+            None,
+            page(vec![msg("1", at(10, 12)), msg("2", at(14, 12))], None),
+        );
+        let rows = timeline.rows();
+        let fourteenth = first_row_from(&rows, local_day(at(12, 12))).expect("a later day");
+        assert!(matches!(rows[fourteenth], Row::Day(d) if d == local_day(at(14, 12))));
+        assert_eq!(first_row_from(&rows, local_day(at(10, 12))), Some(0));
+        assert_eq!(first_row_from(&rows, local_day(at(15, 12))), None);
     }
 
     fn message_ids(rows: &[Row]) -> Vec<String> {

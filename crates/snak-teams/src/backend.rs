@@ -589,6 +589,22 @@ impl ChatBackend for TeamsBackend {
     }
 
     #[cfg(feature = "calls")]
+    fn video_in_calls(&self) -> bool {
+        crate::call_control::offer_video()
+    }
+
+    #[cfg(feature = "calls")]
+    fn remote_video(&self, call: &CallId) -> Option<snak_chat::VideoFrame> {
+        let picture = self.calls.remote_picture(call)?;
+        Some(snak_chat::VideoFrame {
+            width: picture.width,
+            height: picture.height,
+            bgra: picture.bgra,
+            sequence: picture.sequence,
+        })
+    }
+
+    #[cfg(feature = "calls")]
     fn place_call<'a>(&'a self, conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
         Box::pin(async move {
             let (callee, with) = self.callee(conversation)?;

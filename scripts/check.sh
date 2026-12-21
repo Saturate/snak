@@ -80,6 +80,7 @@ step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step calls cargo clippy -p snak-app --all-targets --features calls -- -D warnings
 $run_tests && step test cargo test --workspace
+$run_tests && step calls-test cargo test -p snak-calls --all-features
 step layering layering
 step changeset changeset
 if command -v changesetter >/dev/null; then

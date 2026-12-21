@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use reqwest::Url;
+use snak_calls::decode::{DecodingSink, LatestPicture, Picture};
 use snak_calls::devices::{Microphone, Speaker};
 use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
 use snak_calls::media::{
@@ -40,9 +41,11 @@ const SOUND_TEST_TONE_HZ: f64 = 440.0;
 /// A received frame louder than this counts as heard.
 const HEARD_LEVEL: i16 = 1_000;
 const SOUND_TEST: &str = "Sound test";
-/// Offers video in calls to people. Off until a decoder can show what
-/// arrives (#68): until then the far end's video is only counted.
-const OFFER_VIDEO: bool = false;
+/// Offering video to Teams is unproven against a live call, so it stays
+/// off unless `SNAK_CALL_VIDEO=1` asks for it.
+pub(crate) fn offer_video() -> bool {
+    std::env::var_os("SNAK_CALL_VIDEO").is_some_and(|v| v == "1")
+}
 
 /// Where a call is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +100,7 @@ struct LocalVideo {
     ice: IceCredentials,
     key: SrtpKeyingMaterial,
     seen: Arc<VideoCounts>,
+    picture: LatestPicture,
     /// First SSRC of the range our offer advertised for video.
     ssrc: u32,
 }
@@ -113,11 +117,32 @@ struct CountingSink {
     seen: Arc<VideoCounts>,
 }
 
-impl VideoSink for CountingSink {
-    fn show(&mut self, unit: AccessUnit) {
+impl CountingSink {
+    fn record(&self, unit: &AccessUnit) {
         self.seen.frames.fetch_add(1, Ordering::Relaxed);
         if unit.is_keyframe() {
             self.seen.keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl VideoSink for CountingSink {
+    fn show(&mut self, unit: AccessUnit) {
+        self.record(&unit);
+    }
+}
+
+/// Counts what arrives for the log and decodes it for the call view.
+struct VideoTee {
+    counts: CountingSink,
+    decoder: Option<DecodingSink>,
+}
+
+impl VideoSink for VideoTee {
+    fn show(&mut self, unit: AccessUnit) {
+        self.counts.record(&unit);
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.show(unit);
         }
     }
 }
@@ -265,7 +290,7 @@ impl CallControl {
         let local_ip = candidates
             .first()
             .map_or_else(sdp::get_local_ip, |c| c.address.clone());
-        let video_socket = if OFFER_VIDEO && !tone {
+        let video_socket = if offer_video() && !tone {
             Some(open_video_socket().await?)
         } else {
             None
@@ -303,6 +328,7 @@ impl CallControl {
                     ice: video_ice,
                     key: video_key,
                     seen: Arc::default(),
+                    picture: LatestPicture::default(),
                     ssrc: video_ssrc,
                 };
                 (offer.sdp, audio_key, Some(video), Some(audio_ssrc))
@@ -346,7 +372,7 @@ impl CallControl {
         let caller = calls.caller();
         tracing::debug!(
             sound_test = tone,
-            video = OFFER_VIDEO && !tone,
+            video = offer_video() && !tone,
             "call: placing"
         );
         if let Err(e) = calls
@@ -469,6 +495,7 @@ impl CallControl {
                     v.ice.clone(),
                     v.key.clone(),
                     v.seen.clone(),
+                    v.picture.clone(),
                     v.ssrc,
                 )
             });
@@ -604,6 +631,16 @@ impl CallControl {
         Ok(())
     }
 
+    pub(crate) fn remote_picture(&self, id: &CallId) -> Option<Picture> {
+        lock(&self.active)
+            .as_ref()
+            .filter(|a| &a.id == id)?
+            .video
+            .as_ref()?
+            .picture
+            .get()
+    }
+
     pub(crate) fn sound_test_name() -> String {
         SOUND_TEST.into()
     }
@@ -704,11 +741,12 @@ impl RemoteVideo {
 /// Runs ICE on the video socket and builds the video half of the session.
 /// Any failure leaves the call audio-only rather than ending it.
 async fn connect_video(
-    (socket, local_ice, local_key, seen, ssrc): (
+    (socket, local_ice, local_key, seen, picture, ssrc): (
         Arc<UdpSocket>,
         IceCredentials,
         SrtpKeyingMaterial,
         Arc<VideoCounts>,
+        LatestPicture,
         u32,
     ),
     answer: &str,
@@ -727,6 +765,11 @@ async fn connect_video(
         "call: video ICE connected"
     );
     let ice = IceAgent::new(local_ice, remote.ice.clone(), true).ok()?;
+    let decoder = tokio::task::spawn_blocking(move || DecodingSink::start(picture))
+        .await
+        .ok()?
+        .inspect_err(|error| tracing::warn!(%error, "call: no video decoder"))
+        .ok();
     Some(VideoConfig {
         payload_type: remote.format.payload_type,
         wrapping: remote.wrapping(),
@@ -734,7 +777,10 @@ async fn connect_video(
         local_key,
         remote_key: remote.key,
         source: Box::new(NoCamera),
-        sink: Box::new(CountingSink { seen }),
+        sink: Box::new(VideoTee {
+            counts: CountingSink { seen },
+            decoder,
+        }),
         transport: Some(VideoTransport {
             socket,
             remote_addr: path.remote_addr,

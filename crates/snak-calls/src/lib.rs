@@ -3,6 +3,8 @@
 //! service's signalling (for Teams, `snak-teams` with its `calls` feature)
 //! drives this crate. Where it fits is in `docs/decisions/0001-calls.md`.
 
+#[cfg(feature = "h264")]
+pub mod decode;
 #[cfg(feature = "devices")]
 pub mod devices;
 pub mod ice;

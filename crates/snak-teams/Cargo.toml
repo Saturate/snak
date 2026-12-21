@@ -28,7 +28,7 @@ url = "2"
 
 [features]
 # Call signalling and media (#28); off until answering a call works (#66).
-calls = ["dep:snak-calls", "snak-calls/devices", "tokio/net"]
+calls = ["dep:snak-calls", "snak-calls/devices", "snak-calls/h264", "tokio/net"]
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

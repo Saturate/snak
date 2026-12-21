@@ -210,7 +210,7 @@ impl Timeline {
             .flat_map(|(id, s)| s.messages.iter().map(move |m| (id, s, m)))
             .filter(|(_, _, m)| horizon.is_none_or(|h| m.sent_at.is_some_and(|t| t >= h)))
             .collect();
-        shown.sort_by(|a, b| (a.2.sent_at, a.0, &a.2.id.0).cmp(&(b.2.sent_at, b.0, &b.2.id.0)));
+        shown.sort_by(|a, b| (b.2.sent_at, b.0, &b.2.id.0).cmp(&(a.2.sent_at, a.0, &a.2.id.0)));
 
         let mut rows = Vec::with_capacity(shown.len() + shown.len() / 4);
         let mut day = None;
@@ -245,7 +245,14 @@ impl Timeline {
 
 pub fn first_row_from(rows: &[Row], day: NaiveDate) -> Option<usize> {
     rows.iter()
-        .position(|row| matches!(row, Row::Day(d) if *d >= day))
+        .position(|row| matches!(row, Row::Day(d) if *d <= day))
+}
+
+pub fn day_of_row(rows: &[Row], index: usize) -> Option<NaiveDate> {
+    rows.get(..=index)?.iter().rev().find_map(|row| match row {
+        Row::Day(day) => Some(*day),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -313,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn jumping_lands_on_the_first_day_at_or_after_the_date() {
+    fn jumping_lands_on_the_nearest_day_at_or_before_the_date() {
         let mut timeline = Timeline::default();
         timeline.add_newest(
             conv("a"),
@@ -322,10 +329,12 @@ mod tests {
             page(vec![msg("1", at(10, 12)), msg("2", at(14, 12))], None),
         );
         let rows = timeline.rows();
-        let fourteenth = first_row_from(&rows, local_day(at(12, 12))).expect("a later day");
-        assert!(matches!(rows[fourteenth], Row::Day(d) if d == local_day(at(14, 12))));
-        assert_eq!(first_row_from(&rows, local_day(at(10, 12))), Some(0));
-        assert_eq!(first_row_from(&rows, local_day(at(15, 12))), None);
+        assert_eq!(first_row_from(&rows, local_day(at(15, 12))), Some(0));
+        let tenth = first_row_from(&rows, local_day(at(12, 12))).expect("an earlier day");
+        assert!(matches!(rows[tenth], Row::Day(d) if d == local_day(at(10, 12))));
+        assert_eq!(first_row_from(&rows, local_day(at(9, 12))), None);
+        assert_eq!(day_of_row(&rows, tenth + 2), Some(local_day(at(10, 12))));
+        assert_eq!(day_of_row(&rows, 2), Some(local_day(at(14, 12))));
     }
 
     fn message_ids(rows: &[Row]) -> Vec<String> {
@@ -338,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_run_oldest_to_newest_across_conversations() {
+    fn rows_run_newest_to_oldest_across_conversations() {
         let mut t = Timeline::default();
         t.add_newest(
             conv("a"),
@@ -352,7 +361,7 @@ mod tests {
             None,
             page(vec![msg("b1", at(11, 12))], None),
         );
-        assert_eq!(message_ids(&t.rows()), ["a1", "b1", "a2"]);
+        assert_eq!(message_ids(&t.rows()), ["a2", "b1", "a1"]);
     }
 
     #[test]
@@ -376,7 +385,7 @@ mod tests {
                 Some("b-cursor"),
             ),
         );
-        assert_eq!(message_ids(&t.rows()), ["b1", "q-new", "b2"]);
+        assert_eq!(message_ids(&t.rows()), ["b2", "q-new", "b1"]);
         assert_eq!(t.holding_back(1), [(conv("busy"), "b-cursor".to_string())]);
     }
 
@@ -401,7 +410,7 @@ mod tests {
             "b-cursor",
             page(vec![msg("b1", at(2, 12))], None),
         );
-        assert_eq!(message_ids(&t.rows()), ["q-old", "b1", "b2"]);
+        assert_eq!(message_ids(&t.rows()), ["b2", "b1", "q-old"]);
     }
 
     #[test]
@@ -427,7 +436,7 @@ mod tests {
                 Some("first"),
             ),
         );
-        assert_eq!(message_ids(&t.rows()), ["a1", "a2", "a3"]);
+        assert_eq!(message_ids(&t.rows()), ["a3", "a2", "a1"]);
         assert_eq!(t.holding_back(1), [(conv("a"), "second".to_string())]);
     }
 
@@ -467,7 +476,7 @@ mod tests {
         post.replies = vec![msg("reply", at(10, 13))];
         let mut t = Timeline::default();
         t.add_newest(conv("a"), "A".into(), None, page(vec![post], None));
-        assert_eq!(message_ids(&t.rows()), ["post", "reply"]);
+        assert_eq!(message_ids(&t.rows()), ["reply", "post"]);
     }
 
     #[test]

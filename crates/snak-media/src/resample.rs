@@ -111,7 +111,7 @@ pub(crate) fn take_frame(samples: &mut VecDeque<i16>) -> Option<Vec<i16>> {
     (samples.len() >= SAMPLES_PER_PACKET).then(|| samples.drain(..SAMPLES_PER_PACKET).collect())
 }
 
-pub(crate) fn trim(samples: &mut VecDeque<i16>, limit: usize) {
+pub(crate) fn trim<T>(samples: &mut VecDeque<T>, limit: usize) {
     let excess = samples.len().saturating_sub(limit);
     samples.drain(..excess);
 }

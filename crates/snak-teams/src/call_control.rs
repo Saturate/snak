@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 use snak_calls::decode::{DecodingSink, LatestPicture, Picture};
-use snak_calls::devices::{Microphone, Speaker};
+use snak_calls::devices::{EchoReference, Microphone, Speaker};
 use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
 use snak_calls::media::{
     AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, ToneSource, VideoConfig,
@@ -28,6 +28,7 @@ use snak_chat::{CallId, ChatError, Event};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::call_audio::{CallSource, MicSlot};
 use crate::calls::{Acceptance, CallSignal, Callee, TeamsCalls};
 use crate::client::TeamsClient;
 use crate::error::CoreError;
@@ -35,8 +36,8 @@ use crate::trouter::{PushSession, random_uuid};
 
 /// How long a placed call may go unanswered before Snak gives up.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
-/// The sound test bot plays back what it hears, so it gets a tone it can
-/// echo; people get silence until microphones arrive (#65).
+/// Without a microphone the sound test bot gets a tone it can echo back;
+/// people get silence.
 const SOUND_TEST_TONE_HZ: f64 = 440.0;
 /// A received frame louder than this counts as heard.
 const HEARD_LEVEL: i16 = 1_000;
@@ -88,10 +89,28 @@ struct Active {
     end: Option<Url>,
     media: Option<MediaSession>,
     muted: bool,
+    /// Opened on the first unmute once the call is answered, then kept.
+    microphone: MicSlot,
+    /// What the speaker played, for the microphone's echo canceller.
+    echo: EchoReference,
     heard: Arc<AtomicU64>,
     video: Option<LocalVideo>,
     /// The audio SSRC our offer advertised, if it advertised one.
     audio_ssrc: Option<u32>,
+}
+
+impl Active {
+    /// Keeps the started media and applies the mute state as it is now:
+    /// it may have changed while media was starting, when there was no
+    /// session yet to tell.
+    fn install_media(&mut self, media: MediaSession) {
+        media.set_muted(self.muted);
+        if wants_microphone(Stage::Connected, self.muted) {
+            open_microphone(&self.microphone, &self.echo);
+        }
+        self.media = Some(media);
+        self.stage = Stage::Connected;
+    }
 }
 
 /// Our side of the video m-line: Teams gives it its own port, ICE and key.
@@ -181,10 +200,25 @@ struct CallSink {
 impl AudioSink for CallSink {
     fn play(&mut self, frame: Vec<i16>) {
         self.level.play(frame.clone());
+        if self.speaker.as_ref().is_some_and(Speaker::is_lost) {
+            tracing::warn!("call: speaker lost; the far end is no longer played");
+            self.speaker = None;
+        }
         if let Some(speaker) = self.speaker.as_mut() {
             speaker.play(frame);
         }
     }
+}
+
+/// Whether the microphone should be open: unmuted, and the far end has
+/// answered, so it isn't on while the call rings.
+fn wants_microphone(stage: Stage, muted: bool) -> bool {
+    !muted && stage != Stage::Ringing
+}
+
+fn open_microphone(slot: &MicSlot, echo: &EchoReference) {
+    let echo = echo.clone();
+    slot.ensure_open(move || Microphone::open(echo).map_err(|e| e.to_string()));
 }
 
 #[derive(Default)]
@@ -364,6 +398,8 @@ impl CallControl {
                 end: None,
                 media: None,
                 muted: false,
+                microphone: MicSlot::default(),
+                echo: EchoReference::default(),
                 heard: Arc::new(AtomicU64::new(0)),
                 video,
                 audio_ssrc,
@@ -483,7 +519,7 @@ impl CallControl {
 
         let ice_for_media =
             IceAgent::new(local_ice, remote.ice, true).map_err(|e| e.to_string())?;
-        let (tone, heard, muted, local_video, audio_ssrc) = {
+        let (tone, heard, muted, microphone, echo, local_video, audio_ssrc) = {
             let active = lock(&self.active);
             let active = active
                 .as_ref()
@@ -503,6 +539,8 @@ impl CallControl {
                 active.tone,
                 active.heard.clone(),
                 active.muted,
+                active.microphone.clone(),
+                active.echo.clone(),
                 local_video,
                 active.audio_ssrc,
             )
@@ -511,28 +549,24 @@ impl CallControl {
             Some(local) => connect_video(local, answer).await,
             None => None,
         };
-        let (microphone, speaker) = tokio::task::spawn_blocking(|| {
-            (
-                Microphone::open().map_err(|e| e.to_string()),
-                Speaker::open().map_err(|e| e.to_string()),
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        let source: Box<dyn AudioSource> = match microphone {
-            Ok(microphone) => Box::new(microphone),
-            Err(error) => {
-                tracing::debug!(%error, "call: no microphone");
-                if tone {
-                    Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
-                } else {
-                    Box::new(SilenceSource)
-                }
-            }
-        };
-        let speaker = speaker
+        let speaker_echo = echo.clone();
+        let speaker = tokio::task::spawn_blocking(move || Speaker::open(speaker_echo))
+            .await
+            .map_err(|e| e.to_string())?
             .inspect_err(|error| tracing::debug!(%error, "call: no speaker"))
             .ok();
+        if wants_microphone(Stage::Connecting, muted) {
+            open_microphone(&microphone, &echo);
+        }
+        let fallback: Box<dyn AudioSource> = if tone {
+            Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
+        } else {
+            Box::new(SilenceSource)
+        };
+        let source = CallSource {
+            microphone,
+            fallback,
+        };
         let media = MediaSession::start(
             SessionConfig {
                 socket,
@@ -543,7 +577,7 @@ impl CallControl {
                 video,
                 ssrc: audio_ssrc,
             },
-            source,
+            Box::new(source),
             Box::new(CallSink {
                 level: LevelSink { heard },
                 speaker,
@@ -558,8 +592,7 @@ impl CallControl {
             let Some(active) = active.as_mut().filter(|a| a.id == id) else {
                 return Err("call went away".into());
             };
-            active.media = Some(media);
-            active.stage = Stage::Connected;
+            active.install_media(media);
             active.with.clone()
         };
         self.emit(Event::CallConnected { call: id, with }).await;
@@ -627,6 +660,9 @@ impl CallControl {
         active.muted = muted;
         if let Some(media) = &active.media {
             media.set_muted(muted);
+        }
+        if wants_microphone(active.stage, muted) {
+            open_microphone(&active.microphone, &active.echo);
         }
         Ok(())
     }
@@ -949,24 +985,32 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         assert_eq!(seen.keyframes.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn signals_end_the_active_call_and_tell_the_app() {
-        let control = Arc::new(CallControl::default());
-        let (tx, mut rx) = mpsc::channel(4);
-        control.set_events(tx);
-        let id = CallId("c1".into());
+    #[test]
+    fn the_microphone_stays_closed_while_muted_or_ringing() {
+        assert!(!wants_microphone(Stage::Ringing, false));
+        assert!(!wants_microphone(Stage::Connecting, true));
+        assert!(!wants_microphone(Stage::Connected, true));
+        assert!(wants_microphone(Stage::Connecting, false));
+        assert!(wants_microphone(Stage::Connected, false));
+    }
+
+    fn test_key() -> SrtpKeyingMaterial {
+        srtp::parse_crypto_line(&format!(
+            "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 30])
+        ))
+        .expect("key")
+    }
+
+    async fn test_active(id: &CallId) -> Active {
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        *lock(&control.active) = Some(Active {
+        Active {
             id: id.clone(),
             with: "Someone".into(),
             tone: false,
             stage: Stage::Ringing,
             socket: Arc::new(socket),
-            local_key: srtp::parse_crypto_line(&format!(
-                "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{}",
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 30])
-            ))
-            .expect("key"),
+            local_key: test_key(),
             local_ice: IceCredentials {
                 ufrag: "u".into(),
                 pwd: "p".into(),
@@ -974,10 +1018,49 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
             end: None,
             media: None,
             muted: false,
+            microphone: MicSlot::default(),
+            echo: EchoReference::default(),
             heard: Arc::new(AtomicU64::new(0)),
             video: None,
             audio_ssrc: None,
-        });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mute_while_media_was_starting_is_applied_once_it_runs() {
+        let mut active = test_active(&CallId("c1".into())).await;
+        active.stage = Stage::Connecting;
+        let media = MediaSession::start(
+            SessionConfig {
+                socket: active.socket.clone(),
+                remote_addr: "127.0.0.1:9".parse().expect("address"),
+                local_key: test_key(),
+                remote_key: test_key(),
+                ice: None,
+                video: None,
+                ssrc: None,
+            },
+            Box::new(SilenceSource),
+            Box::new(snak_calls::media::NullSink),
+        )
+        .expect("media starts");
+        media.set_muted(false);
+        active.muted = true;
+        active.install_media(media);
+        let media = active.media.take().expect("media kept");
+        assert!(media.is_muted());
+        assert!(active.microphone.is_closed());
+        assert_eq!(active.stage, Stage::Connected);
+        media.stop().await;
+    }
+
+    #[tokio::test]
+    async fn signals_end_the_active_call_and_tell_the_app() {
+        let control = Arc::new(CallControl::default());
+        let (tx, mut rx) = mpsc::channel(4);
+        control.set_events(tx);
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(test_active(&id).await);
         assert!(control.finish(&CallId("other".into())).await.is_none());
         assert!(lock(&control.active).is_some());
         control.finish(&id).await;

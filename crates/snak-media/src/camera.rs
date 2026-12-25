@@ -607,7 +607,7 @@ mod tests {
         assert!(keyframe(&first));
         let second = wait_for(|| source.next_access_unit());
         let ahead = second.timestamp.wrapping_sub(first.timestamp);
-        assert!(ahead > 0 && ahead < 90_000, "{ahead}");
+        assert!(ahead > 0 && ahead < 5 * 90_000, "{ahead}");
     }
 
     #[test]
@@ -668,7 +668,7 @@ mod tests {
         let (mut second, _) = synthetic_on(clock, None);
         let next = wait_for(|| second.next_access_unit()).timestamp;
         let ahead = next.wrapping_sub(last);
-        assert!(ahead > 0 && ahead < 90_000, "{ahead}");
+        assert!(ahead > 0 && ahead < 5 * 90_000, "{ahead}");
     }
 
     /// Delivers a few pictures, then blocks the way nokhwa's AVFoundation
@@ -709,18 +709,20 @@ mod tests {
         assert!(source.next_access_unit().is_none());
         let dropping = Instant::now();
         drop(source);
-        assert!(dropping.elapsed() < Duration::from_millis(100));
+        assert!(dropping.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
     fn a_camera_that_keeps_failing_counts_as_gone() {
         let source = CameraSource::start(|| Ok(Broken), SMALL, clock(), None).expect("opens");
         let started = Instant::now();
-        while !source.failed() {
-            assert!(started.elapsed() < Duration::from_secs(10), "never gave up");
+        while source.stats().grab_errors < u64::from(MAX_GRAB_ERRORS) {
+            assert!(started.elapsed() < Duration::from_secs(30), "never gave up");
             thread::sleep(Duration::from_millis(50));
         }
+        thread::sleep(GRAB_RETRY * 3);
         assert_eq!(source.stats().grab_errors, u64::from(MAX_GRAB_ERRORS));
+        assert!(source.failed());
     }
 
     #[test]

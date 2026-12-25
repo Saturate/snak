@@ -416,6 +416,12 @@ pub trait ChatBackend: Send + Sync {
         None
     }
 
+    /// The camera was turned on but stopped delivering (unplugged, or
+    /// taken by another app), so the UI should show it off.
+    fn camera_stopped(&self, _call: &CallId) -> bool {
+        false
+    }
+
     /// The newest picture the user's own camera sends, for a self-view, or
     /// `None` while the camera is off.
     fn local_video(&self, _call: &CallId) -> Option<VideoFrame> {

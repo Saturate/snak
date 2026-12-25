@@ -25,7 +25,7 @@ use snak_calls::media::{
 use snak_calls::sdp;
 use snak_calls::srtp::{self, SrtpKeyingMaterial};
 use snak_calls::turn::{RelayConfig, TurnTransport, gather_relay_candidate};
-use snak_calls::video::{self, AccessUnit, SvcConfig, Wrapping};
+use snak_calls::video::{self, AccessUnit, SvcConfig, VideoClock, Wrapping};
 use snak_chat::{CallId, ChatError, Event};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -130,6 +130,13 @@ struct LocalVideo {
     /// Empty until the user turns the camera on.
     camera: VideoSwitch<CameraSource>,
     self_view: LatestPicture,
+    /// One timeline for every camera this call opens, so turning it off
+    /// and on doesn't jump the far end's timestamps.
+    clock: Arc<VideoClock>,
+    /// Grows with every on or off, so a slow open that finishes after the
+    /// user changed their mind is thrown away.
+    camera_generation: u64,
+    camera_wanted: bool,
 }
 
 #[derive(Default)]
@@ -218,11 +225,34 @@ fn open_microphone(slot: &MicSlot, echo: &EchoReference) {
     slot.ensure_open(move || Microphone::open(echo).map_err(|e| e.to_string()));
 }
 
-#[derive(Default)]
+/// Opens a camera on a call's clock, writing the self-view as it goes.
+/// Blocks, possibly for as long as the system's permission prompt.
+type CameraOpener =
+    Arc<dyn Fn(Arc<VideoClock>, LatestPicture) -> Result<CameraSource, String> + Send + Sync>;
+
 pub(crate) struct CallControl {
     active: Mutex<Option<Active>>,
     events: Mutex<Option<mpsc::Sender<Event>>>,
     calls: Mutex<Option<Arc<TeamsCalls>>>,
+    open_camera: CameraOpener,
+}
+
+impl Default for CallControl {
+    fn default() -> Self {
+        Self::with_camera(Arc::new(|clock, preview| {
+            CameraSource::open_default(clock, Some(preview)).map_err(|e| e.to_string())
+        }))
+    }
+}
+
+/// How a request to turn the camera on or off ended under the lock.
+enum CameraStep {
+    Done(Option<CameraSource>),
+    Open {
+        generation: u64,
+        clock: Arc<VideoClock>,
+        self_view: LatestPicture,
+    },
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -250,6 +280,15 @@ fn other(message: impl Into<String>) -> ChatError {
 }
 
 impl CallControl {
+    fn with_camera(open_camera: CameraOpener) -> Self {
+        Self {
+            active: Mutex::default(),
+            events: Mutex::default(),
+            calls: Mutex::default(),
+            open_camera,
+        }
+    }
+
     pub(crate) fn set_events(&self, events: mpsc::Sender<Event>) {
         *lock(&self.events) = Some(events);
     }
@@ -363,6 +402,11 @@ impl CallControl {
                     ssrc: video_ssrc,
                     camera: VideoSwitch::default(),
                     self_view: LatestPicture::default(),
+                    clock: Arc::new(
+                        VideoClock::new().map_err(|e| other(format!("no video clock: {e}")))?,
+                    ),
+                    camera_generation: 0,
+                    camera_wanted: false,
                 };
                 (offer.sdp, audio_key, Some(video), Some(audio_ssrc))
             }
@@ -676,60 +720,122 @@ impl CallControl {
     /// started without would need a new offer and answer (renegotiation),
     /// which Snak doesn't do.
     pub(crate) async fn set_camera(&self, id: &CallId, on: bool) -> Result<(), ChatError> {
-        let (switch, self_view) = {
-            let active = lock(&self.active);
+        let step = {
+            let mut active = lock(&self.active);
             let active = active
-                .as_ref()
+                .as_mut()
                 .filter(|a| &a.id == id)
                 .ok_or_else(|| other("no such call"))?;
-            let Some(video) = active.video.as_ref() else {
+            let (video_up, stage) = (active.video_up, active.stage);
+            let Some(video) = active.video.as_mut() else {
                 return Err(other(if offer_video() {
                     "this call was set up without video, so the camera can't join it"
                 } else {
                     "video in calls is off: start Snak with SNAK_CALL_VIDEO=1 and place a new call"
                 }));
             };
-            if !active.video_up {
-                return Err(other(if active.stage == Stage::Connected {
+            if !video_up {
+                return Err(other(if stage == Stage::Connected {
                     "the other side didn't take video in this call, so the camera can't join it"
                 } else {
                     "the camera can be turned on once the call connects"
                 }));
             }
-            (video.camera.clone(), video.self_view.clone())
-        };
-        if !on {
-            if let Some(camera) = switch.replace(None) {
-                log_camera(&camera);
+            video.camera_generation += 1;
+            video.camera_wanted = on;
+            let running = video.camera.inspect(|c| !c.failed()).unwrap_or(false);
+            if on && running {
+                CameraStep::Done(None)
+            } else if on {
+                let gone = video.camera.replace(None);
+                video.self_view.clear();
+                if let Some(gone) = gone {
+                    log_camera(&gone);
+                }
+                CameraStep::Open {
+                    generation: video.camera_generation,
+                    clock: video.clock.clone(),
+                    self_view: video.self_view.clone(),
+                }
+            } else {
+                let gone = video.camera.replace(None);
+                video.self_view.clear();
+                CameraStep::Done(gone)
             }
-            self_view.clear();
-            return Ok(());
-        }
-        if switch.is_on() {
-            return Ok(());
-        }
-        let preview = self_view.clone();
-        let camera = tokio::task::spawn_blocking(move || CameraSource::open_default(Some(preview)))
+        };
+        let (generation, clock, self_view) = match step {
+            CameraStep::Done(gone) => {
+                if let Some(gone) = gone {
+                    log_camera(&gone);
+                }
+                return Ok(());
+            }
+            CameraStep::Open {
+                generation,
+                clock,
+                self_view,
+            } => (generation, clock, self_view),
+        };
+        let open = self.open_camera.clone();
+        let opened = tokio::task::spawn_blocking(move || open(clock, self_view))
             .await
-            .map_err(|_| other("camera thread failed"))?
-            .map_err(|e| {
-                tracing::warn!("call: camera did not open");
-                other(e.to_string())
-            })?;
-        let still_on = lock(&self.active).as_ref().is_some_and(|a| &a.id == id);
-        if !still_on {
+            .map_err(|_| other("camera thread failed"))?;
+        let mut ended = false;
+        let mut current = false;
+        let leftover = {
+            let mut active = lock(&self.active);
+            let video = active
+                .as_mut()
+                .filter(|a| &a.id == id)
+                .and_then(|a| a.video.as_mut());
+            match (video, opened) {
+                (None, opened) => {
+                    ended = true;
+                    opened.ok()
+                }
+                (Some(video), opened)
+                    if video.camera_generation != generation || !video.camera_wanted =>
+                {
+                    opened.ok()
+                }
+                (Some(_), Err(e)) => {
+                    tracing::warn!("call: camera did not open");
+                    return Err(other(e));
+                }
+                (Some(video), Ok(camera)) => {
+                    current = true;
+                    video.self_view.clear();
+                    video.camera.replace(Some(camera))
+                }
+            }
+        };
+        drop(leftover);
+        if ended {
             return Err(other("the call ended"));
         }
-        switch.replace(Some(camera));
-        tracing::info!("call: camera on");
+        if current {
+            tracing::info!("call: camera on");
+        }
         Ok(())
     }
 
-    /// What the user's own camera sends, while it is on.
+    /// The camera is meant to be on but stopped delivering, so the app can
+    /// show it off and close it.
+    pub(crate) fn camera_stopped(&self, id: &CallId) -> bool {
+        let active = lock(&self.active);
+        active
+            .as_ref()
+            .filter(|a| &a.id == id)
+            .and_then(|a| a.video.as_ref())
+            .and_then(|v| v.camera.inspect(CameraSource::failed))
+            .unwrap_or(false)
+    }
+
+    /// What the user's own camera sends, while it is on and delivering.
     pub(crate) fn local_picture(&self, id: &CallId) -> Option<Picture> {
         let active = lock(&self.active);
         let video = active.as_ref().filter(|a| &a.id == id)?.video.as_ref()?;
-        if !video.camera.is_on() {
+        if !video.camera.inspect(|c| !c.failed()).unwrap_or(false) {
             return None;
         }
         video.self_view.get()
@@ -1132,7 +1238,80 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
             ssrc: 7,
             camera: VideoSwitch::default(),
             self_view: LatestPicture::default(),
+            clock: Arc::new(VideoClock::new().expect("clock")),
+            camera_generation: 0,
+            camera_wanted: false,
         }
+    }
+
+    /// A camera that draws grey at about 30 pictures a second.
+    struct Grey;
+
+    impl snak_calls::camera::FrameGrabber for Grey {
+        fn grab(&mut self) -> snak_calls::camera::Grab {
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(snak_calls::encode::RawFrame::tight(
+                64,
+                36,
+                snak_calls::encode::PixelFormat::Gray,
+                vec![100; 64 * 36],
+            ))
+        }
+    }
+
+    const TEST_CAMERA: EncoderSettings = EncoderSettings {
+        width: 64,
+        height: 36,
+        frame_rate: 30,
+        bitrate_bps: 100_000,
+        keyframe_interval: 0,
+    };
+
+    /// Camera opens that wait until the test lets each one through, like
+    /// a permission prompt the user hasn't answered yet.
+    struct Gate {
+        entered: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        opens: Arc<AtomicU64>,
+    }
+
+    fn gated_control() -> (Arc<CallControl>, Gate) {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let opens = Arc::new(AtomicU64::new(0));
+        let counted = opens.clone();
+        let control = CallControl::with_camera(Arc::new(move |clock, preview| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            entered_tx.send(()).ok();
+            lock(&release_rx).recv().ok();
+            CameraSource::start(|| Ok(Grey), TEST_CAMERA, clock, Some(preview))
+                .map_err(|e| e.to_string())
+        }));
+        (
+            Arc::new(control),
+            Gate {
+                entered,
+                release,
+                opens,
+            },
+        )
+    }
+
+    fn camera_is_on(control: &CallControl) -> bool {
+        lock(&control.active)
+            .as_ref()
+            .and_then(|a| a.video.as_ref())
+            .is_some_and(|v| v.camera.is_on())
+    }
+
+    fn turn_on_later(
+        control: &Arc<CallControl>,
+        id: &CallId,
+    ) -> tokio::task::JoinHandle<Result<(), ChatError>> {
+        let control = control.clone();
+        let id = id.clone();
+        tokio::spawn(async move { control.set_camera(&id, true).await })
     }
 
     async fn test_call(
@@ -1243,6 +1422,73 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
         control.set_camera(&id, false).await.expect("off");
         assert!(control.local_picture(&id).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_video_during_a_slow_open_keeps_the_camera_off() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        let on = turn_on_later(&control, &id);
+        gate.entered.recv().expect("open started");
+        control.set_camera(&id, false).await.expect("off");
+        gate.release.send(()).expect("release");
+        on.await.expect("task").expect("superseded, not an error");
+        assert!(!camera_is_on(&control));
+        assert!(control.local_picture(&id).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_off_on_leaves_exactly_the_last_camera_running() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        let first = turn_on_later(&control, &id);
+        gate.entered.recv().expect("first open started");
+        control.set_camera(&id, false).await.expect("off");
+        let second = turn_on_later(&control, &id);
+        gate.entered.recv().expect("second open started");
+        gate.release.send(()).expect("release");
+        gate.release.send(()).expect("release");
+        first.await.expect("task").expect("first");
+        second.await.expect("task").expect("second");
+        assert!(camera_is_on(&control));
+        assert_eq!(gate.opens.load(Ordering::Relaxed), 2);
+        control.set_camera(&id, false).await.expect("off");
+        assert!(!camera_is_on(&control));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hanging_up_during_a_slow_open_drops_the_camera() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        let on = turn_on_later(&control, &id);
+        gate.entered.recv().expect("open started");
+        control.finish(&id).await;
+        gate.release.send(()).expect("release");
+        assert!(on.await.expect("task").is_err());
+        assert!(lock(&control.active).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opened_camera_shows_in_the_self_view() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        gate.release.send(()).expect("release");
+        control.set_camera(&id, true).await.expect("on");
+        assert!(camera_is_on(&control));
+        let started = std::time::Instant::now();
+        while control.local_picture(&id).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "no self-view");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!control.camera_stopped(&id));
     }
 
     #[test]

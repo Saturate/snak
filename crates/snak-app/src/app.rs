@@ -1095,14 +1095,37 @@ impl Snak {
         };
         let remote = backend.remote_video(call);
         let local = backend.local_video(call);
+        let camera_stopped = backend.camera_stopped(call);
         let Some(active) = self.active_call.as_mut().filter(|a| a.is(call)) else {
             return;
         };
         let remote_changed = swap_frame(&mut active.video, remote, cx);
         let local_changed = swap_frame(&mut active.self_view, local, cx);
+        if camera_stopped && active.camera_on {
+            active.camera_on = false;
+            self.release_camera(call.clone(), cx);
+            self.show_error(
+                ChatError::Other("The camera stopped sending pictures".into()),
+                cx,
+            );
+            return;
+        }
         if remote_changed || local_changed {
             cx.notify();
         }
+    }
+
+    /// Closes a camera that stopped on its own, so it doesn't stay open.
+    fn release_camera(&mut self, call: CallId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |_, _| {
+            io(async move { backend.set_camera(&call, false).await })
+                .await
+                .ok();
+        })
+        .detach();
     }
 
     /// Ends the call locally: the bar goes and its last picture is freed.

@@ -616,6 +616,11 @@ impl ChatBackend for TeamsBackend {
     }
 
     #[cfg(feature = "calls")]
+    fn camera_stopped(&self, call: &CallId) -> bool {
+        self.calls.camera_stopped(call)
+    }
+
+    #[cfg(feature = "calls")]
     fn set_camera<'a>(&'a self, call: &'a CallId, on: bool) -> BoxFuture<'a, ()> {
         Box::pin(async move { self.calls.set_camera(call, on).await })
     }

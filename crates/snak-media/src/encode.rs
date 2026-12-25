@@ -3,12 +3,14 @@
 //! size, so the stream never changes resolution mid-call and the layout an
 //! X-H264UC peer is told about stays true.
 
-use openh264::OpenH264API;
+use std::time::Duration;
+
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile,
     RateControlMode, UsageType,
 };
 use openh264::formats::YUVBuffer;
+use openh264::{OpenH264API, Timestamp};
 
 use crate::decode::Picture;
 
@@ -30,12 +32,23 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    fn min_stride(self, width: usize) -> usize {
+    /// The fewest bytes a row can take. NV12's chroma rows hold a `U V`
+    /// pair for every two pixels, so an odd width rounds up.
+    pub fn min_stride(self, width: usize) -> usize {
         match self {
             Self::Yuyv => width.div_ceil(2) * 4,
-            Self::Nv12 | Self::I420 | Self::Gray => width,
+            Self::Nv12 => width.div_ceil(2) * 2,
+            Self::I420 | Self::Gray => width,
             Self::Rgb | Self::Bgr => width * 3,
             Self::Rgba | Self::Bgra => width * 4,
+        }
+    }
+
+    /// Rows of `stride` bytes a picture `height` tall fills.
+    pub fn rows(self, height: usize) -> usize {
+        match self {
+            Self::Nv12 | Self::I420 => height + height.div_ceil(2),
+            _ => height,
         }
     }
 
@@ -303,16 +316,18 @@ impl H264Encoder {
     }
 
     /// The frame as an Annex B access unit; `None` when the frame can't be
-    /// read or the encoder skipped it to keep to the bitrate.
-    pub fn encode(&mut self, frame: &RawFrame) -> anyhow::Result<Option<Vec<u8>>> {
+    /// read or the encoder skipped it to keep to the bitrate. `at` is when
+    /// it was captured, from any fixed start, so rate control sees the real
+    /// gaps between frames.
+    pub fn encode(&mut self, frame: &RawFrame, at: Duration) -> anyhow::Result<Option<Vec<u8>>> {
         let Some(picture) = I420::from_frame(frame, self.settings.width, self.settings.height)
         else {
             return Ok(None);
         };
-        self.encode_i420(&picture)
+        self.encode_i420(&picture, at)
     }
 
-    pub fn encode_i420(&mut self, picture: &I420) -> anyhow::Result<Option<Vec<u8>>> {
+    pub fn encode_i420(&mut self, picture: &I420, at: Duration) -> anyhow::Result<Option<Vec<u8>>> {
         if self.keyframe_pending && self.started {
             self.encoder.force_intra_frame();
         }
@@ -320,7 +335,7 @@ impl H264Encoder {
         let yuv = YUVBuffer::from_vec(picture.data.clone(), picture.width, picture.height);
         let stream = self
             .encoder
-            .encode(&yuv)
+            .encode_at(&yuv, Timestamp::from_millis(millis(at)))
             .map_err(|e| anyhow::anyhow!("H.264 encode: {e}"))?;
         self.started = true;
         if matches!(stream.frame_type(), FrameType::Skip | FrameType::Invalid) {
@@ -329,6 +344,11 @@ impl H264Encoder {
         let annex_b = stream.to_vec();
         Ok((!annex_b.is_empty()).then_some(annex_b))
     }
+}
+
+fn millis(at: Duration) -> u64 {
+    let max = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
+    u64::try_from(at.as_millis()).unwrap_or(max).min(max)
 }
 
 #[cfg(test)]
@@ -346,6 +366,10 @@ mod tests {
         bitrate_bps: 200_000,
         keyframe_interval: 0,
     };
+
+    fn frame_time(step: usize) -> Duration {
+        Duration::from_millis(33 * u64::try_from(step).unwrap_or(0))
+    }
 
     fn solid(width: usize, height: usize, format: PixelFormat, pixel: &[u8]) -> RawFrame {
         let data = pixel.repeat(width * height);
@@ -416,6 +440,36 @@ mod tests {
     }
 
     #[test]
+    fn odd_sizes_in_every_format_convert_without_reading_past_the_end() {
+        let (width, height) = (5, 3);
+        for format in [
+            PixelFormat::Yuyv,
+            PixelFormat::Nv12,
+            PixelFormat::I420,
+            PixelFormat::Rgb,
+            PixelFormat::Bgr,
+            PixelFormat::Rgba,
+            PixelFormat::Bgra,
+            PixelFormat::Gray,
+        ] {
+            let stride = format.min_stride(width);
+            let frame = RawFrame {
+                width,
+                height,
+                stride,
+                format,
+                data: vec![128; format.min_len(stride, height)],
+            };
+            assert!(I420::from_frame(&frame, 4, 2).is_some(), "{format:?}");
+            let short = RawFrame {
+                data: vec![128; format.min_len(stride, height) - 1],
+                ..frame
+            };
+            assert!(I420::from_frame(&short, 4, 2).is_none(), "{format:?}");
+        }
+    }
+
+    #[test]
     fn padded_rows_are_skipped() {
         let frame = RawFrame {
             width: 2,
@@ -480,7 +534,7 @@ mod tests {
     fn the_first_frame_carries_its_parameter_sets_and_a_keyframe() {
         let mut encoder = H264Encoder::new(SMALL).expect("encoder");
         let unit = encoder
-            .encode(&moving(64, 48, 0))
+            .encode(&moving(64, 48, 0), frame_time(0))
             .expect("encode")
             .expect("a frame");
         let kinds = kinds(&unit);
@@ -494,14 +548,17 @@ mod tests {
         let mut encoder = H264Encoder::new(SMALL).expect("encoder");
         let mut later = Vec::new();
         for step in 0..4 {
-            if let Some(unit) = encoder.encode(&moving(64, 48, step)).expect("encode") {
+            if let Some(unit) = encoder
+                .encode(&moving(64, 48, step), frame_time(step))
+                .expect("encode")
+            {
                 later = kinds(&unit);
             }
         }
         assert!(!later.contains(&NalKind::Idr), "{later:?}");
         encoder.request_keyframe();
         let unit = encoder
-            .encode(&moving(64, 48, 5))
+            .encode(&moving(64, 48, 5), frame_time(5))
             .expect("encode")
             .expect("a frame");
         assert!(kinds(&unit).contains(&NalKind::Idr));
@@ -512,7 +569,7 @@ mod tests {
         let mut encoder = H264Encoder::new(SMALL).expect("encoder");
         let mut decoder = Decoder::new().expect("decoder");
         let unit = encoder
-            .encode(&moving(128, 72, 0))
+            .encode(&moving(128, 72, 0), frame_time(0))
             .expect("encode")
             .expect("a frame");
         let decoded = decoder.decode(&unit).expect("decode").expect("a picture");

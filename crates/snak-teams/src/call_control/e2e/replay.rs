@@ -185,17 +185,11 @@ async fn connects(snak: &mut Snak) -> bool {
 }
 
 fn offer_facts(offer: &str) -> OfferFacts {
-    let parsed = sdp::parse_sdp_offer(offer).ok();
+    let keys = sdp::offered_keys(offer, "audio");
     OfferFacts {
-        parses: parsed.is_some(),
-        sdes: parsed
-            .as_ref()
-            .is_some_and(|info| sdp::select_crypto(&info.crypto_lines).is_some()),
-        dtls: parsed.is_some_and(|info| {
-            info.fingerprint
-                .as_deref()
-                .is_some_and(|f| Fingerprint::parse(f).is_ok())
-        }),
+        parses: sdp::parse_sdp_offer(offer).is_ok(),
+        sdes: keys.as_ref().is_some_and(|k| k.crypto.is_some()),
+        dtls: keys.is_some_and(|k| k.fingerprint.is_some()),
     }
 }
 

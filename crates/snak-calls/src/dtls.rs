@@ -123,6 +123,9 @@ pub enum Setup {
 }
 
 impl Setup {
+    /// What an SDP without `a=setup` means (RFC 4145), offer or answer.
+    pub const WHEN_MISSING: Self = Self::Active;
+
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             "actpass" => Some(Self::Actpass),
@@ -151,12 +154,13 @@ pub enum DtlsRole {
 }
 
 impl DtlsRole {
-    /// The role an answer takes for an offer's `setup`. An offer that
-    /// leaves it open (`actpass`) gets `current`, so a renegotiation keeps
-    /// the association running, or the client role, which starts media
-    /// without waiting on the far end. `None` for `holdconn`.
-    pub fn answering(offered: Setup, current: Option<DtlsRole>) -> Option<Self> {
-        match offered {
+    /// The role an answer takes for an offer's `setup`, missing meaning
+    /// [`Setup::WHEN_MISSING`]. An offer that leaves it open (`actpass`)
+    /// gets `current`, so a renegotiation keeps the association running,
+    /// or the client role, which starts media without waiting on the far
+    /// end. `None` for `holdconn`.
+    pub fn answering(offered: Option<Setup>, current: Option<DtlsRole>) -> Option<Self> {
+        match offered.unwrap_or(Setup::WHEN_MISSING) {
             Setup::Actpass => Some(current.unwrap_or(Self::Client)),
             Setup::Active => Some(Self::Server),
             Setup::Passive => Some(Self::Client),
@@ -164,10 +168,11 @@ impl DtlsRole {
         }
     }
 
-    /// The offerer's role once the answer's `setup` is in. An answer may
-    /// not say `actpass`, so that gives `None`.
-    pub fn from_answer(answered: Setup) -> Option<Self> {
-        match answered {
+    /// The offerer's role once the answer's `setup` is in, missing meaning
+    /// [`Setup::WHEN_MISSING`]. An answer may not say `actpass`, so that
+    /// gives `None`.
+    pub fn from_answer(answered: Option<Setup>) -> Option<Self> {
+        match answered.unwrap_or(Setup::WHEN_MISSING) {
             Setup::Active => Some(Self::Server),
             Setup::Passive => Some(Self::Client),
             Setup::Actpass | Setup::Holdconn => None,
@@ -190,17 +195,6 @@ pub struct DtlsParams {
     /// From the far end's `a=fingerprint`; its certificate must match.
     pub remote_fingerprint: Fingerprint,
     pub role: DtlsRole,
-}
-
-impl DtlsParams {
-    /// Whether `other` can go on with the association these params made:
-    /// same certificates on both sides and same roles. Anything else needs
-    /// a new handshake.
-    pub fn same_association(&self, other: &DtlsParams) -> bool {
-        Arc::ptr_eq(&self.identity, &other.identity)
-            && self.remote_fingerprint == other.remote_fingerprint
-            && self.role == other.role
-    }
 }
 
 /// The SRTP keys a finished handshake gave.
@@ -249,8 +243,61 @@ pub(crate) struct Progress {
     pub(crate) keys: Option<ExportedKeys>,
 }
 
-/// One DTLS association on one media path. Every error it returns is
-/// fatal for the association.
+const RECORD_HEADER_LEN: usize = 13;
+const HANDSHAKE_HEADER_LEN: usize = 12;
+const CONTENT_HANDSHAKE: u8 = 22;
+const CLIENT_HELLO: u8 = 1;
+const RANDOM_LEN: usize = 32;
+/// Where a ClientHello's random starts: record header, handshake header,
+/// then the two-byte client version.
+const CLIENT_RANDOM_AT: usize = RECORD_HEADER_LEN + HANDSHAKE_HEADER_LEN + 2;
+
+/// The client random of a datagram that opens with an unencrypted
+/// ClientHello (epoch 0, first fragment), so a server can tell a client
+/// that started over from one that sent its hello again.
+pub(crate) fn client_hello_random(datagram: &[u8]) -> Option<[u8; RANDOM_LEN]> {
+    let epoch_zero = datagram.get(3..5)? == [0, 0];
+    let first_fragment = datagram.get(19..22)? == [0, 0, 0];
+    let hello = datagram.first() == Some(&CONTENT_HANDSHAKE)
+        && datagram.get(RECORD_HEADER_LEN) == Some(&CLIENT_HELLO);
+    if !(epoch_zero && first_fragment && hello) {
+        return None;
+    }
+    datagram
+        .get(CLIENT_RANDOM_AT..CLIENT_RANDOM_AT + RANDOM_LEN)?
+        .try_into()
+        .ok()
+}
+
+/// Why an [`Association`] ended. Every failure is fatal for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The far end isn't who its SDP said: its certificate doesn't match
+    /// the fingerprint, or the keys came unchecked or for another profile.
+    Verification(String),
+    /// The handshake itself broke. One unauthenticated record, such as a
+    /// plaintext alert from the far end's address, is enough, so this is
+    /// worth one more try.
+    Protocol(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Verification(reason) | Self::Protocol(reason) => f.write_str(reason),
+        }
+    }
+}
+
+fn protocol(error: impl fmt::Display) -> Failure {
+    Failure::Protocol(format!("DTLS failed: {error}"))
+}
+
+fn verification(reason: impl Into<String>) -> Failure {
+    Failure::Verification(reason.into())
+}
+
+/// One DTLS association on one media path.
 pub(crate) struct Association {
     dtls: Dtls,
     role: DtlsRole,
@@ -282,29 +329,29 @@ impl Association {
     }
 
     /// Starts the handshake: a client's first flight goes out.
-    pub(crate) fn start(&mut self, now: Instant) -> Result<Progress> {
-        self.dtls
-            .handle_timeout(now)
-            .map_err(|e| anyhow!("DTLS failed: {e}"))?;
+    pub(crate) fn start(&mut self, now: Instant) -> Result<Progress, Failure> {
+        self.dtls.handle_timeout(now).map_err(protocol)?;
         self.drain()
     }
 
-    pub(crate) fn handle_packet(&mut self, packet: &[u8], now: Instant) -> Result<Progress> {
+    pub(crate) fn handle_packet(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<Progress, Failure> {
         self.dtls
             .handle_timeout(now)
             .and_then(|()| self.dtls.handle_packet(packet))
-            .map_err(|e| anyhow!("DTLS failed: {e}"))?;
+            .map_err(protocol)?;
         self.drain()
     }
 
-    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<Progress> {
-        self.dtls
-            .handle_timeout(now)
-            .map_err(|e| anyhow!("DTLS failed: {e}"))?;
+    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<Progress, Failure> {
+        self.dtls.handle_timeout(now).map_err(protocol)?;
         self.drain()
     }
 
-    fn drain(&mut self) -> Result<Progress> {
+    fn drain(&mut self) -> Result<Progress, Failure> {
         let mut progress = Progress::default();
         let mut buf = vec![0u8; POLL_BUFFER_LEN];
         loop {
@@ -316,26 +363,42 @@ impl Association {
                     return Ok(progress);
                 }
                 Output::PeerCert(der) => {
-                    if Fingerprint::of_certificate(der)? != self.expected {
-                        bail!("the far end's DTLS certificate doesn't match its fingerprint");
+                    let presented = Fingerprint::of_certificate(der)
+                        .map_err(|e| verification(e.to_string()))?;
+                    if presented != self.expected {
+                        return Err(verification(
+                            "the far end's DTLS certificate doesn't match its fingerprint",
+                        ));
                     }
                     self.peer_checked = true;
                 }
                 Output::KeyingMaterial(material, profile) => {
                     if !self.peer_checked {
-                        bail!("DTLS gave keys before the far end's certificate was checked");
+                        return Err(verification(
+                            "DTLS gave keys before the far end's certificate was checked",
+                        ));
                     }
                     if profile != SrtpProfile::AES128_CM_SHA1_80 {
-                        bail!("DTLS agreed on an SRTP profile Snak doesn't speak");
+                        return Err(verification(
+                            "DTLS agreed on an SRTP profile Snak doesn't speak",
+                        ));
                     }
-                    progress.keys = Some(split_keying_material(&material, self.role)?);
+                    progress.keys = Some(
+                        split_keying_material(&material, self.role)
+                            .map_err(|e| verification(e.to_string()))?,
+                    );
                 }
-                Output::CloseNotify => bail!("the far end closed DTLS"),
+                Output::CloseNotify => return Err(protocol("the far end closed DTLS")),
                 _ => {}
             }
         }
     }
 }
+
+/// A DTLS 1.2 plaintext fatal alert (handshake failure) in epoch 0, as
+/// anyone who can send from the far end's address could forge one.
+#[cfg(test)]
+pub(crate) const FORGED_ALERT: [u8; 15] = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 40];
 
 #[cfg(test)]
 mod tests {
@@ -352,7 +415,10 @@ mod tests {
 
     /// Runs two associations against each other in memory until both have
     /// keys or one fails.
-    fn handshake(a: &mut Association, b: &mut Association) -> Result<(ExportedKeys, ExportedKeys)> {
+    fn handshake(
+        a: &mut Association,
+        b: &mut Association,
+    ) -> Result<(ExportedKeys, ExportedKeys), Failure> {
         let mut now = Instant::now();
         let mut to_b = a.start(now)?.send;
         let mut to_a = b.start(now)?.send;
@@ -373,7 +439,7 @@ mod tests {
                 return Ok((a.clone(), b.clone()));
             }
         }
-        bail!("the handshake never finished")
+        Err(Failure::Protocol("the handshake never finished".into()))
     }
 
     fn identity() -> Arc<DtlsIdentity> {
@@ -404,8 +470,49 @@ mod tests {
         let now = Instant::now();
         let mut a = Association::new(&params(&one, &stranger, DtlsRole::Client), now).expect("a");
         let mut b = Association::new(&params(&two, &one, DtlsRole::Server), now).expect("b");
-        let error = handshake(&mut a, &mut b).expect_err("mismatch").to_string();
-        assert!(error.contains("fingerprint"), "{error}");
+        let error = handshake(&mut a, &mut b).expect_err("mismatch");
+        assert!(matches!(&error, Failure::Verification(_)), "{error}");
+        assert!(error.to_string().contains("fingerprint"), "{error}");
+    }
+
+    #[test]
+    fn a_client_hello_is_told_apart_by_its_random() {
+        let (one, two) = (identity(), identity());
+        let now = Instant::now();
+        let hello = |identity: &Arc<DtlsIdentity>| {
+            let mut client =
+                Association::new(&params(identity, &two, DtlsRole::Client), now).expect("client");
+            client.start(now).expect("starts").send.remove(0)
+        };
+        let (first, again) = (hello(&one), hello(&one));
+        let random = client_hello_random(&first).expect("a ClientHello");
+        assert_ne!(Some(random), client_hello_random(&again));
+        assert_eq!(client_hello_random(&FORGED_ALERT), None);
+        assert_eq!(client_hello_random(&first[..20]), None);
+    }
+
+    #[test]
+    fn one_forged_alert_mid_handshake_breaks_an_association() {
+        let (one, two) = (identity(), identity());
+        let now = Instant::now();
+        let mut a = Association::new(&params(&one, &two, DtlsRole::Client), now).expect("a");
+        let mut b = Association::new(&params(&two, &one, DtlsRole::Server), now).expect("b");
+        let hello = a.start(now).expect("a starts").send;
+        let mut reply = Vec::new();
+        for record in hello {
+            reply.extend(b.handle_packet(&record, now).expect("b reads").send);
+        }
+        let mut broke = None;
+        for record in reply.iter().map(Vec::as_slice).chain([&FORGED_ALERT[..]]) {
+            if let Err(failure) = a.handle_packet(record, now) {
+                broke = Some(failure);
+                break;
+            }
+        }
+        assert!(
+            matches!(broke, Some(Failure::Protocol(_))),
+            "a forged alert is fatal to the association, so the session retries: {broke:?}"
+        );
     }
 
     #[test]
@@ -430,20 +537,21 @@ mod tests {
     #[test]
     fn the_answer_role_follows_the_offered_setup_and_keeps_a_running_one() {
         use DtlsRole::{Client, Server};
-        assert_eq!(DtlsRole::answering(Setup::Actpass, None), Some(Client));
+        let answering = DtlsRole::answering;
+        assert_eq!(answering(Some(Setup::Actpass), None), Some(Client));
+        assert_eq!(answering(Some(Setup::Actpass), Some(Server)), Some(Server));
+        assert_eq!(answering(Some(Setup::Active), Some(Client)), Some(Server));
+        assert_eq!(answering(Some(Setup::Passive), None), Some(Client));
+        assert_eq!(answering(Some(Setup::Holdconn), None), None);
         assert_eq!(
-            DtlsRole::answering(Setup::Actpass, Some(Server)),
-            Some(Server)
+            answering(None, None),
+            Some(Server),
+            "an offer without a=setup is active (RFC 4145)"
         );
-        assert_eq!(
-            DtlsRole::answering(Setup::Active, Some(Client)),
-            Some(Server)
-        );
-        assert_eq!(DtlsRole::answering(Setup::Passive, None), Some(Client));
-        assert_eq!(DtlsRole::answering(Setup::Holdconn, None), None);
-        assert_eq!(DtlsRole::from_answer(Setup::Active), Some(Server));
-        assert_eq!(DtlsRole::from_answer(Setup::Passive), Some(Client));
-        assert_eq!(DtlsRole::from_answer(Setup::Actpass), None);
+        assert_eq!(DtlsRole::from_answer(Some(Setup::Active)), Some(Server));
+        assert_eq!(DtlsRole::from_answer(Some(Setup::Passive)), Some(Client));
+        assert_eq!(DtlsRole::from_answer(Some(Setup::Actpass)), None);
+        assert_eq!(DtlsRole::from_answer(None), Some(Server));
         assert_eq!(Client.setup(), Setup::Active);
         assert_eq!(Server.setup(), Setup::Passive);
     }

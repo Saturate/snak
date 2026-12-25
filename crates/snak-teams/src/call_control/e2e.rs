@@ -1285,3 +1285,120 @@ async fn a_dtls_only_video_call_takes_the_callers_video_and_sends_the_camera() {
     snak.ended(&call.id).await;
     call.far.media.stop().await;
 }
+
+async fn ends_within(snak: &mut Snak, id: &CallId, wait: Duration) {
+    let event = tokio::time::timeout(wait, snak.events.recv())
+        .await
+        .expect("an event in time")
+        .expect("events open");
+    assert!(
+        matches!(event, Event::CallEnded(ref call) if call == id),
+        "expected the call to end, got {event:?}"
+    );
+}
+
+/// `offer` with an SDES key added to its audio m-line.
+fn with_sdes_on_audio(offer: &str) -> String {
+    let crypto = snak_calls::sdp::generate_crypto_line();
+    let mut out = String::new();
+    for line in offer.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+        if line.starts_with("m=audio") {
+            out.push_str(&crypto);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_call_re_offered_both_keys_keeps_answering_with_dtls() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m1").await;
+    hear_each_other(&snak, &call.far).await;
+
+    snak.signal(
+        &call.renegotiation,
+        negotiation(
+            &with_sdes_on_audio(&call.far_offer),
+            "/cc/v1/negotiations/2/answer",
+        ),
+    )
+    .await;
+    let again = teams.wait_for("/cc/v1/negotiations/2/answer").await;
+    assert_eq!(
+        again.sdp("/mediaAnswer/mediaContent/blob"),
+        call.answer,
+        "the running DTLS stream stays on DTLS"
+    );
+    hear_each_other(&snak, &call.far).await;
+    assert!(snak.has_call());
+
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    call.far.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_call_re_offered_dtls_only_ends_instead_of_going_mute() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::new(false).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m2").await;
+    hear_each_other(&snak, &call.far).await;
+
+    let mut dtls = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&dtls.offer(), "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
+    assert!(!snak.has_call());
+    assert!(
+        teams.find("/cc/v1/negotiations/2/answer").is_none(),
+        "no answer promised keys Snak can't use"
+    );
+    call.far.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_quick_renegotiations_whose_second_certificate_is_wrong_end_the_call() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m3").await;
+    hear_each_other(&snak, &call.far).await;
+    call.far.media.stop().await;
+
+    let mut moved = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let impostor = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let first = moved.offer();
+    let second = first.replace(
+        &moved.identity().fingerprint().sdp_value(),
+        &impostor.identity().fingerprint().sdp_value(),
+    );
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&first, "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&second, "/cc/v1/negotiations/3/answer"),
+    )
+    .await;
+    let answered = teams.wait_for("/cc/v1/negotiations/3/answer").await;
+    let moved_call = moved
+        .connect(&answered.sdp("/mediaAnswer/mediaContent/blob"), true)
+        .await;
+    ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
+    assert!(!snak.has_call());
+    moved_call.media.stop().await;
+}

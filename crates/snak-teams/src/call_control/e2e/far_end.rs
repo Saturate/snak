@@ -362,7 +362,7 @@ impl FarEnd {
             Keys::Sdes => remote_sdp.to_string(),
             Keys::DtlsOnly => without_sdes(remote_sdp),
         };
-        let remote = RemoteMedia::from_sdp(remote_sdp, self.snaks_side())
+        let remote = RemoteMedia::from_sdp(remote_sdp, self.snaks_side(), None)
             .expect("Snak's SDP has usable audio");
         let agent = IceAgent::new(self.audio.ice.clone(), remote.ice.clone(), controlling)
             .expect("ICE agent");
@@ -402,7 +402,7 @@ impl FarEnd {
         picture: LatestPicture,
     ) -> Option<VideoConfig> {
         let local = self.video.as_ref()?;
-        let remote = RemoteVideo::from_sdp(remote_sdp, self.snaks_side())?;
+        let remote = RemoteVideo::from_sdp(remote_sdp, self.snaks_side(), None)?;
         let agent =
             IceAgent::new(local.ice.clone(), remote.ice.clone(), controlling).expect("ICE agent");
         let path = agent

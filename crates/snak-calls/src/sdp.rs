@@ -4,8 +4,9 @@
 //! Minimal SDP answer generator for audio-only calls.
 //!
 //! Parses enough of the incoming SDP offer to extract ICE credentials and
-//! keys (SDES `a=crypto`, or a DTLS `a=fingerprint` and `a=setup`), then
-//! generates a minimal SDP answer with PCMU codec.
+//! SDES keys, then generates a minimal SDP answer with PCMU codec. Which
+//! keys an m-line offers (SDES, or a DTLS `a=fingerprint` and `a=setup`)
+//! is read once, by [`offered_keys`], for the answer and for media alike.
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -24,10 +25,6 @@ pub struct SdpOfferInfo {
     /// First candidate address and port from the offer.
     pub candidate_ip: String,
     pub candidate_port: u16,
-    /// The audio's DTLS `a=fingerprint` value, or the session's.
-    pub fingerprint: Option<String>,
-    /// The audio's DTLS `a=setup`, or the session's.
-    pub setup: Option<Setup>,
     /// Video section info (if present in the offer).
     pub video: Option<SdpVideoInfo>,
 }
@@ -42,10 +39,6 @@ pub struct SdpVideoInfo {
     pub crypto_lines: Vec<String>,
     pub candidate_ip: String,
     pub candidate_port: u16,
-    /// The video's DTLS `a=fingerprint` value, or the session's.
-    pub fingerprint: Option<String>,
-    /// The video's DTLS `a=setup`, or the session's.
-    pub setup: Option<Setup>,
     /// The first H.264 format in the m-line's order, if any.
     pub h264: Option<super::video::H264Format>,
 }
@@ -85,8 +78,6 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
     let mut vid_port: u16 = 0;
     let mut vid_rtpmaps: Vec<(u8, String)> = Vec::new();
     let mut has_video = false;
-    let mut fingerprints: [Option<String>; 3] = Default::default();
-    let mut setups: [Option<Setup>; 3] = Default::default();
 
     #[derive(PartialEq)]
     enum Section {
@@ -149,21 +140,6 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
             vid_rtpmaps.push((pt, name.trim().to_string()));
         }
 
-        let slot = match section {
-            Section::Session => Some(0),
-            Section::Audio => Some(1),
-            Section::Video => Some(2),
-            Section::Other => None,
-        };
-        if let Some(slot) = slot {
-            if let Some(value) = line.strip_prefix("a=fingerprint:") {
-                fingerprints[slot].get_or_insert_with(|| value.trim().to_string());
-            }
-            if let Some(value) = line.strip_prefix("a=setup:") {
-                setups[slot] = setups[slot].or(Setup::parse(value));
-            }
-        }
-
         // Crypto lines
         if line.starts_with("a=crypto:") || line.starts_with("a=cryptoscale:") {
             if crypto_line.is_empty() {
@@ -200,8 +176,6 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
     if ice_ufrag.is_empty() {
         anyhow::bail!("Could not extract ice-ufrag from SDP offer");
     }
-    let [session_fingerprint, audio_fingerprint, video_fingerprint] = fingerprints;
-    let [session_setup, audio_setup, video_setup] = setups;
 
     let video = if has_video {
         Some(SdpVideoInfo {
@@ -231,8 +205,6 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
             } else {
                 vid_candidate_port
             },
-            fingerprint: video_fingerprint.or_else(|| session_fingerprint.clone()),
-            setup: video_setup.or(session_setup),
             h264: pick_h264(&vid_formats, &vid_rtpmaps),
         })
     } else {
@@ -246,8 +218,6 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
         crypto_lines,
         candidate_ip,
         candidate_port,
-        fingerprint: audio_fingerprint.or(session_fingerprint),
-        setup: audio_setup.or(session_setup),
         video,
     })
 }
@@ -917,8 +887,61 @@ struct OfferedMedia {
     rtpmaps: Vec<(u8, String)>,
     crypto: Vec<String>,
     direction: Option<&'static str>,
-    fingerprint: Option<String>,
+    /// The m-line's `a=fingerprint` values, or the session's.
+    fingerprints: Vec<String>,
+    /// The m-line's first `a=setup`, or the session's.
     setup: Option<Setup>,
+}
+
+/// What one m-line offers for keys.
+#[derive(Debug, Clone, Default)]
+pub struct OfferedKeys {
+    /// The SDES line [`select_crypto`] picks.
+    pub crypto: Option<String>,
+    /// The first listed fingerprint Snak can check (SHA-256).
+    pub fingerprint: Option<Fingerprint>,
+    /// Some fingerprint is listed, checkable or not.
+    pub lists_fingerprint: bool,
+    /// `None` when the SDP leaves it out; see [`Setup::WHEN_MISSING`].
+    pub setup: Option<Setup>,
+}
+
+impl OfferedMedia {
+    fn keys(&self) -> OfferedKeys {
+        OfferedKeys {
+            crypto: select_crypto(&self.crypto).map(str::to_string),
+            fingerprint: self
+                .fingerprints
+                .iter()
+                .find_map(|value| Fingerprint::parse(value).ok()),
+            lists_fingerprint: !self.fingerprints.is_empty(),
+            setup: self.setup,
+        }
+    }
+
+    fn is_live_audio(&self) -> bool {
+        self.kind == "audio" && self.port != 0 && self.formats.iter().any(|f| f == "0")
+    }
+
+    fn live_h264(&self) -> Option<super::video::H264Format> {
+        let formats: Vec<u8> = self.formats.iter().filter_map(|f| f.parse().ok()).collect();
+        (self.kind == "video" && self.port != 0)
+            .then(|| pick_h264(&formats, &self.rtpmaps))
+            .flatten()
+    }
+}
+
+/// The keys offered on the m-line an answer takes for `kind`: the first
+/// live audio m-line with PCMU, or the first live video m-line with H.264.
+pub fn offered_keys(sdp: &str, kind: &str) -> Option<OfferedKeys> {
+    offered_media(sdp)
+        .iter()
+        .find(|s| match kind {
+            "audio" => s.is_live_audio(),
+            "video" => s.live_h264().is_some(),
+            _ => false,
+        })
+        .map(OfferedMedia::keys)
 }
 
 const DIRECTIONS: [&str; 4] = ["sendrecv", "sendonly", "recvonly", "inactive"];
@@ -926,7 +949,7 @@ const CRYPTO_SUITE: &str = "AES_CM_128_HMAC_SHA1_80";
 
 fn offered_media(offer: &str) -> Vec<OfferedMedia> {
     let mut sections: Vec<OfferedMedia> = Vec::new();
-    let mut session_fingerprint = None;
+    let mut session_fingerprints = Vec::new();
     let mut session_setup = None;
     for line in offer.lines().map(str::trim) {
         if let Some(m) = line.strip_prefix("m=") {
@@ -943,23 +966,23 @@ fn offered_media(offer: &str) -> Vec<OfferedMedia> {
                 rtpmaps: Vec::new(),
                 crypto: Vec::new(),
                 direction: None,
-                fingerprint: session_fingerprint.clone(),
-                setup: session_setup,
+                fingerprints: Vec::new(),
+                setup: None,
             });
             continue;
         }
         let Some(section) = sections.last_mut() else {
             if let Some(value) = line.strip_prefix("a=fingerprint:") {
-                session_fingerprint = Some(value.trim().to_string());
+                session_fingerprints.push(value.trim().to_string());
             } else if let Some(value) = line.strip_prefix("a=setup:") {
-                session_setup = Setup::parse(value);
+                session_setup = session_setup.or(Setup::parse(value));
             }
             continue;
         };
         if let Some(value) = line.strip_prefix("a=fingerprint:") {
-            section.fingerprint = Some(value.trim().to_string());
+            section.fingerprints.push(value.trim().to_string());
         } else if let Some(value) = line.strip_prefix("a=setup:") {
-            section.setup = Setup::parse(value);
+            section.setup = section.setup.or(Setup::parse(value));
         } else if let Some(mid) = line.strip_prefix("a=mid:") {
             section.mid = Some(mid.trim().to_string());
         } else if line.starts_with("a=crypto:") {
@@ -975,6 +998,12 @@ fn offered_media(offer: &str) -> Vec<OfferedMedia> {
         {
             section.rtpmaps.push((pt, name.trim().to_string()));
         }
+    }
+    for section in &mut sections {
+        if section.fingerprints.is_empty() {
+            section.fingerprints.clone_from(&session_fingerprints);
+        }
+        section.setup = section.setup.or(session_setup);
     }
     sections
 }
@@ -1041,40 +1070,31 @@ pub fn accepts_video(answer: &str) -> bool {
 
 /// How to key an answer to `section` from `media`: SDES when both sides
 /// have a usable key, since it needs no handshake, else DTLS when the
-/// offer's fingerprint is one Snak can check.
+/// offer's fingerprint is one Snak can check. A `media` that carries one
+/// kind only (a running stream keeps its kind) answers with that or not
+/// at all.
 fn answer_keying(section: &OfferedMedia, media: &LocalMedia) -> Result<AnswerKeying, &'static str> {
-    if let (Some(ours), Some(offered)) = (media.crypto_line, select_crypto(&section.crypto)) {
-        return answer_crypto(ours, offered)
+    let offered = section.keys();
+    if let (Some(ours), Some(theirs)) = (media.crypto_line, offered.crypto.as_deref()) {
+        return answer_crypto(ours, theirs)
             .map(AnswerKeying::Sdes)
             .map_err(|_| "our SDES line is malformed");
     }
     let Some(dtls) = media.dtls else {
         return Err("no usable SDES key (DTLS only?)");
     };
-    let Some(fingerprint) = section.fingerprint.as_deref() else {
-        return Err("neither a usable SDES key nor a DTLS fingerprint");
+    let Some(_) = offered.fingerprint else {
+        return Err(if offered.lists_fingerprint {
+            "a DTLS fingerprint Snak can't check"
+        } else if media.crypto_line.is_some() {
+            "neither a usable SDES key nor a DTLS fingerprint"
+        } else {
+            "no DTLS fingerprint (SDES only?)"
+        });
     };
-    if Fingerprint::parse(fingerprint).is_err() {
-        return Err("a DTLS fingerprint Snak can't check");
-    }
-    DtlsRole::answering(section.setup.unwrap_or(Setup::Actpass), dtls.role)
+    DtlsRole::answering(offered.setup, dtls.role)
         .map(AnswerKeying::Dtls)
         .ok_or("a DTLS setup that holds the connection")
-}
-
-/// The far end's DTLS side of one m-line of an offer we answer, and the
-/// role our answer took, as [`generate_sdp_answer_to`] decides it.
-pub fn answered_dtls(
-    offer: &str,
-    kind: &str,
-    current: Option<DtlsRole>,
-) -> Option<(Fingerprint, DtlsRole)> {
-    let section = offered_media(offer)
-        .into_iter()
-        .find(|s| s.kind == kind && s.port != 0)?;
-    let fingerprint = Fingerprint::parse(section.fingerprint.as_deref()?).ok()?;
-    let role = DtlsRole::answering(section.setup.unwrap_or(Setup::Actpass), current)?;
-    Some((fingerprint, role))
 }
 
 /// The protocol an accepted m-line answers with: the offered one when it
@@ -1189,14 +1209,7 @@ pub fn generate_sdp_answer_to(offer: &str, p: &AnswerParams) -> Result<String> {
             refuse(&mut sdp, section);
             continue;
         }
-        let formats: Vec<u8> = section
-            .formats
-            .iter()
-            .filter_map(|f| f.parse().ok())
-            .collect();
-        let h264 = (section.kind == "video" && !video_done && section.port != 0)
-            .then(|| pick_h264(&formats, &section.rtpmaps))
-            .flatten();
+        let h264 = section.live_h264().filter(|_| !video_done);
         let keying = p
             .video
             .as_ref()
@@ -1301,8 +1314,6 @@ a=rtpmap:8 PCMA/8000\r\n";
             crypto_lines: vec!["a=crypto:2 AES_CM_128_HMAC_SHA1_80 inline:key|2^31".into()],
             candidate_ip: "10.0.0.1".into(),
             candidate_port: 21730,
-            fingerprint: None,
-            setup: None,
             video: None,
         };
         let answer = generate_sdp_answer("192.168.1.100", &offer);
@@ -1723,12 +1734,9 @@ m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n"
         assert_eq!(answer.matches(&ours).count(), 2, "audio and video");
         assert_eq!(answer.matches("a=setup:active\r\n").count(), 2);
         assert!(!answer.contains("a=crypto"));
-        let info = parse_sdp_offer(&answer).expect("parses back");
-        assert_eq!(info.setup, Some(Setup::Active));
-        assert_eq!(
-            answered_dtls(&dtls_web_offer("passive"), "audio", None),
-            Some((their_fingerprint(), DtlsRole::Client))
-        );
+        let back = offered_keys(&answer, "audio").expect("audio");
+        assert_eq!(back.setup, Some(Setup::Active));
+        assert!(back.crypto.is_none() && back.fingerprint.is_some());
 
         let answer = dtls_answer(&dtls_web_offer("active"), None, None).expect("answer");
         assert!(answer.contains("a=setup:passive\r\n"));
@@ -1794,18 +1802,62 @@ m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n"
              m=video 2 RTP/SAVP 96\r\na=rtpmap:96 H264/90000\r\n",
             dtls_lines(&their_fingerprint(), "actpass")
         );
-        let info = parse_sdp_offer(&offer).expect("parses");
-        assert_eq!(info.setup, Some(Setup::Passive));
-        assert_eq!(
-            info.fingerprint
-                .as_deref()
-                .map(Fingerprint::parse)
-                .and_then(Result::ok),
-            Some(their_fingerprint())
-        );
-        let video = info.video.expect("video");
+        let audio = offered_keys(&offer, "audio").expect("audio");
+        assert_eq!(audio.setup, Some(Setup::Passive));
+        assert_eq!(audio.fingerprint, Some(their_fingerprint()));
+        let video = offered_keys(&offer, "video").expect("video");
         assert_eq!(video.setup, Some(Setup::Actpass));
-        assert!(video.fingerprint.is_some());
+        assert_eq!(video.fingerprint, Some(their_fingerprint()));
+    }
+
+    #[test]
+    fn of_several_fingerprints_the_first_sha256_counts_for_the_answer_and_for_media() {
+        let first = their_fingerprint();
+        let second =
+            Fingerprint::parse(&format!("sha-256 {}", ["EF"; 32].join(":"))).expect("parses");
+        let lines = format!(
+            "a=fingerprint:sha-1 AA:BB:CC\r\na=fingerprint:{}\r\na=fingerprint:{}\r\n\
+             a=setup:passive\r\n",
+            first.sdp_value(),
+            second.sdp_value()
+        );
+        let offer = web_offer(&lines);
+        assert_eq!(
+            offered_keys(&offer, "audio").and_then(|k| k.fingerprint),
+            Some(first)
+        );
+        assert!(dtls_answer(&offer, None, None).is_ok());
+    }
+
+    #[test]
+    fn a_running_stream_answers_only_in_its_own_kind_of_keys() {
+        let crypto = generate_crypto_line();
+        let both = format!(
+            "{}{}",
+            sdes(3, KEY_A, ""),
+            dtls_lines(&their_fingerprint(), "passive")
+        );
+        let dtls_kept = dtls_answer(&web_offer(&both), Some(DtlsRole::Client), None)
+            .expect("a DTLS stream answers a both-keys offer with DTLS");
+        let audio = dtls_kept.split("m=video").next().unwrap_or_default();
+        assert!(audio.contains("a=setup:active") && !audio.contains("a=crypto"));
+        let sdes_only = generate_sdp_answer_to(
+            &dtls_web_offer("passive"),
+            &AnswerParams {
+                local_ip: "192.168.1.2",
+                audio: local(5000, &crypto),
+                video: None,
+            },
+        );
+        assert!(sdes_only.is_err(), "an SDES stream can't answer DTLS only");
+    }
+
+    #[test]
+    fn an_offer_without_setup_is_active_so_we_answer_passive() {
+        let fingerprint = format!("a=fingerprint:{}\r\n", their_fingerprint().sdp_value());
+        let answer = dtls_answer(&web_offer(&fingerprint), None, None).expect("answer");
+        let audio = answer.split("m=video").next().unwrap_or_default();
+        assert!(audio.contains("a=setup:passive\r\n"), "{audio}");
     }
 
     #[test]

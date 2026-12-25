@@ -568,16 +568,19 @@ impl Active {
     fn answer_to(&self, offer: &str) -> Result<String, String> {
         let fingerprint = self.dtls.fingerprint();
         let local_dtls = |running: Option<&RemoteSummary>| {
-            Some(sdp::LocalDtls {
+            (running.map(RemoteSummary::mode) != Some(KeyMode::Sdes)).then(|| sdp::LocalDtls {
                 fingerprint,
                 role: running.and_then(RemoteSummary::dtls_role),
             })
+        };
+        let local_sdes = |running: Option<&RemoteSummary>, line| {
+            (running.map(RemoteSummary::mode) != Some(KeyMode::Dtls)).then_some(line)
         };
         let video = self.video.as_ref().map(|v| sdp::LocalMedia {
             port: v.port,
             ufrag: &v.ice.ufrag,
             pwd: &v.ice.pwd,
-            crypto_line: Some(&v.crypto_line),
+            crypto_line: local_sdes(self.remote_video.as_ref(), v.crypto_line.as_str()),
             dtls: local_dtls(self.remote_video.as_ref()),
             candidates: &v.candidates,
             ssrc: Some(v.ssrc),
@@ -590,7 +593,7 @@ impl Active {
                     port: self.audio_port,
                     ufrag: &self.local_ice.ufrag,
                     pwd: &self.local_ice.pwd,
-                    crypto_line: Some(&self.audio_crypto),
+                    crypto_line: local_sdes(self.remote.as_ref(), self.audio_crypto.as_str()),
                     dtls: local_dtls(self.remote.as_ref()),
                     candidates: &self.audio_candidates,
                     ssrc: self.audio_ssrc,
@@ -2008,10 +2011,12 @@ impl CallControl {
         let mut active = lock(&self.active);
         let active = active.as_mut().filter(|a| &a.id == id)?;
         let current = active.remote.as_ref().and_then(RemoteSummary::dtls_role);
-        let Ok(newer) = RemoteMedia::from_sdp(offer, FarSdp::Offer { current }) else {
+        let running_mode = active.remote.as_ref().map(RemoteSummary::mode);
+        let side = FarSdp::Offer { current };
+        if RemoteMedia::from_sdp(offer, side, None).is_err() {
             tracing::debug!("call: renegotiation without usable audio");
             return None;
-        };
+        }
         if generation != active.generation {
             tracing::debug!("call: a newer offer came meanwhile; this one is skipped");
             return None;
@@ -2025,6 +2030,11 @@ impl CallControl {
             far,
             jobs: Vec::new(),
             handshakes: Vec::new(),
+            end: None,
+        };
+        let Ok(newer) = RemoteMedia::from_sdp(offer, side, running_mode) else {
+            restarts.end = Some(KEYS_SWITCHED);
+            return Some(restarts);
         };
         if let Some(running) = active.remote.as_mut() {
             let summary = RemoteSummary::of(&newer);
@@ -2049,7 +2059,14 @@ impl CallControl {
             has_video,
         ) {
             let current = running.dtls_role();
-            match RemoteVideo::from_sdp(offer, FarSdp::Offer { current }) {
+            let side = FarSdp::Offer { current };
+            let switched = RemoteVideo::from_sdp(offer, side, Some(running.mode())).is_none()
+                && RemoteVideo::from_sdp(offer, side, None).is_some();
+            if switched {
+                tracing::warn!(kind = KEYS_SWITCHED, "call: video goes dark; audio goes on");
+                restarts.far.drop_keys(Stream::Video).ok();
+            }
+            match RemoteVideo::from_sdp(offer, side, Some(running.mode())) {
                 Some(video) => {
                     let summary = RemoteSummary::new(&video.ice, &video.keys, &video.candidates);
                     let target = Target {
@@ -2086,6 +2103,16 @@ impl CallControl {
     ) {
         let control = self.clone();
         let call = id.clone();
+        if let Some(kind) = restarts.end {
+            tokio::spawn(async move {
+                tracing::warn!(
+                    kind,
+                    "call: the far end switched between SDES and DTLS keys; ending the call"
+                );
+                control.end_lost_call(client.as_ref(), &call).await;
+            });
+            return;
+        }
         let task = tokio::spawn(async move {
             for job in restarts.jobs {
                 let stream = job.stream;
@@ -2147,11 +2174,21 @@ impl CallControl {
                     Ok(Ok(())) => tracing::info!(?stream, "call: new DTLS handshake done"),
                     Ok(Err(error)) if stream == Stream::Audio => {
                         tracing::warn!(%error, "call: new DTLS handshake failed; ending the call");
-                        control.end_lost_call(client.as_ref(), &call).await;
+                        let ours = lock(&control.active)
+                            .as_mut()
+                            .filter(|a| a.id == call && a.generation == generation)
+                            .and_then(|a| a.restart.take());
+                        if ours.is_some() {
+                            control.end_lost_call(client.as_ref(), &call).await;
+                        }
                         return;
                     }
                     Ok(Err(error)) => {
-                        tracing::warn!(?stream, %error, "call: new DTLS handshake failed");
+                        tracing::warn!(
+                            ?stream,
+                            %error,
+                            "call: new DTLS handshake failed; the stream has no keys and goes dark"
+                        );
                     }
                     Err(_) => tracing::warn!(?stream, "call: new DTLS handshake still running"),
                 }
@@ -2254,7 +2291,7 @@ impl CallControl {
     /// calls the call connected once audio's keys are agreed, which for
     /// DTLS means its handshake is done.
     async fn connect(&self, id: &CallId, remote_sdp: &str, side: FarSdp) -> Result<(), String> {
-        let remote = RemoteMedia::from_sdp(remote_sdp, side)?;
+        let remote = RemoteMedia::from_sdp(remote_sdp, side, None)?;
         let (socket, local_ice, local_key, direction, dtls) = {
             let mut active = lock(&self.active);
             let active = active
@@ -2324,7 +2361,7 @@ impl CallControl {
             None => None,
         };
         let video_up = video.is_some();
-        let remote_video = RemoteVideo::from_sdp(remote_sdp, side)
+        let remote_video = RemoteVideo::from_sdp(remote_sdp, side, None)
             .filter(|_| video_up)
             .map(|v| RemoteSummary::new(&v.ice, &v.keys, &v.candidates));
         if open_speaker(&self.devices.speaker, &speaker, &echo, &self.chosen)
@@ -2784,6 +2821,13 @@ enum FarSdp {
     Answer,
 }
 
+/// How a stream's keys are agreed; a running stream keeps its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyMode {
+    Sdes,
+    Dtls,
+}
+
 /// The far end's keys for one stream, as its SDP gives them.
 #[derive(Debug, Clone)]
 enum RemoteKeys {
@@ -2796,25 +2840,27 @@ enum RemoteKeys {
 }
 
 impl RemoteKeys {
-    /// SDES when the SDP has a usable key, as our answers prefer it, else
-    /// DTLS when it has a fingerprint Snak can check and a role follows.
-    fn read(
-        crypto_lines: &[String],
-        fingerprint: Option<&str>,
-        setup: Option<Setup>,
-        side: FarSdp,
-    ) -> Option<Self> {
-        if let Some(key) =
-            sdp::select_crypto(crypto_lines).and_then(|line| srtp::parse_crypto_line(line).ok())
+    /// The keys `offered` gives in `mode`, or, with no mode, SDES when it
+    /// has a usable key, as our answers prefer it, else DTLS when it has a
+    /// fingerprint Snak can check and a role follows. The same reading
+    /// [`sdp::generate_sdp_answer_to`] makes, so media keys as the answer
+    /// said.
+    fn read(offered: &sdp::OfferedKeys, side: FarSdp, mode: Option<KeyMode>) -> Option<Self> {
+        if mode != Some(KeyMode::Dtls)
+            && let Some(key) = offered
+                .crypto
+                .as_deref()
+                .and_then(|line| srtp::parse_crypto_line(line).ok())
         {
             return Some(Self::Sdes(key));
         }
-        let fingerprint = Fingerprint::parse(fingerprint?).ok()?;
+        if mode == Some(KeyMode::Sdes) {
+            return None;
+        }
+        let fingerprint = offered.fingerprint.clone()?;
         let role = match side {
-            FarSdp::Offer { current } => {
-                DtlsRole::answering(setup.unwrap_or(Setup::Actpass), current)
-            }
-            FarSdp::Answer => DtlsRole::from_answer(setup.unwrap_or(Setup::Active)),
+            FarSdp::Offer { current } => DtlsRole::answering(offered.setup, current),
+            FarSdp::Answer => DtlsRole::from_answer(offered.setup),
         }?;
         Some(Self::Dtls { fingerprint, role })
     }
@@ -2871,6 +2917,13 @@ impl RemoteSummary {
 
     fn of(remote: &RemoteMedia) -> Self {
         Self::new(&remote.ice, &remote.keys, &remote.candidates)
+    }
+
+    fn mode(&self) -> KeyMode {
+        match self.key {
+            KeySummary::Sdes(_) => KeyMode::Sdes,
+            KeySummary::Dtls(..) => KeyMode::Dtls,
+        }
     }
 
     /// Our role in the stream's DTLS association, if it has one.
@@ -2971,13 +3024,19 @@ struct Restarts {
     jobs: Vec<RestartJob>,
     /// Streams running a new DTLS handshake, to watch until it settles.
     handshakes: Vec<Stream>,
+    /// Why the call can't follow this renegotiation and ends.
+    end: Option<&'static str>,
 }
 
 impl Restarts {
     fn is_empty(&self) -> bool {
-        self.jobs.is_empty() && self.handshakes.is_empty()
+        self.jobs.is_empty() && self.handshakes.is_empty() && self.end.is_none()
     }
 }
+
+/// A renegotiation asked a running stream to switch between SDES and DTLS
+/// keys. The media path keys one way for the whole call.
+const KEYS_SWITCHED: &str = "keys-switched";
 
 /// Does the part of what [`plan`] asks on `stream` that can't wait: new
 /// keys go in at once, as the far end may use them as soon as our answer
@@ -3069,15 +3128,12 @@ fn keep_alive_goes_on(result: &Result<(), CoreError>) -> bool {
 }
 
 impl RemoteMedia {
-    fn from_sdp(answer: &str, side: FarSdp) -> Result<Self, String> {
+    /// The far end's audio, keyed in `mode` when a running stream fixes it.
+    fn from_sdp(answer: &str, side: FarSdp, mode: Option<KeyMode>) -> Result<Self, String> {
         let info = sdp::parse_sdp_offer(answer).map_err(|e| format!("bad SDP: {e}"))?;
-        let keys = RemoteKeys::read(
-            &info.crypto_lines,
-            info.fingerprint.as_deref(),
-            info.setup,
-            side,
-        )
-        .ok_or("the far end's audio has neither a usable SDES key nor a DTLS fingerprint")?;
+        let keys = sdp::offered_keys(answer, "audio")
+            .and_then(|offered| RemoteKeys::read(&offered, side, mode))
+            .ok_or("the far end's audio has neither a usable SDES key nor a DTLS fingerprint")?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "audio");
         let candidates = if candidates.is_empty() {
             ice::parse_candidates_from_sdp(answer)
@@ -3139,18 +3195,13 @@ struct RemoteVideo {
 impl RemoteVideo {
     /// `None` when the SDP refuses video (port 0) or leaves out something
     /// it needs.
-    fn from_sdp(answer: &str, side: FarSdp) -> Option<Self> {
+    fn from_sdp(answer: &str, side: FarSdp, mode: Option<KeyMode>) -> Option<Self> {
         let info = sdp::parse_sdp_offer(answer).ok()?.video?;
         if info.port == 0 {
             return None;
         }
         let format = info.h264?;
-        let keys = RemoteKeys::read(
-            &info.crypto_lines,
-            info.fingerprint.as_deref(),
-            info.setup,
-            side,
-        )?;
+        let keys = RemoteKeys::read(&sdp::offered_keys(answer, "video")?, side, mode)?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "video");
         if candidates.is_empty() {
             return None;
@@ -3227,7 +3278,7 @@ async fn connect_video(
         ssrc,
         camera,
     } = local;
-    let Some(remote) = RemoteVideo::from_sdp(answer, side) else {
+    let Some(remote) = RemoteVideo::from_sdp(answer, side, None) else {
         tracing::debug!("call: answer has no usable video");
         return None;
     };
@@ -3375,7 +3426,7 @@ mod tests {
         let unusable = "v=0\r\nm=audio 5000 RTP/SAVP 0\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\n\
 a=fingerprint:sha-256 AA\r\na=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n";
         assert!(
-            RemoteMedia::from_sdp(unusable, FarSdp::Answer)
+            RemoteMedia::from_sdp(unusable, FarSdp::Answer, None)
                 .is_err_and(|e| e.contains("SDES") && e.contains("DTLS"))
         );
     }
@@ -3390,7 +3441,7 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n"
     }
 
     fn role_in(sdp: &str, side: FarSdp) -> Option<DtlsRole> {
-        match RemoteMedia::from_sdp(sdp, side).ok()?.keys {
+        match RemoteMedia::from_sdp(sdp, side, None).ok()?.keys {
             RemoteKeys::Dtls { role, .. } => Some(role),
             RemoteKeys::Sdes(_) => None,
         }
@@ -3437,7 +3488,7 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n"
 a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^31\r\n\
 a=candidate:1 1 UDP 2130706431 10.0.0.1 5000 typ host\r\n"
         );
-        let remote = RemoteMedia::from_sdp(&answer, FarSdp::Answer).expect("parses");
+        let remote = RemoteMedia::from_sdp(&answer, FarSdp::Answer, None).expect("parses");
         assert_eq!(remote.ice.ufrag, "remoteu");
         assert_eq!(remote.candidates.len(), 1);
         assert!(matches!(remote.keys, RemoteKeys::Sdes(ref key) if key.master_key == [7u8; 16]));
@@ -3460,7 +3511,8 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
 
     #[test]
     fn a_microsoft_svc_answer_gets_svc_wrapping_and_the_video_key() {
-        let remote = RemoteVideo::from_sdp(&av_answer("X-H264UC"), FarSdp::Answer).expect("video");
+        let remote =
+            RemoteVideo::from_sdp(&av_answer("X-H264UC"), FarSdp::Answer, None).expect("video");
         assert_eq!(remote.ice.ufrag, "vu");
         assert!(matches!(remote.keys, RemoteKeys::Sdes(ref key) if key.master_key == [9u8; 16]));
         assert_eq!(remote.format.payload_type, 122);
@@ -3470,13 +3522,14 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
 
     #[test]
     fn a_plain_h264_answer_is_sent_unwrapped() {
-        let remote = RemoteVideo::from_sdp(&av_answer("H264"), FarSdp::Answer).expect("video");
+        let remote =
+            RemoteVideo::from_sdp(&av_answer("H264"), FarSdp::Answer, None).expect("video");
         assert!(matches!(remote.wrapping(), Wrapping::Plain));
     }
 
     #[test]
     fn an_answer_without_h264_video_stays_audio_only() {
-        assert!(RemoteVideo::from_sdp(&av_answer("H263"), FarSdp::Answer).is_none());
+        assert!(RemoteVideo::from_sdp(&av_answer("H263"), FarSdp::Answer, None).is_none());
     }
 
     #[test]
@@ -3835,7 +3888,7 @@ m=x-data 3480 RTP/SAVP 127\r\n"
     }
 
     fn summary(offer: &str) -> RemoteSummary {
-        RemoteSummary::of(&RemoteMedia::from_sdp(offer, FarSdp::Answer).expect("media"))
+        RemoteSummary::of(&RemoteMedia::from_sdp(offer, FarSdp::Answer, None).expect("media"))
     }
 
     #[test]
@@ -3895,13 +3948,13 @@ m=x-data 3480 RTP/SAVP 127\r\n"
     fn an_ice_lite_far_end_is_noticed() {
         let offer = remote_offer("ru", "rp", 1, "10.0.0.1 3480");
         assert!(
-            !RemoteMedia::from_sdp(&offer, FarSdp::Answer)
+            !RemoteMedia::from_sdp(&offer, FarSdp::Answer, None)
                 .expect("media")
                 .ice_lite
         );
         let lite = offer.replacen("m=audio", "a=ice-lite\r\nm=audio", 1);
         assert!(
-            RemoteMedia::from_sdp(&lite, FarSdp::Answer)
+            RemoteMedia::from_sdp(&lite, FarSdp::Answer, None)
                 .expect("media")
                 .ice_lite
         );
@@ -4655,8 +4708,8 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         assert!(!offers_live_video(true, &av_offer(0)));
         assert!(!offers_live_video(false, &av_offer(5002)));
         assert!(!offers_live_video(true, &av_answer("H263")));
-        assert!(RemoteVideo::from_sdp(&av_offer(5002), FarSdp::Answer).is_some());
-        assert!(RemoteVideo::from_sdp(&av_offer(0), FarSdp::Answer).is_none());
+        assert!(RemoteVideo::from_sdp(&av_offer(5002), FarSdp::Answer, None).is_some());
+        assert!(RemoteVideo::from_sdp(&av_offer(0), FarSdp::Answer, None).is_none());
     }
 
     fn key_of(byte: u8) -> SrtpKeyingMaterial {

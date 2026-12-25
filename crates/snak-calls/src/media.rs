@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::dtls::{Association, DtlsParams, ExportedKeys};
+use crate::dtls::{Association, DtlsParams, ExportedKeys, Failure};
 use crate::ice::{self, IceAgent, IceCandidate};
 use crate::rtcp::{self, RtpRecvStats, RtpSendStats};
 use crate::rtp;
@@ -59,6 +59,12 @@ const TAP_CAPACITY: usize = 64;
 const DTLS_INBOX_CAPACITY: usize = 64;
 /// How long the DTLS driver sleeps when its handshake asks for no timer.
 const DTLS_IDLE: Duration = Duration::from_secs(3600);
+/// How long a DTLS client that starts over (after a failure, or for a
+/// renegotiation) waits, dropping what arrives, before its first flight:
+/// replies to the flight it gave up on would otherwise reach the new
+/// association, and a client takes only one cookie (HelloVerifyRequest),
+/// bound to the ClientHello it answered.
+const DTLS_RESTART_QUIET: Duration = Duration::from_millis(500);
 
 /// How a stream's SRTP keys are agreed.
 #[derive(Clone)]
@@ -91,7 +97,8 @@ pub enum Security {
     Handshaking,
     /// Keys are in use.
     Secured,
-    /// The handshake failed, for the reason given.
+    /// The handshake failed, for the reason given, and the stream has no
+    /// keys anymore, so nothing goes out or comes in on it.
     Failed(String),
 }
 
@@ -162,6 +169,9 @@ pub struct MediaStats {
     pub pli_sent: u64,
     /// PLI and FIR from the peer handed to the [`VideoSource`].
     pub keyframe_requests: u64,
+    /// DTLS associations started over after a protocol failure before
+    /// keys, as a forged record can cause.
+    pub dtls_retries: u64,
 }
 
 /// What a session needs once ICE has picked a path.
@@ -227,6 +237,11 @@ impl StreamKeys {
             srtp::rekey_remote(ctx, remote);
             Ok(())
         })
+    }
+
+    /// Drops the keys: nothing goes out or comes in until new ones arrive.
+    fn clear(&self) {
+        lock(&self.0).take();
     }
 
     /// Keys a finished handshake gave: the first set starts the context;
@@ -341,13 +356,60 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type TapSender = mpsc::Sender<(Vec<u8>, SocketAddr)>;
 
-/// What a path's DTLS driver is asked to do.
+/// What a path's DTLS driver is asked to do, besides reading records.
+enum DtlsControl {
+    /// Run association `generation` with these params, replacing any.
+    Start(u64, DtlsParams),
+    /// The path moved: send the running handshake's last flight again now
+    /// instead of waiting out the retransmit timer.
+    Resend,
+}
+
+/// Where association `generation` of a path is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DtlsState {
+    generation: u64,
+    security: Security,
+}
+
+/// A path's line to its DTLS driver.
 struct DtlsLink {
-    /// Records from the far end, from the receive loop.
-    records: mpsc::Sender<Vec<u8>>,
-    /// New associations a renegotiation asks for.
-    restarts: mpsc::UnboundedSender<DtlsParams>,
-    state: watch::Sender<Security>,
+    /// Records from the far end, stamped with the newest generation asked
+    /// for when they came, so the driver drops what came for an older one.
+    records: mpsc::Sender<(u64, Vec<u8>)>,
+    control: mpsc::UnboundedSender<DtlsControl>,
+    /// The newest generation asked for.
+    generation: Mutex<u64>,
+    state: watch::Sender<DtlsState>,
+}
+
+impl DtlsLink {
+    fn newest(&self) -> u64 {
+        *lock(&self.generation)
+    }
+
+    /// Asks for a new association. The state says it is handshaking
+    /// before the driver can hear of it, so nothing it reports is lost.
+    fn start(&self, params: DtlsParams) -> Result<()> {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
+        self.state.send_replace(DtlsState {
+            generation: *generation,
+            security: Security::Handshaking,
+        });
+        self.control
+            .send(DtlsControl::Start(*generation, params))
+            .map_err(|_| anyhow::anyhow!("the session has stopped"))
+    }
+
+    fn report(&self, generation: u64, security: Security) {
+        if generation == self.newest() {
+            self.state.send_replace(DtlsState {
+                generation,
+                security,
+            });
+        }
+    }
 }
 
 /// One socket's far end: where media goes, who answers the peer's checks,
@@ -389,37 +451,42 @@ impl Path {
     }
 
     /// A path for `keying`, with its DTLS driver started (into `tasks`)
-    /// when the keys come from a handshake. The driver keys `keys`.
+    /// when the keys come from a handshake. The driver keys `keys` and
+    /// counts into `shared`.
     fn start(
         socket: Arc<UdpSocket>,
         remote: SocketAddr,
         ice: Option<IceAgent>,
         keying: &Keying,
-        keys: Vec<Arc<StreamKeys>>,
+        (keys, shared): (Vec<Arc<StreamKeys>>, Arc<Shared>),
         tasks: &mut Vec<JoinHandle<()>>,
     ) -> Arc<Self> {
         let Keying::Dtls(params) = keying else {
             return Self::new(socket, remote, ice, None);
         };
         let (records, inbox) = mpsc::channel(DTLS_INBOX_CAPACITY);
-        let (restarts, restart_inbox) = mpsc::unbounded_channel();
-        restarts.send(params.clone()).ok();
-        let (state, _) = watch::channel(Security::Handshaking);
+        let (control, control_inbox) = mpsc::unbounded_channel();
+        control.send(DtlsControl::Start(0, params.clone())).ok();
+        let (state, _) = watch::channel(DtlsState {
+            generation: 0,
+            security: Security::Handshaking,
+        });
         let path = Self::new(
             socket,
             remote,
             ice,
             Some(DtlsLink {
                 records,
-                restarts,
+                control,
+                generation: Mutex::new(0),
                 state,
             }),
         );
         tasks.push(tokio::spawn(dtls_loop(
             path.clone(),
-            inbox,
-            restart_inbox,
+            (inbox, control_inbox),
             keys,
+            shared,
         )));
         path
     }
@@ -548,6 +615,9 @@ impl FarEnd {
         *lock(&path.remote) = found.remote_addr;
         *lock(&path.ice) = Some(Arc::new(agent));
         drop(restart);
+        if let Some(link) = &path.dtls {
+            link.control.send(DtlsControl::Resend).ok();
+        }
         Ok(found.remote_addr)
     }
 
@@ -581,46 +651,59 @@ impl FarEnd {
         }
     }
 
+    /// Drops `stream`'s keys, so nothing goes out or comes in on it, as
+    /// when a renegotiation asks for keys the stream can't switch to.
+    pub fn drop_keys(&self, stream: Stream) -> Result<()> {
+        match (stream, &self.video) {
+            (Stream::Audio, _) => self.shared.srtp.clear(),
+            (Stream::Video, Some((_, video))) => video.srtp.clear(),
+            (Stream::Video, None) => bail!("the session has no video"),
+        }
+        Ok(())
+    }
+
     /// Starts a new DTLS association on `stream`'s path, as a renegotiation
     /// with a new fingerprint or role asks. Media goes on under the current
-    /// keys until the new handshake gives new ones; [`Self::secured`] tells
-    /// how it went.
+    /// keys until the new handshake gives new ones; if it fails, the path's
+    /// keys are dropped. [`Self::secured`] tells how it went.
     pub fn rehandshake(&self, stream: Stream, params: DtlsParams) -> Result<()> {
-        let link = self
-            .carrier(stream)?
+        self.carrier(stream)?
             .dtls
             .as_ref()
-            .context("this stream's keys came in the SDP, not from DTLS")?;
-        link.state.send_replace(Security::Handshaking);
-        link.restarts
-            .send(params)
-            .map_err(|_| anyhow::anyhow!("the session has stopped"))
+            .context("this stream's keys came in the SDP, not from DTLS")?
+            .start(params)
     }
 
     /// Where `stream`'s keys are now.
     pub fn security(&self, stream: Stream) -> Result<Security> {
         Ok(match &self.carrier(stream)?.dtls {
-            Some(link) => link.state.borrow().clone(),
+            Some(link) => link.state.borrow().security.clone(),
             None => Security::Secured,
         })
     }
 
-    /// Waits until `stream`'s keys are agreed: at once for SDES keys, once
-    /// the handshake is done for DTLS. Fails when the handshake does, as
-    /// when the far end's certificate doesn't match its fingerprint.
+    /// Waits until the newest handshake asked for on `stream` settles: at
+    /// once for SDES keys. Fails when that handshake does, as when the far
+    /// end's certificate doesn't match its fingerprint; what an older one
+    /// did doesn't count. A newer handshake asked for meanwhile reports on
+    /// its own, so this one returns.
     pub async fn secured(&self, stream: Stream) -> Result<()> {
         let Some(link) = &self.carrier(stream)?.dtls else {
             return Ok(());
         };
+        let target = link.newest();
         let mut state = link.state.subscribe();
         let settled = state
-            .wait_for(|s| *s != Security::Handshaking)
+            .wait_for(|s| {
+                s.generation > target
+                    || (s.generation == target && s.security != Security::Handshaking)
+            })
             .await
             .map_err(|_| anyhow::anyhow!("the session has stopped"))?
             .clone();
-        match settled {
-            Security::Failed(reason) => bail!("{reason}"),
-            Security::Secured | Security::Handshaking => Ok(()),
+        match settled.security {
+            Security::Failed(reason) if settled.generation == target => bail!("{reason}"),
+            _ => Ok(()),
         }
     }
 }
@@ -696,7 +779,7 @@ impl MediaSession {
             config.remote_addr,
             config.ice,
             &config.keying,
-            audio_carries,
+            (audio_carries, shared.clone()),
             &mut tasks,
         );
         tasks.push(tokio::spawn(send_loop(
@@ -729,7 +812,7 @@ impl MediaSession {
                         transport.remote_addr,
                         transport.ice,
                         &video.keying,
-                        vec![video_keys],
+                        (vec![video_keys], shared.clone()),
                         &mut tasks,
                     );
                     tasks.push(tokio::spawn(recv_loop(
@@ -961,10 +1044,11 @@ async fn recv_loop(
                 }
             }
             Datagram::Dtls if path.is_peer(from) => {
-                let queued = path
-                    .dtls
-                    .as_ref()
-                    .is_some_and(|link| link.records.try_send(data.to_vec()).is_ok());
+                let queued = path.dtls.as_ref().is_some_and(|link| {
+                    link.records
+                        .try_send((link.newest(), data.to_vec()))
+                        .is_ok()
+                });
                 if !queued {
                     lock(&shared.stats).ignored += 1;
                 }
@@ -1000,67 +1084,243 @@ async fn recv_loop(
     }
 }
 
+/// The association a path's driver runs now.
+struct Running {
+    generation: u64,
+    params: DtlsParams,
+    /// `None` once it failed, or once it broke after giving keys, which
+    /// stay in use.
+    association: Option<Association>,
+    /// It gave keys.
+    keyed: bool,
+    /// It was started over once after a protocol failure.
+    retried: bool,
+    /// What it sent last, to send again when the path moves.
+    last_flight: Vec<Vec<u8>>,
+    wake_at: Option<std::time::Instant>,
+    /// A client waiting out [`DTLS_RESTART_QUIET`] before it starts.
+    pending: bool,
+    /// As server, the random of the ClientHello it is answering.
+    client_random: Option<[u8; 32]>,
+}
+
+impl Running {
+    /// The first association of a path starts at once; a later client one
+    /// waits out [`DTLS_RESTART_QUIET`].
+    fn start(
+        generation: u64,
+        params: DtlsParams,
+    ) -> (Self, Result<crate::dtls::Progress, Failure>) {
+        let mut running = Self {
+            generation,
+            params,
+            association: None,
+            keyed: false,
+            retried: false,
+            last_flight: Vec::new(),
+            wake_at: None,
+            pending: false,
+            client_random: None,
+        };
+        let started = if generation == 0 {
+            running.fresh()
+        } else {
+            running.restart()
+        };
+        (running, started)
+    }
+
+    /// Starts over: at once for a server, after [`DTLS_RESTART_QUIET`] for
+    /// a client.
+    fn restart(&mut self) -> Result<crate::dtls::Progress, Failure> {
+        self.association = None;
+        self.last_flight.clear();
+        self.client_random = None;
+        if self.params.role == crate::dtls::DtlsRole::Server {
+            return self.fresh();
+        }
+        self.pending = true;
+        Ok(crate::dtls::Progress {
+            wake_at: Some(std::time::Instant::now() + DTLS_RESTART_QUIET),
+            ..Default::default()
+        })
+    }
+
+    fn fresh(&mut self) -> Result<crate::dtls::Progress, Failure> {
+        let now = std::time::Instant::now();
+        let mut association =
+            Association::new(&self.params, now).map_err(|e| Failure::Protocol(e.to_string()))?;
+        let started = association.start(now);
+        self.association = Some(association);
+        started
+    }
+
+    fn handshaking(&self) -> bool {
+        self.association.is_some() && !self.keyed
+    }
+}
+
 /// Drives one path's DTLS: records from the far end, retransmit timers,
 /// and the associations asked for, the first at start and later ones by a
-/// renegotiation. Keys go to every stream on the path once the far end's
-/// certificate checked out. A failed association leaves the keys in use as
-/// they were and says so in the path's state.
+/// renegotiation, each with its generation. Only the newest generation
+/// keys the path and reports; records that came for an older one are
+/// dropped. A protocol failure before keys, which one forged record can
+/// cause, starts the association over once. As server, a ClientHello with
+/// a new random before keys means the client started over, so the server
+/// does too. A failure that stands drops
+/// the path's keys, so nothing goes out under keys a superseded or failed
+/// handshake left. Once keyed, a broken association leaves its keys in use.
 async fn dtls_loop(
     path: Arc<Path>,
-    mut records: mpsc::Receiver<Vec<u8>>,
-    mut restarts: mpsc::UnboundedReceiver<DtlsParams>,
+    (mut records, mut control): (
+        mpsc::Receiver<(u64, Vec<u8>)>,
+        mpsc::UnboundedReceiver<DtlsControl>,
+    ),
     keys: Vec<Arc<StreamKeys>>,
+    shared: Arc<Shared>,
 ) {
+    let driver = Driver {
+        path: &path,
+        keys: &keys,
+        shared: &shared,
+    };
     let Some(link) = path.dtls.as_ref() else {
         return;
     };
-    let mut association: Option<Association> = None;
-    let mut wake_at: Option<std::time::Instant> = None;
+    let mut running: Option<Running> = None;
     loop {
         let idle = time::Instant::now() + DTLS_IDLE;
-        let deadline = wake_at.map_or(idle, time::Instant::from_std);
+        let deadline = running
+            .as_ref()
+            .and_then(|r| r.wake_at)
+            .map_or(idle, time::Instant::from_std);
         let progress = tokio::select! {
-            params = restarts.recv() => {
-                let Some(params) = params else { return };
-                let now = std::time::Instant::now();
-                Association::new(&params, now).and_then(|mut fresh| {
-                    let started = fresh.start(now);
-                    association = Some(fresh);
+            command = control.recv() => match command {
+                None => return,
+                Some(DtlsControl::Start(generation, params)) => {
+                    let (fresh, started) = Running::start(generation, params);
+                    running = Some(fresh);
                     started
-                })
-            }
-            record = records.recv() => {
-                let Some(record) = record else { return };
-                match association.as_mut() {
-                    Some(running) => running.handle_packet(&record, std::time::Instant::now()),
-                    None => continue,
                 }
-            }
-            () = time::sleep_until(deadline) => match association.as_mut() {
-                Some(running) => running.handle_timeout(std::time::Instant::now()),
-                None => {
-                    wake_at = None;
+                Some(DtlsControl::Resend) => {
+                    if let Some(current) = running.as_ref().filter(|r| r.handshaking()) {
+                        for record in &current.last_flight {
+                            path.send(record).await;
+                        }
+                    }
                     continue;
                 }
             },
-        };
-        match progress {
-            Ok(progress) => {
-                for record in &progress.send {
-                    path.send(record).await;
-                }
-                wake_at = progress.wake_at;
-                if let Some(exported) = &progress.keys {
-                    for stream in &keys {
-                        stream.install(exported);
+            record = records.recv() => {
+                let Some((stamp, record)) = record else { return };
+                if running.as_ref().is_some_and(|r| stamp > r.generation) {
+                    while let Ok(command) = control.try_recv() {
+                        if let DtlsControl::Start(generation, params) = command {
+                            let (fresh, started) = Running::start(generation, params);
+                            running = Some(fresh);
+                            if let Some(current) = running.as_mut() {
+                                driver.settle(link, current, started).await;
+                            }
+                        }
                     }
-                    link.state.send_replace(Security::Secured);
                 }
+                let Some(current) = running.as_mut().filter(|r| r.generation == stamp) else {
+                    continue;
+                };
+                if let Some(random) = crate::dtls::client_hello_random(&record)
+                    .filter(|_| current.params.role == crate::dtls::DtlsRole::Server)
+                {
+                    let restarted = current.client_random.is_some_and(|seen| seen != random);
+                    if restarted && current.handshaking() {
+                        let started = current.fresh();
+                        driver.settle(link, current, started).await;
+                    }
+                    current.client_random = Some(random);
+                }
+                let Some(association) = current.association.as_mut() else {
+                    continue;
+                };
+                association.handle_packet(&record, std::time::Instant::now())
             }
-            Err(error) => {
-                association = None;
-                wake_at = None;
-                link.state.send_replace(Security::Failed(error.to_string()));
+            () = time::sleep_until(deadline) => {
+                let Some(current) = running.as_mut() else { continue };
+                if std::mem::take(&mut current.pending) {
+                    let started = current.fresh();
+                    driver.settle(link, current, started).await;
+                    continue;
+                }
+                let Some(association) = current.association.as_mut() else {
+                    current.wake_at = None;
+                    continue;
+                };
+                association.handle_timeout(std::time::Instant::now())
+            }
+        };
+        if let Some(current) = running.as_mut() {
+            driver.settle(link, current, progress).await;
+        }
+    }
+}
+
+/// What a path's DTLS driver acts on.
+struct Driver<'a> {
+    path: &'a Path,
+    keys: &'a [Arc<StreamKeys>],
+    shared: &'a Shared,
+}
+
+impl Driver<'_> {
+    /// Acts on what driving `current` gave, starting it over once after a
+    /// protocol failure before keys.
+    async fn settle(
+        &self,
+        link: &DtlsLink,
+        current: &mut Running,
+        mut progress: Result<crate::dtls::Progress, Failure>,
+    ) {
+        let (path, keys) = (self.path, self.keys);
+        loop {
+            match progress {
+                Ok(done) => {
+                    for record in &done.send {
+                        path.send(record).await;
+                    }
+                    if !done.send.is_empty() {
+                        current.last_flight = done.send;
+                    }
+                    current.wake_at = done.wake_at;
+                    if let Some(exported) = &done.keys
+                        && current.generation == link.newest()
+                    {
+                        for stream in keys {
+                            stream.install(exported);
+                        }
+                        current.keyed = true;
+                        link.report(current.generation, Security::Secured);
+                    }
+                    return;
+                }
+                Err(_) if current.keyed => {
+                    current.association = None;
+                    current.wake_at = None;
+                    return;
+                }
+                Err(Failure::Protocol(_)) if !current.retried => {
+                    current.retried = true;
+                    lock(&self.shared.stats).dtls_retries += 1;
+                    progress = current.restart();
+                }
+                Err(failure) => {
+                    current.association = None;
+                    current.wake_at = None;
+                    if current.generation == link.newest() {
+                        for stream in keys {
+                            stream.clear();
+                        }
+                    }
+                    link.report(current.generation, Security::Failed(failure.to_string()));
+                    return;
+                }
             }
         }
     }
@@ -1899,6 +2159,82 @@ mod tests {
             .expect("a starts over");
         secured(&a).await.expect("a's second handshake");
         secured(&b).await.expect("b's second handshake");
+        hears_tone(&mut a.heard).await;
+        hears_tone(&mut b.heard).await;
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    fn dtls_params(ours: &Arc<DtlsIdentity>, theirs: &DtlsIdentity, role: DtlsRole) -> DtlsParams {
+        DtlsParams {
+            identity: ours.clone(),
+            remote_fingerprint: theirs.fingerprint().clone(),
+            role,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_quick_rehandshake_that_fails_is_reported_and_drops_the_keys() {
+        let (one, two, renewed, stranger) = (identity(), identity(), identity(), identity());
+        let (mut a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        hears_tone(&mut a.heard).await;
+        let (far_a, far_b) = (a.session.far_end(), b.session.far_end());
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        far_a
+            .rehandshake(Stream::Audio, dtls_params(&one, &renewed, DtlsRole::Client))
+            .expect("a's first new handshake");
+        far_a
+            .rehandshake(
+                Stream::Audio,
+                dtls_params(&one, &stranger, DtlsRole::Client),
+            )
+            .expect("a's second new handshake");
+        let error = secured(&a).await.expect_err("the newest handshake fails");
+        assert!(error.to_string().contains("fingerprint"), "{error}");
+        assert!(matches!(
+            far_a.security(Stream::Audio).expect("audio"),
+            Security::Failed(_)
+        ));
+        let sent = a.session.stats().packets_sent;
+        time::sleep(FRAME_INTERVAL * 10).await;
+        assert_eq!(
+            a.session.stats().packets_sent,
+            sent,
+            "nothing goes out under keys a superseded handshake left"
+        );
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn one_forged_alert_mid_handshake_starts_the_association_over_instead_of_failing() {
+        let (one, two) = (identity(), identity());
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let mut a = dtls_end(sock_a, addr_b, dtls(&one, &two, DtlsRole::Client), 440.0);
+        sock_b
+            .send_to(&crate::dtls::FORGED_ALERT, addr_a)
+            .await
+            .expect("forged alert");
+        let deadline = time::Instant::now() + HANDSHAKE_WAIT;
+        while a.session.stats().dtls_retries == 0 && time::Instant::now() < deadline {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            a.session.stats().dtls_retries,
+            1,
+            "the alert broke the first try"
+        );
+        let mut b = dtls_end(sock_b, addr_a, dtls(&two, &one, DtlsRole::Server), 660.0);
+        secured(&a).await.expect("a's second try");
+        secured(&b).await.expect("b's handshake");
         hears_tone(&mut a.heard).await;
         hears_tone(&mut b.heard).await;
         a.session.stop().await;

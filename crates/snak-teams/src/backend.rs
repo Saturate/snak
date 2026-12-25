@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::auth::{self, DeviceCode};
 use crate::models::{self, Chat, ReplyChain, Team, UserDetails};
 use crate::store::StoredLogin;
-use crate::{CoreError, PushEvent, TeamsClient, html};
+use crate::{CoreError, PushEvent, TeamsClient, cards, html};
 
 impl From<CoreError> for ChatError {
     fn from(error: CoreError) -> Self {
@@ -1090,6 +1090,14 @@ fn to_message(message: &models::Message, me_id: &str) -> Option<Message> {
         Body::Event(event_call_text(message_type))
     } else if has_cards(message) {
         Body::Event("[Card]".into())
+    } else if cards::is_card(message.content.as_deref().unwrap_or("")) {
+        match cards::to_html(message.content.as_deref().unwrap_or("")) {
+            Some(card) => Body::Html(match message.subject() {
+                Some(s) => format!("<p><b>{}</b></p>{card}", html_escape::encode_text(&s)),
+                None => card,
+            }),
+            None => Body::Event("Card".into()),
+        }
     } else {
         let content = message.content.as_deref().unwrap_or("");
         let subject = message.subject();

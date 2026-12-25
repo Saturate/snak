@@ -653,8 +653,7 @@ impl ChatBackend for TeamsBackend {
 
     #[cfg(feature = "calls")]
     fn set_muted<'a>(&'a self, call: &'a CallId, muted: bool) -> BoxFuture<'a, ()> {
-        let result = self.calls.set_muted(call, muted);
-        Box::pin(async move { result })
+        Box::pin(async move { self.calls.set_muted(call, muted) })
     }
 
     fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {

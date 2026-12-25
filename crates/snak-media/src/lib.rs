@@ -1,6 +1,7 @@
 //! Audio and video for calls. The traits a media session pulls frames
 //! from and pushes frames to, simple sources and sinks, and (behind
-//! features) microphone and speakers through cpal and an H.264 decoder.
+//! features) microphone and speakers through cpal with echo cancellation
+//! and an H.264 decoder.
 //! Audio is 20 ms frames of 8 kHz mono `i16`.
 
 use snak_rtp::rtp;
@@ -10,11 +11,19 @@ use snak_rtp::video::AccessUnit;
 pub mod decode;
 #[cfg(feature = "devices")]
 pub mod devices;
+#[cfg(feature = "processing")]
 #[cfg_attr(
     not(feature = "devices"),
     allow(dead_code, reason = "only the cpal devices use it")
 )]
+mod processing;
+#[cfg_attr(
+    not(feature = "devices"),
+    allow(dead_code, reason = "only the cpal devices and processing use it")
+)]
 mod resample;
+#[cfg(feature = "devices")]
+mod supervise;
 
 /// The audio sample rate every source and sink uses.
 pub const SAMPLE_RATE_HZ: f64 = 8000.0;

@@ -7,6 +7,8 @@
 pub mod auth;
 mod backend;
 #[cfg(feature = "calls")]
+mod call_audio;
+#[cfg(feature = "calls")]
 mod call_control;
 #[cfg(feature = "calls")]
 pub mod calls;

@@ -10,6 +10,7 @@ mod backend;
 mod call_control;
 #[cfg(feature = "calls")]
 pub mod calls;
+mod cards;
 mod client;
 mod error;
 pub mod html;

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 - 2026-12-25
+
+Choose the microphone, speaker and camera for calls from a Devices menu in the call bar, the command palette or Settings, Calls. Switching mid-call reopens just that device, the choice is remembered by name, and a device that isn't plugged in falls back to the system default. Your self-view is now mirrored, like a mirror; the other side still sees you the right way round.
+
+Calls remove the echo of the other person's voice from your microphone and turn down steady background noise. The microphone only switches on once the call is answered and you are not muted. If a headset, microphone or speaker is unplugged during a call, Snak moves to the current default device instead of going quiet.
+
+In video calls, Start video now sends your camera to the other side and shows a small preview of yourself. The camera only opens when you turn it on and closes when you stop video or hang up. Video in calls is still off unless Snak is built with calls and started with SNAK_CALL_VIDEO=1, and the camera can only join a call that was set up with video.
+
+During a call, Snak now regularly tells Teams the call is still running, as the Teams web client does. When Teams moves the other side of a running call to a new network path or a new encryption key, Snak follows it and the call keeps playing, with your microphone, speaker and camera left as they were. Hanging up now ends the call the way the Teams web client does, and hanging up a call you placed before the other person answers stops it ringing on their side. The caller now sees that Snak is ringing, and pressing unmute while Snak is still answering no longer opens the microphone before the call is connected.
+
+Snak can now answer one-on-one Teams calls itself, in a build with calls turned on: Answer on the ring banner connects the call with your microphone and speakers, and Decline turns it down. Group calls still have to be answered in Teams, and builds without calls hand every call to Teams as before. In a build with calls, calls ring in Snak without any extra setting.
+
+Answering a Teams call now speaks as the participant Teams named in the ring and tells the call whether you are muted, as the Teams web client does.
+
+Calls can now agree their encryption keys in a DTLS handshake on the media path, which is how Teams sets up calls. Before, Snak could only use keys sent in the call setup and turned down calls that offered DTLS alone. The other side's certificate must match the fingerprint it announced, or the call ends without sending any audio. Calls that send keys in the call setup work as before.
+
+Cards from Workflows, bots and connectors show their text, facts and links instead of "Card - access it on https://go.skype.com/cards.unsupported".
+
 ## 0.3.0 - 2026-12-21
 
 The timeline shows the newest messages at the top; scroll down for older ones, or press Newest to get back.

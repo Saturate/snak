@@ -4818,7 +4818,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "make-icon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "resvg 0.45.1",
 ]
@@ -7918,7 +7918,7 @@ dependencies = [
 
 [[package]]
 name = "snak-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -7937,7 +7937,7 @@ dependencies = [
 
 [[package]]
 name = "snak-calls"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7951,7 +7951,7 @@ dependencies = [
 
 [[package]]
 name = "snak-chat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "thiserror 2.0.21",
@@ -7960,7 +7960,7 @@ dependencies = [
 
 [[package]]
 name = "snak-demo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "snak-chat",
@@ -7969,7 +7969,7 @@ dependencies = [
 
 [[package]]
 name = "snak-ice"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -7981,7 +7981,7 @@ dependencies = [
 
 [[package]]
 name = "snak-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "reqwest",
  "rmcp",
@@ -7995,7 +7995,7 @@ dependencies = [
 
 [[package]]
 name = "snak-media"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -8009,7 +8009,7 @@ dependencies = [
 
 [[package]]
 name = "snak-rtp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -8022,7 +8022,7 @@ dependencies = [
 
 [[package]]
 name = "snak-teams"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

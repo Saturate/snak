@@ -20,6 +20,12 @@ const MAX_DEPTH: usize = 12;
 const MAX_LINES: usize = 40;
 /// Characters kept from one card text.
 const MAX_TEXT_LEN: usize = 2000;
+/// Lines kept from one fact's value.
+const MAX_FACT_LINES: usize = 5;
+/// Longer links are dropped.
+const MAX_URL_LEN: usize = 2048;
+/// A link shown by its address is cut to this many characters.
+const MAX_LINK_TEXT: usize = 80;
 
 const ADAPTIVE: &str = "application/vnd.microsoft.card.adaptive";
 const HERO: &str = "application/vnd.microsoft.card.hero";
@@ -29,8 +35,23 @@ const CONNECTOR_ALIAS: &str = "application/vnd.microsoft.card.o365connector";
 
 /// Whether the message content is a card wrapper rather than written text.
 pub fn is_card(content: &str) -> bool {
-    content.to_ascii_lowercase().contains("<uriobject")
-        && content.to_ascii_lowercase().contains("swift.1")
+    content.len() <= MAX_ENCODED_LEN && card_tag(&content.to_ascii_lowercase()).is_some()
+}
+
+/// Where the `<uriobject type="swift.1" …>` open tag ends, in lowercased
+/// content.
+fn card_tag(lower: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("<uriobject") {
+        let open = from + at;
+        let end = open + lower[open..].find('>')?;
+        let tag = &lower[open..end];
+        if tag.contains("type=\"swift.1\"") || tag.contains("type='swift.1'") {
+            return Some(end + 1);
+        }
+        from = end;
+    }
+    None
 }
 
 /// The card's text as sanitised HTML, or `None` if there is no readable
@@ -38,69 +59,122 @@ pub fn is_card(content: &str) -> bool {
 pub fn to_html(content: &str) -> Option<String> {
     let activity = decode(content)?;
     let mut out = Lines::default();
-    for attachment in activity.get("attachments")?.as_array()? {
+    let mut fallback = None;
+    for attachment in activity
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if out.full() {
+            break;
+        }
         let Some(card) = attachment.get("content") else {
             continue;
         };
+        let parsed;
         let card = match card {
-            Value::String(s) => match serde_json::from_str(s) {
-                Ok(card) => card,
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(card) => {
+                    parsed = card;
+                    &parsed
+                }
                 Err(_) => continue,
             },
-            other => other.clone(),
+            other => other,
         };
+        if fallback.is_none() {
+            fallback = card
+                .get("fallbackText")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         match attachment.get("contentType").and_then(Value::as_str) {
-            Some(ADAPTIVE) => adaptive(&card, &mut out),
-            Some(HERO | THUMBNAIL) => hero(&card, &mut out),
-            Some(CONNECTOR | CONNECTOR_ALIAS) => connector(&card, &mut out),
+            Some(ADAPTIVE) => adaptive(card, &mut out, 0),
+            Some(HERO | THUMBNAIL) => hero(card, &mut out),
+            Some(CONNECTOR | CONNECTOR_ALIAS) => connector(card, &mut out),
             _ => {}
+        }
+    }
+    if out.is_empty() {
+        let text = fallback.or_else(|| {
+            ["text", "summary"]
+                .into_iter()
+                .find_map(|k| activity.get(k).and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        if let Some(text) = text {
+            out.text(&text, false);
         }
     }
     out.finish()
 }
 
 fn decode(content: &str) -> Option<Value> {
-    if !is_card(content) || content.len() > MAX_ENCODED_LEN {
+    if content.len() > MAX_ENCODED_LEN {
         return None;
     }
     let lower = content.to_ascii_lowercase();
-    if let Some(swift) = lower.find("<swift") {
-        let tag_end = swift + lower[swift..].find('>')?;
-        let tag = &content[swift..tag_end];
-        let b64 = attribute(tag, "b64")?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .ok()?;
-        return serde_json::from_slice(&bytes).ok();
-    }
-    let open = lower.find("<uriobject")?;
-    let body_start = open + lower[open..].find('>')? + 1;
-    let body_end = body_start
-        + lower[body_start..]
-            .find('<')
-            .unwrap_or(lower.len() - body_start);
-    let text = html_escape::decode_html_entities(&content[body_start..body_end]);
-    text.trim_start()
-        .starts_with('{')
-        .then(|| serde_json::from_str(text.trim()).ok())
-        .flatten()
+    let body_start = card_tag(&lower)?;
+    let body_end = lower[body_start..]
+        .find("</uriobject")
+        .map_or(lower.len(), |at| body_start + at);
+    let (body, lower_body) = (&content[body_start..body_end], &lower[body_start..body_end]);
+    from_swift(body, lower_body).or_else(|| from_json_text(body))
+}
+
+fn from_swift(body: &str, lower: &str) -> Option<Value> {
+    let swift = lower.find("<swift")?;
+    let tag_end = swift + lower[swift..].find('>')?;
+    let b64: String = attribute(&body[swift..tag_end], "b64")?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    serde_json::from_slice(&engine.decode(b64).ok()?).ok()
+}
+
+/// Some senders put the activity as escaped JSON text among the child tags.
+fn from_json_text(body: &str) -> Option<Value> {
+    body.split('<')
+        .filter_map(|part| {
+            part.split_once('>')
+                .map_or(Some(part), |(_, text)| Some(text))
+        })
+        .map(html_escape::decode_html_entities)
+        .find(|text| text.trim_start().starts_with('{'))
+        .and_then(|text| serde_json::from_str(text.trim()).ok())
 }
 
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let lower = tag.to_ascii_lowercase();
-    let needle = format!("{name}=\"");
-    let start = lower.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')?;
-    Some(&tag[start..start + end])
-}
-
-fn adaptive(card: &Value, out: &mut Lines) {
-    if let Some(items) = card.get("body").and_then(Value::as_array) {
-        for item in items {
-            element(item, out, 0);
+    for quote in ['"', '\''] {
+        for space in [' ', '\t', '\n'] {
+            let needle = format!("{space}{name}={quote}");
+            if let Some(at) = lower.find(&needle) {
+                let start = at + needle.len();
+                let end = tag[start..].find(quote)?;
+                return Some(&tag[start..start + end]);
+            }
         }
     }
-    actions(card.get("actions"), out);
+    None
+}
+
+fn adaptive(card: &Value, out: &mut Lines, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if let Some(items) = card.get("body").and_then(Value::as_array) {
+        for item in items {
+            element(item, out, depth);
+        }
+    }
+    actions(card.get("actions"), out, depth);
 }
 
 fn element(item: &Value, out: &mut Lines, depth: usize) {
@@ -144,7 +218,7 @@ fn element(item: &Value, out: &mut Lines, depth: usize) {
                 );
             }
         }
-        "ActionSet" => actions(item.get("actions"), out),
+        "ActionSet" => actions(item.get("actions"), out, depth),
         _ => {}
     }
     for key in ["items", "columns", "rows", "cells"] {
@@ -159,13 +233,19 @@ fn element(item: &Value, out: &mut Lines, depth: usize) {
     }
 }
 
-fn actions(actions: Option<&Value>, out: &mut Lines) {
+fn actions(actions: Option<&Value>, out: &mut Lines, depth: usize) {
     for action in actions.and_then(Value::as_array).into_iter().flatten() {
-        if action.get("type").and_then(Value::as_str) == Some("Action.OpenUrl") {
-            out.link(
+        match action.get("type").and_then(Value::as_str) {
+            Some("Action.OpenUrl") => out.link(
                 action.get("title").and_then(Value::as_str).unwrap_or(""),
                 action.get("url").and_then(Value::as_str).unwrap_or(""),
-            );
+            ),
+            Some("Action.ShowCard") => {
+                if let Some(card) = action.get("card") {
+                    adaptive(card, out, depth + 1);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -240,6 +320,12 @@ fn connector(card: &Value, out: &mut Lines) {
             .and_then(Value::as_array)
             .and_then(|t| t.first())
             .and_then(|t| t.get("uri"))
+            .or_else(|| {
+                action
+                    .get("target")
+                    .and_then(Value::as_array)
+                    .and_then(|t| t.first())
+            })
             .and_then(Value::as_str);
         if let Some(url) = url {
             out.link(
@@ -260,6 +346,10 @@ impl Lines {
         self.html.len() >= MAX_LINES
     }
 
+    fn is_empty(&self) -> bool {
+        self.html.is_empty()
+    }
+
     fn push(&mut self, line: String) {
         if !self.full() {
             self.html.push(line);
@@ -267,13 +357,17 @@ impl Lines {
     }
 
     fn text(&mut self, text: &str, heading: bool) {
-        for line in clean(text).lines().filter(|l| !l.trim().is_empty()) {
+        let (text, links) = markdown_links(&clean(text));
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let line = html_escape::encode_text(line.trim());
             self.push(if heading {
                 format!("<p><b>{line}</b></p>")
             } else {
                 format!("<p>{line}</p>")
             });
+        }
+        for (title, url) in links {
+            self.link(&title, &url);
         }
     }
 
@@ -282,7 +376,14 @@ impl Lines {
         if name.trim().is_empty() && value.trim().is_empty() {
             return;
         }
-        let value = html_escape::encode_text(value.trim()).replace('\n', "<br>");
+        let value = value
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(MAX_FACT_LINES)
+            .map(|l| html_escape::encode_text(l).into_owned())
+            .collect::<Vec<_>>()
+            .join("<br>");
         self.push(if name.trim().is_empty() {
             format!("<p>{value}</p>")
         } else {
@@ -301,19 +402,19 @@ impl Lines {
             || url
                 .get(..7)
                 .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
-        if !web {
+        if !web || url.len() > MAX_URL_LEN {
             return;
         }
         let title = clean(title);
         let title = if title.trim().is_empty() {
-            url
+            url.chars().take(MAX_LINK_TEXT).collect()
         } else {
-            title.trim()
+            title.trim().to_owned()
         };
         self.push(format!(
             "<p><a href=\"{}\">{}</a></p>",
             html_escape::encode_double_quoted_attribute(url),
-            html_escape::encode_text(title)
+            html_escape::encode_text(&title)
         ));
     }
 
@@ -328,9 +429,39 @@ fn clean(text: &str) -> String {
     let text = if text.contains('<') {
         crate::html::to_text(&text)
     } else {
-        text
+        html_escape::decode_html_entities(&text).into_owned()
     };
     text.replace("**", "")
+}
+
+/// `[title](url)` links pulled out of Markdown text: the text keeps the
+/// title, and the links go through [`Lines::link`] like card buttons.
+fn markdown_links(text: &str) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut links = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let parsed = after.split_once("](").and_then(|(title, tail)| {
+            let (url, tail) = tail.split_once(')')?;
+            (!title.contains('[') && !url.contains(char::is_whitespace))
+                .then_some((title, url, tail))
+        });
+        match parsed {
+            Some((title, url, tail)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(title);
+                links.push((title.to_owned(), url.to_owned()));
+                rest = tail;
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    (out, links)
 }
 
 #[cfg(test)]
@@ -445,6 +576,102 @@ mod tests {
         assert_eq!(
             to_html("<URIObject type=\"SWIFT.1\"><Swift b64=\"not base64!\"></Swift></URIObject>"),
             None
+        );
+    }
+
+    #[test]
+    fn a_picture_that_mentions_swift_is_not_a_card() {
+        let content =
+            "<URIObject type=\"Picture.1\" uri=\"x\">swift.1</URIObject><p>see swift.1</p>";
+        assert!(!is_card(content));
+    }
+
+    #[test]
+    fn fact_values_keep_a_few_lines() {
+        let value = "a\n".repeat(500);
+        let content = wrap(&adaptive_card(json!([
+            {"type": "FactSet", "facts": [{"title": "Log", "value": value}]}
+        ])));
+        let html = to_html(&content).unwrap_or_default();
+        assert_eq!(html.matches("<br>").count(), MAX_FACT_LINES - 1);
+    }
+
+    #[test]
+    fn overlong_links_are_dropped_and_bare_links_shortened() {
+        let long = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN));
+        let bare = format!("https://example.com/{}", "b".repeat(200));
+        let card = json!({"attachments": [{"contentType": ADAPTIVE, "content": {"actions": [
+            {"type": "Action.OpenUrl", "title": "Long", "url": long},
+            {"type": "Action.OpenUrl", "title": "", "url": bare}
+        ]}}]});
+        let html = to_html(&wrap(&card)).unwrap_or_default();
+        assert!(!html.contains("Long"), "{html}");
+        let shown = html.rsplit_once("\">").map(|(_, t)| t).unwrap_or_default();
+        assert_eq!(
+            shown.trim_end_matches("</a></p>").chars().count(),
+            MAX_LINK_TEXT
+        );
+    }
+
+    #[test]
+    fn markdown_links_become_web_links_only() {
+        let content = wrap(&adaptive_card(json!([
+            {"type": "TextBlock", "text": "See [the run](https://example.com/r) or [this](javascript:x)"}
+        ])));
+        assert_eq!(
+            to_html(&content).as_deref(),
+            Some("<p>See the run or this</p><p><a href=\"https://example.com/r\">the run</a></p>")
+        );
+    }
+
+    #[test]
+    fn shown_cards_and_fallback_text_are_read() {
+        let card = json!({"attachments": [{"contentType": ADAPTIVE, "content": {
+            "body": [],
+            "actions": [{"type": "Action.ShowCard", "card": {"body": [
+                {"type": "TextBlock", "text": "Details"}
+            ]}}]
+        }}]});
+        assert_eq!(to_html(&wrap(&card)).as_deref(), Some("<p>Details</p>"));
+        let empty = json!({"attachments": [{"contentType": ADAPTIVE, "content": {
+            "body": [{"type": "Image", "url": "https://example.com/x.png"}],
+            "fallbackText": "Approval needed"
+        }}]});
+        assert_eq!(
+            to_html(&wrap(&empty)).as_deref(),
+            Some("<p>Approval needed</p>")
+        );
+    }
+
+    #[test]
+    fn wrapped_unpadded_base64_after_non_ascii_text_is_read() {
+        let activity = adaptive_card(json!([{"type": "TextBlock", "text": "Hej"}]));
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(activity.to_string());
+        let (head, tail) = b64.split_at(b64.len() / 2);
+        let content = format!(
+            "<URIObject type=\"SWIFT.1\"><Title>Kort æøå</Title><Swift b64=\"{head}\n{tail}\"/></URIObject>"
+        );
+        assert_eq!(to_html(&content).as_deref(), Some("<p>Hej</p>"));
+    }
+
+    #[test]
+    fn escaped_json_after_other_children_is_read() {
+        let activity = adaptive_card(json!([{"type": "TextBlock", "text": "Hi"}]));
+        let content = format!(
+            "<URIObject type=\"SWIFT.1\"><Title>Card</Title>{}</URIObject>",
+            html_escape::encode_text(&activity.to_string())
+        );
+        assert_eq!(to_html(&content).as_deref(), Some("<p>Hi</p>"));
+    }
+
+    #[test]
+    fn entities_in_card_text_are_decoded_once() {
+        let content = wrap(&adaptive_card(json!([
+            {"type": "TextBlock", "text": "R&amp;D &lt;b&gt;"}
+        ])));
+        assert_eq!(
+            to_html(&content).as_deref(),
+            Some("<p>R&amp;D &lt;b&gt;</p>")
         );
     }
 }

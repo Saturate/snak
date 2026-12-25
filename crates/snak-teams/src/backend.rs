@@ -1091,8 +1091,13 @@ fn to_message(message: &models::Message, me_id: &str) -> Option<Message> {
     } else if has_cards(message) {
         Body::Event("[Card]".into())
     } else if cards::is_card(message.content.as_deref().unwrap_or("")) {
-        cards::to_html(message.content.as_deref().unwrap_or(""))
-            .map_or_else(|| Body::Event("Card".into()), Body::Html)
+        match cards::to_html(message.content.as_deref().unwrap_or("")) {
+            Some(card) => Body::Html(match message.subject() {
+                Some(s) => format!("<p><b>{}</b></p>{card}", html_escape::encode_text(&s)),
+                None => card,
+            }),
+            None => Body::Event("Card".into()),
+        }
     } else {
         let content = message.content.as_deref().unwrap_or("");
         let subject = message.subject();

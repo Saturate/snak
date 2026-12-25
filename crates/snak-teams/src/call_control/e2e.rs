@@ -6,8 +6,10 @@
 //! service on loopback, call events reach it through the push loop's own
 //! frame reader, and a real media session plays the other person.
 
+mod capture;
 mod fake_teams;
 mod far_end;
+mod replay;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
@@ -28,7 +30,7 @@ use crate::trouter::{
 };
 use fake_teams::{
     CONTROLLER_HOST, CONVERSATION_PATH, EPCONV_PATH, FLIGHTPROXY_HOST, FakeTeams, LEAVE_PATH,
-    Service, Token, controller, flightproxy, region_gtms,
+    Scripted, Service, Token, controller, endpoint_state_path, flightproxy, region_gtms,
 };
 use far_end::{
     Ear, FAR_TONE_HZ, FarCall, FarEnd, Heard, Hum, NEAR_TONE_HZ, TEST_CAMERA, synthetic_camera,
@@ -147,7 +149,7 @@ impl Snak {
                     let session = Some(self.session.clone());
                     tokio::spawn(async move { control.on_signal(&client, session, signal).await });
                 }
-                other => panic!("not a call event: {other:?}"),
+                _ => panic!("the push loop read something other than a call event"),
             }
         }
         rings
@@ -855,7 +857,10 @@ async fn an_active_call_is_kept_alive_at_the_interval_until_it_is_hung_up() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connected_placed_call_hangs_up_by_leaving_when_teams_gave_a_leave_link() {
-    let teams = FakeTeams::start_with(Service { leave: true });
+    let teams = FakeTeams::start_with(Service {
+        leave: true,
+        ..Service::default()
+    });
     let mut snak = snak(&teams, Setup::default());
     let mut far = FarEnd::new(false).await;
     let (id, far_call) = place_and_connect(&mut snak, &teams, &mut far).await;
@@ -885,7 +890,10 @@ async fn a_connected_placed_call_hangs_up_by_leaving_when_teams_gave_a_leave_lin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hanging_up_a_placed_call_that_still_rings_calls_it_off() {
-    let teams = FakeTeams::start_with(Service { leave: true });
+    let teams = FakeTeams::start_with(Service {
+        leave: true,
+        ..Service::default()
+    });
     let mut snak = snak(&teams, Setup::default());
     let (id, _) = place(&snak, &teams).await;
     snak.control
@@ -1050,4 +1058,34 @@ async fn switching_the_microphone_mid_call_keeps_the_far_end_hearing() {
         .expect("hung up");
     snak.ended(&id).await;
     far_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_mute_report_holds_up_the_acceptance_only_briefly() {
+    let stall = Duration::from_secs(20);
+    let teams = FakeTeams::start_with(Service {
+        script: Arc::new(Mutex::new(vec![Scripted {
+            method: "POST".into(),
+            path: endpoint_state_path("in-11"),
+            status: 200,
+            body: Value::Null,
+            stall,
+        }])),
+        ..Service::default()
+    });
+    let snak = snak(&teams, Setup::default());
+    snak.ring("in-11", &web_invite("in-11", flightproxy, false))
+        .await;
+    let started = Instant::now();
+    snak.answer("in-11").await.expect("answered");
+    teams.wait_for("/cc/v1/incoming/in-11/accept").await;
+    let took = started.elapsed();
+    assert!(
+        took >= super::MUTE_REPORT_TIMEOUT,
+        "the mute report never stalled, so the timeout went untested"
+    );
+    assert!(
+        took < Duration::from_secs(8),
+        "the acceptance waited {took:?} on the mute report"
+    );
 }

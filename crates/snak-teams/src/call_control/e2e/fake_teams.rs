@@ -6,6 +6,7 @@
 //! answers the POSTs [`TeamsCalls`](crate::calls::TeamsCalls) makes once it
 //! is rerouted here, and records each one for the tests to read.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,12 @@ pub(crate) fn controller(path: &str) -> String {
     format!("https://{CONTROLLER_HOST}{path}")
 }
 
+/// Where the conversation joined while attaching to `call` takes our mute
+/// state.
+pub(crate) fn endpoint_state_path(call: &str) -> String {
+    format!("/conv/{call}/updateEndpointState")
+}
+
 /// The tenant's service map, pointing `epconv` at FlightProxy.
 pub(crate) fn region_gtms() -> Value {
     json!({ "calling_conversationServiceUrl": flightproxy(EPCONV_PATH) })
@@ -56,6 +63,9 @@ pub(crate) struct Request {
     /// The host the request was meant for before it was rerouted here.
     pub(crate) host: String,
     pub(crate) token: Token,
+    /// Every header name, lowercased.
+    pub(crate) headers: BTreeSet<String>,
+    pub(crate) content_type: Option<String>,
     pub(crate) body: Value,
     /// When the server read it.
     pub(crate) at: Instant,
@@ -80,11 +90,25 @@ impl Request {
     }
 }
 
+/// One answer the service gives, once, to `method` on `path`.
+#[derive(Debug, Clone)]
+pub(crate) struct Scripted {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) status: u16,
+    /// `Null` answers with an empty body.
+    pub(crate) body: Value,
+    /// How long the service sits on the request before answering.
+    pub(crate) stall: Duration,
+}
+
 /// How the service answers where Teams' answers differ between calls.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Service {
     /// The `epconv` answer carries a link to leave the conversation.
     pub(crate) leave: bool,
+    /// Answers taken first, each once, before the built-in ones.
+    pub(crate) script: Arc<Mutex<Vec<Scripted>>>,
 }
 
 pub(crate) struct FakeTeams {
@@ -106,7 +130,8 @@ impl FakeTeams {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let log = log.clone();
-                std::thread::spawn(move || serve(stream, &log, service));
+                let service = service.clone();
+                std::thread::spawn(move || serve(stream, &log, &service));
             }
         });
         Self { addr, requests }
@@ -156,28 +181,47 @@ impl FakeTeams {
     /// Every request carried a token, and the bearer token only ever went
     /// to FlightProxy.
     pub(crate) fn assert_tokens_stayed_put(&self) {
+        self.assert_tokens_stayed_put_naming(|request| request.path.clone());
+    }
+
+    /// [`Self::assert_tokens_stayed_put`], naming a request in a failure
+    /// only by what `name` makes of it, so a recorded path or host never
+    /// reaches the test output.
+    pub(crate) fn assert_tokens_stayed_put_naming(&self, name: impl Fn(&Request) -> String) {
         for request in self.requests() {
-            assert_eq!(request.method, "POST", "{}", request.path);
-            assert_ne!(request.token, Token::None, "{} had no token", request.path);
-            assert_ne!(
-                request.token,
-                Token::Unexpected,
-                "{} carried a token the test client doesn't hold",
-                request.path
+            let label = name(&request);
+            assert!(request.method == "POST", "{label} was not a POST");
+            assert!(request.token != Token::None, "{label} had no token");
+            assert!(
+                request.token != Token::Unexpected,
+                "{label} carried a token the test client doesn't hold"
             );
-            if request.token == Token::Bearer {
-                assert_eq!(
-                    request.host, FLIGHTPROXY_HOST,
-                    "the bearer token went to {} for {}",
-                    request.host, request.path
-                );
-            }
+            assert!(
+                request.token != Token::Bearer || request.host == FLIGHTPROXY_HOST,
+                "the bearer token left FlightProxy for {label}"
+            );
         }
     }
 }
 
-/// What the service answers for `path`.
-fn respond(path: &str, service: Service) -> (u16, Value) {
+/// What the service answers to `method` on `path`: a scripted answer
+/// first, then the built-in ones.
+fn respond(method: &str, path: &str, service: &Service) -> (u16, Value) {
+    let mut script = service.script.lock().expect("script");
+    if let Some(index) = script
+        .iter()
+        .position(|s| s.method == method && s.path == path)
+    {
+        let scripted = script.remove(index);
+        drop(script);
+        std::thread::sleep(scripted.stall);
+        return (scripted.status, scripted.body);
+    }
+    drop(script);
+    built_in(path, service)
+}
+
+fn built_in(path: &str, service: &Service) -> (u16, Value) {
     if path == RELAY_TOKEN_PATH {
         return (404, json!({ "message": "no relay in tests" }));
     }
@@ -206,6 +250,12 @@ fn respond(path: &str, service: Service) -> (u16, Value) {
                     },
                     "mediaContent": null,
                 },
+                "additionalActionResponses": [{
+                    "name": "join",
+                    "output": { "links": {
+                        "updateEndpointState": flightproxy(&endpoint_state_path(call)),
+                    } },
+                }],
             }),
         );
     }
@@ -226,7 +276,7 @@ fn respond(path: &str, service: Service) -> (u16, Value) {
     (200, json!({}))
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: Service) {
+fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: &Service) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -242,6 +292,8 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: Service) {
         let mut length = 0;
         let mut host = String::new();
         let mut token = Token::None;
+        let mut headers = BTreeSet::new();
+        let mut content_type = None;
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -255,8 +307,10 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: Service) {
                 continue;
             };
             let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+            headers.insert(name.clone());
             match name.as_str() {
                 "content-length" => length = value.parse().unwrap_or(0),
+                "content-type" => content_type = Some(value.to_string()),
                 n if n == REROUTED_HOST => host = value.to_string(),
                 "authorization" if value == format!("Bearer {TEST_BEARER_TOKEN}") => {
                     token = Token::Bearer;
@@ -272,16 +326,22 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: Service) {
         }
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let path_only = path.split('?').next().unwrap_or_default().to_string();
-        let (status, answer) = respond(&path_only, service);
+        let (status, answer) = respond(&method, &path_only, service);
         log.lock().expect("request log").push(Request {
             method,
             path: path_only,
             host,
             token,
+            headers,
+            content_type,
             body,
             at: Instant::now(),
         });
-        let answer = answer.to_string();
+        let answer = if answer.is_null() {
+            String::new()
+        } else {
+            answer.to_string()
+        };
         let response = format!(
             "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
             answer.len()

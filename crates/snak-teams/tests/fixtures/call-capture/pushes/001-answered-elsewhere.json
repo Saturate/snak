@@ -1,0 +1,12 @@
+{
+ "receivedAt": "2026-01-01T09:31:01Z",
+ "method": "POST",
+ "url": "https://pub.trouter.teams.microsoft.com/v4/f/session/NGCallManagerWin",
+ "headers": {
+  "Content-Type": "text/xml"
+ },
+ "body": {
+  "evt": 115,
+  "cp": "H4sIAAAAAAAA/81STWsbMRD9K0GHnOpd+TP2gik0uSSEnEwOLT6MpfF6Wq2kSFpjY/a/V1Id0pZCNzmEiEUws/PevJmnExPGOVQQyOhbyaoLxs9nkK9JuubP4a8zHLNPFxGo9+h8Rl4bHZxRCl1i2IVgfVWWYKnYKqp3wTpzOBYBofFFQ8IZb7ahEKZJNeV+VKItE1+BB2iswoL0HhTJnCyD+cH5mH+mJb/EJU/NW4/uzpBeUYOp5YiPZgM+jN+KL6oxr4bT4qz2a6q34AIJsqCDj/Xf2LwyriZZ/X9anqd9Rf2MrSMApKS0GlA3ECD2PP0u4p58SDpOjPLSXytHkrcKjg+Qx9etUmlIZyy6cPwCde4H9GhIYDTHow45Fbfa4j9+Pp7zLLIK3Bkl0Q2mrIusHp9a1AIf2maT/R12Ke3Qm9YJzI/mWcDLgKujzXzRItQxTqJRSxs9C33fGZ/8ZV1v4DQBFei6hfoPhTuSEnWMt6A8xkTI6noTLxKx2XxH0R8zTmt8g9Gznkafk+9hyNVbDZl/JENmrFt33U+3yDRe+wQAAA=="
+ }
+}

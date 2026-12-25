@@ -664,7 +664,8 @@ impl Offers {
     }
 
     /// Us as the participant of ringing call `call_id`: the one made for
-    /// its first request, or a new one from `make` kept for the next.
+    /// its first request, or a new one from `make` kept for the next. It
+    /// takes the participant id the latest ring named, when it named one.
     pub(crate) fn caller(
         &mut self,
         call_id: &str,
@@ -672,10 +673,15 @@ impl Offers {
         make: impl FnOnce() -> Caller,
     ) -> Caller {
         self.expire(now);
-        match self.entries.iter_mut().find(|e| e.call_id == call_id) {
-            Some(entry) => entry.caller.get_or_insert_with(make).clone(),
-            None => make(),
+        let Some(entry) = self.entries.iter_mut().find(|e| e.call_id == call_id) else {
+            return make();
+        };
+        let named = entry.offer.as_ref().and_then(|o| o.participant_id.clone());
+        let caller = entry.caller.get_or_insert_with(make);
+        if let Some(id) = named {
+            caller.participant_id = id;
         }
+        caller.clone()
     }
 
     pub(crate) fn take(&mut self, call_id: &str, now: Instant) -> Option<IncomingOffer> {
@@ -1699,6 +1705,8 @@ impl CallControl {
         let video = active.video.is_some();
         self.install(active)?;
         self.check_still_ringing(id)?;
+        self.report_mute_state(calls, session, id, caller, attached)
+            .await;
         tracing::debug!(video, "call: accepting with our offer");
         match calls
             .accept_with_offer(caller, session, attached, &offer_sdp, video)
@@ -1722,6 +1730,31 @@ impl CallControl {
         }
         self.end_if_unanswered(client, id.clone());
         Ok(())
+    }
+
+    /// Tells the joined conversation our mute state before accepting, as
+    /// the web client does. Best effort: the call goes on without it.
+    async fn report_mute_state(
+        &self,
+        calls: &TeamsCalls,
+        session: &PushSession,
+        id: &CallId,
+        caller: &Caller,
+        attached: &AttachedCall,
+    ) {
+        let Some(url) = &attached.update_endpoint_state else {
+            return;
+        };
+        let muted = lock(&self.active)
+            .as_ref()
+            .filter(|a| &a.id == id)
+            .is_some_and(|a| a.muted);
+        let report = calls.update_endpoint_state(caller, session, url, muted);
+        match tokio::time::timeout(MUTE_REPORT_TIMEOUT, report).await {
+            Ok(Ok(())) => tracing::debug!("call: mute state reported"),
+            Ok(Err(e)) => tracing::debug!(error = %kind(&e), "call: mute state not reported"),
+            Err(_) => tracing::debug!("call: mute state report timed out; accepting anyway"),
+        }
     }
 
     /// Turns a ringing call down. Without a `reject` link, or when Teams
@@ -2796,6 +2829,10 @@ fn prepare_stream(
     }
 }
 
+/// How long the mute report may hold up accepting, while the caller hears
+/// ringing.
+const MUTE_REPORT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 /// How long one answer to the far end's media may take; later answers
 /// wait behind it.
 const ANSWER_POST_TIMEOUT: Duration = if cfg!(test) {
@@ -3680,6 +3717,39 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         assert_eq!(first.participant_id, again.participant_id);
         let unknown = offers.caller("c9", now, make);
         assert_ne!(unknown.participant_id, first.participant_id);
+    }
+
+    #[test]
+    fn a_ringing_call_speaks_as_the_participant_its_ring_named() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        let mut named = offer("c1");
+        named.participant_id = Some("given-by-teams".into());
+        offers.keep(named, now);
+        let make = || Caller::new("8:orgid:a".into(), String::new());
+        assert_eq!(
+            offers.caller("c1", now, make).participant_id,
+            "given-by-teams"
+        );
+        assert_eq!(
+            offers.caller("c1", now, make).participant_id,
+            "given-by-teams"
+        );
+    }
+
+    #[test]
+    fn a_ring_delivered_again_with_another_participant_id_moves_the_caller_to_it() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        let make = || Caller::new("8:orgid:a".into(), String::new());
+        offers.keep(offer("c1"), now);
+        let unnamed = offers.caller("c1", now, make);
+        let mut named = offer("c1");
+        named.participant_id = Some("given-later".into());
+        offers.keep(named, now);
+        let moved = offers.caller("c1", now, make);
+        assert_eq!(moved.participant_id, "given-later");
+        assert_eq!(moved.mri, unnamed.mri);
     }
 
     #[tokio::test]

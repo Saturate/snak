@@ -46,6 +46,9 @@ jobs:
       - name: Call media tests (devices and H.264, off in the workspace build)
         run: cargo test -p snak-calls -p snak-media --all-features
 
+      - name: Call signalling tests, whole calls against a fake Teams on loopback
+        run: cargo test -p snak-teams --features calls
+
   # Keeps the rust-version in Cargo.toml honest.
   msrv:
     runs-on: macos-latest

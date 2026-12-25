@@ -282,6 +282,13 @@ pub enum Event {
     },
     /// A call in Snak is over, hung up by either side or dropped.
     CallEnded(CallId),
+    /// A device of a call in Snak didn't open, such as the microphone on
+    /// unmute. `message` is for the user and names the kind of device,
+    /// never the device itself.
+    CallDeviceFailed {
+        call: CallId,
+        message: String,
+    },
     /// The service says it dropped pushes; refetch what is on screen.
     MissedUpdates,
 }
@@ -305,6 +312,64 @@ impl std::fmt::Debug for VideoFrame {
             .field("height", &self.height)
             .field("sequence", &self.sequence)
             .finish_non_exhaustive()
+    }
+}
+
+/// A kind of device a call uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceKind {
+    Microphone,
+    Speaker,
+    Camera,
+}
+
+impl DeviceKind {
+    pub const ALL: [DeviceKind; 3] = [
+        DeviceKind::Microphone,
+        DeviceKind::Speaker,
+        DeviceKind::Camera,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceKind::Microphone => "Microphone",
+            DeviceKind::Speaker => "Speaker",
+            DeviceKind::Camera => "Camera",
+        }
+    }
+}
+
+/// The devices calls can use, by the names the system gives them. A name
+/// can say whose device it is (a headset named after its owner), so names
+/// are for showing to the user and never for logs; `Debug` prints counts.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CallDevices {
+    pub microphones: Vec<String>,
+    pub speakers: Vec<String>,
+    pub cameras: Vec<String>,
+}
+
+impl CallDevices {
+    pub fn of(&self, kind: DeviceKind) -> &[String] {
+        match kind {
+            DeviceKind::Microphone => &self.microphones,
+            DeviceKind::Speaker => &self.speakers,
+            DeviceKind::Camera => &self.cameras,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        DeviceKind::ALL.iter().all(|kind| self.of(*kind).is_empty())
+    }
+}
+
+impl std::fmt::Debug for CallDevices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallDevices")
+            .field("microphones", &self.microphones.len())
+            .field("speakers", &self.speakers.len())
+            .field("cameras", &self.cameras.len())
+            .finish()
     }
 }
 
@@ -425,6 +490,25 @@ pub trait ChatBackend: Send + Sync {
     /// The newest picture the user's own camera sends, for a self-view, or
     /// `None` while the camera is off.
     fn local_video(&self, _call: &CallId) -> Option<VideoFrame> {
+        None
+    }
+
+    /// The microphones, speakers and cameras calls can use right now.
+    /// Empty when the backend can't choose devices.
+    fn list_devices(&self) -> BoxFuture<'_, CallDevices> {
+        Box::pin(async { Ok(CallDevices::default()) })
+    }
+
+    /// Uses the device called `name` for `kind` from now on, including in
+    /// a running call, which reopens just that device. `None`, or a name no
+    /// device has when it is opened, means the system default.
+    fn set_device<'a>(&'a self, _kind: DeviceKind, _name: Option<&'a str>) -> BoxFuture<'a, ()> {
+        Box::pin(async { Err(ChatError::Other("choosing devices not supported".into())) })
+    }
+
+    /// A call that was already connected when the app subscribed, which
+    /// the app should show as its own: the id and who it is with.
+    fn connected_call(&self) -> Option<(CallId, String)> {
         None
     }
 
@@ -642,5 +726,19 @@ mod tests {
         let mut call = message("a", 1);
         call.body = Body::Event("Call".into());
         assert!(!call.continues(&message("a", 0)));
+    }
+
+    #[test]
+    fn device_lists_debug_print_counts_not_names() {
+        let devices = CallDevices {
+            microphones: vec!["Alice's AirPods".into()],
+            ..CallDevices::default()
+        };
+        let printed = format!("{devices:?}");
+        assert!(!printed.contains("Alice"));
+        assert!(printed.contains("microphones: 1"));
+        assert_eq!(devices.of(DeviceKind::Microphone).len(), 1);
+        assert!(!devices.is_empty());
+        assert!(CallDevices::default().is_empty());
     }
 }

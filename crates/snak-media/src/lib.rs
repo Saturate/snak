@@ -31,6 +31,44 @@ mod resample;
 #[cfg(feature = "devices")]
 mod supervise;
 
+/// Device names for showing and choosing: the system's name, with " (2)",
+/// " (3)" after later devices of the same name, in the order the system
+/// lists them, so two identical headsets can be told apart and each picked.
+/// Unnamed devices are left out.
+#[cfg(any(feature = "devices", feature = "camera"))]
+pub(crate) fn labelled<D>(
+    devices: impl IntoIterator<Item = (Option<String>, D)>,
+) -> Vec<(String, D)> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut labelled = Vec::new();
+    for (name, device) in devices {
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let count = seen.entry(name.clone()).or_insert(0);
+        *count += 1;
+        let label = if *count == 1 {
+            name
+        } else {
+            format!("{name} ({count})")
+        };
+        labelled.push((label, device));
+    }
+    labelled
+}
+
+/// The device labelled `wanted` by [`labelled`], if there is one.
+#[cfg(any(feature = "devices", feature = "camera"))]
+pub(crate) fn find_labelled<D>(
+    devices: impl IntoIterator<Item = (Option<String>, D)>,
+    wanted: &str,
+) -> Option<D> {
+    labelled(devices)
+        .into_iter()
+        .find(|(label, _)| label == wanted)
+        .map(|(_, device)| device)
+}
+
 /// The audio sample rate every source and sink uses.
 pub const SAMPLE_RATE_HZ: f64 = 8000.0;
 
@@ -239,6 +277,30 @@ mod tests {
         fn request_keyframe(&mut self) {
             self.keyframes += 1;
         }
+    }
+
+    #[cfg(any(feature = "devices", feature = "camera"))]
+    #[test]
+    fn devices_with_the_same_name_are_numbered_in_order() {
+        let devices = [
+            (Some("USB Headset".to_string()), 1),
+            (Some("Built-in".to_string()), 2),
+            (None, 3),
+            (Some(String::new()), 4),
+            (Some("USB Headset".to_string()), 5),
+        ];
+        let labels: Vec<(String, i32)> = labelled(devices.clone());
+        assert_eq!(
+            labels,
+            [
+                ("USB Headset".to_string(), 1),
+                ("Built-in".to_string(), 2),
+                ("USB Headset (2)".to_string(), 5)
+            ]
+        );
+        assert_eq!(find_labelled(devices.clone(), "USB Headset (2)"), Some(5));
+        assert_eq!(find_labelled(devices.clone(), "USB Headset"), Some(1));
+        assert_eq!(find_labelled(devices.clone(), "USB"), None);
     }
 
     #[test]

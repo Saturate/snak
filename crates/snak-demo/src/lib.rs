@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use snak_chat::{
-    Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
-    ConversationKind, Event, Group, ImageRef, LoginPrompt, Me, Message, MessageId, MessagesPage,
-    PersonMatch, Profile, QuickReaction, Reaction, VideoFrame,
+    Body, BoxFuture, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation,
+    ConversationId, ConversationKind, DeviceKind, Event, Group, ImageRef, LoginPrompt, Me, Message,
+    MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, VideoFrame,
 };
 use tokio::sync::mpsc;
 
@@ -19,6 +19,23 @@ const BOARD_URL: &str = "demo:board";
 const BOARD: &[u8] = include_bytes!("../assets/board.jpg");
 const ACTIVITY_EVERY: Duration = Duration::from_secs(40);
 const SNAK_DEMO_CALL: &str = "SNAK_DEMO_CALL";
+/// `SNAK_DEMO_CALL_ACTIVE=1` starts with a call to Maja already connected,
+/// and `SNAK_DEMO_CAMERA=1` with the camera on in it, for screenshots of
+/// the call view.
+const SNAK_DEMO_CALL_ACTIVE: &str = "SNAK_DEMO_CALL_ACTIVE";
+const SNAK_DEMO_CAMERA: &str = "SNAK_DEMO_CAMERA";
+const DEMO_CALL_ID: &str = "demo-call";
+/// The first of each is the system default.
+const DEMO_MICROPHONES: [&str; 2] = ["MacBook Pro Microphone", "Studio USB Microphone"];
+const DEMO_SPEAKERS: [&str; 3] = [
+    "MacBook Pro Speakers",
+    "Studio Headphones",
+    "Meeting Room Display",
+];
+const DEMO_CAMERAS: [&str; 2] = ["FaceTime HD Camera", "Desk Camera"];
+/// A speaker another app holds: switching to it in a call fails, so the
+/// error path can be tried offline.
+const DEMO_BUSY_SPEAKER: &str = "Meeting Room Display";
 const DEMO_CALL_AFTER: Duration = Duration::from_secs(5);
 const DEMO_RING_FOR: Duration = Duration::from_secs(30);
 const DEMO_PICKS_UP_AFTER: Duration = Duration::from_secs(2);
@@ -142,6 +159,20 @@ pub struct DemoBackend {
     events: Mutex<Option<mpsc::Sender<Event>>>,
     video: RemoteVideo,
     cameras_on: Mutex<HashSet<CallId>>,
+    /// Chosen devices by name; a kind left out uses the first of its list.
+    devices: Mutex<HashMap<DeviceKind, String>>,
+}
+
+fn demo_devices(kind: DeviceKind) -> &'static [&'static str] {
+    match kind {
+        DeviceKind::Microphone => &DEMO_MICROPHONES,
+        DeviceKind::Speaker => &DEMO_SPEAKERS,
+        DeviceKind::Camera => &DEMO_CAMERAS,
+    }
+}
+
+fn env_is_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
 /// The newest far-end picture of each call with video, shared with the
@@ -155,6 +186,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl DemoBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Where in its list the device of `kind` in use sits: the chosen one,
+    /// or the default (0) when none is chosen or the choice isn't plugged in.
+    fn device_in_use(&self, kind: DeviceKind) -> usize {
+        lock(&self.devices)
+            .get(&kind)
+            .and_then(|name| demo_devices(kind).iter().position(|d| d == name))
+            .unwrap_or(0)
     }
 
     // A poisoned lock only means a panic elsewhere; the data is still usable.
@@ -232,7 +272,9 @@ impl Default for DemoBackend {
             events: Mutex::new(None),
             video: RemoteVideo::default(),
             cameras_on: Mutex::new(HashSet::new()),
+            devices: Mutex::new(HashMap::new()),
         }
+        .with_connected_call()
     }
 }
 
@@ -488,7 +530,42 @@ impl ChatBackend for DemoBackend {
     }
 
     fn local_video(&self, call: &CallId) -> Option<VideoFrame> {
-        lock(&self.cameras_on).contains(call).then(demo_self_view)
+        let camera = self.device_in_use(DeviceKind::Camera);
+        lock(&self.cameras_on)
+            .contains(call)
+            .then(|| demo_self_view(camera))
+    }
+
+    fn list_devices(&self) -> BoxFuture<'_, CallDevices> {
+        let names = |kind| demo_devices(kind).iter().map(|d| d.to_string()).collect();
+        let devices = CallDevices {
+            microphones: names(DeviceKind::Microphone),
+            speakers: names(DeviceKind::Speaker),
+            cameras: names(DeviceKind::Camera),
+        };
+        Box::pin(async move { Ok(devices) })
+    }
+
+    fn set_device<'a>(&'a self, kind: DeviceKind, name: Option<&'a str>) -> BoxFuture<'a, ()> {
+        let in_call = !lock(&self.video).is_empty();
+        if in_call && kind == DeviceKind::Speaker && name == Some(DEMO_BUSY_SPEAKER) {
+            return Box::pin(async {
+                Err(ChatError::Other(
+                    "that speaker didn't open: another app is using it".into(),
+                ))
+            });
+        }
+        let mut devices = lock(&self.devices);
+        match name {
+            Some(name) => devices.insert(kind, name.to_string()),
+            None => devices.remove(&kind),
+        };
+        Box::pin(async { Ok(()) })
+    }
+
+    fn connected_call(&self) -> Option<(CallId, String)> {
+        env_is_on(SNAK_DEMO_CALL_ACTIVE)
+            .then(|| (CallId(DEMO_CALL_ID.into()), person("maja").to_string()))
     }
 
     fn hang_up<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
@@ -561,6 +638,9 @@ impl ChatBackend for DemoBackend {
             if let Some(after) = demo_call_after() {
                 tokio::spawn(ring_once(tx.clone(), after));
             }
+            if let Some(backend) = weak.upgrade() {
+                backend.start_connected_call();
+            }
             // A still workspace for screenshots: nothing arrives mid-capture.
             // Waiting forever with `tx` in scope keeps the stream open, so the
             // app still reads as live.
@@ -583,6 +663,29 @@ impl ChatBackend for DemoBackend {
             }
         });
         rx
+    }
+}
+
+impl DemoBackend {
+    /// With `SNAK_DEMO_CALL_ACTIVE=1`, sets up the call
+    /// [`ChatBackend::connected_call`] names before the app can ask about
+    /// it, with the camera on when `SNAK_DEMO_CAMERA=1`, so the app's
+    /// camera button and self-view agree from the start.
+    fn with_connected_call(self) -> Self {
+        if let Some((call, _)) = self.connected_call() {
+            if env_is_on(SNAK_DEMO_CAMERA) {
+                lock(&self.cameras_on).insert(call.clone());
+            }
+            lock(&self.video).insert(call, None);
+        }
+        self
+    }
+
+    /// Starts drawing the far end of the connected call, if there is one.
+    fn start_connected_call(&self) {
+        if let Some((call, _)) = self.connected_call() {
+            tokio::spawn(draw_far_end(self.video.clone(), call));
+        }
     }
 }
 
@@ -676,21 +779,32 @@ fn demo_frame(sequence: u64) -> VideoFrame {
 const DEMO_SELF_VIEW_WIDTH: u32 = 128;
 const DEMO_SELF_VIEW_HEIGHT: u32 = 72;
 
-/// The user's own camera: a pale head and shoulders on teal. It never
-/// changes, so it keeps one sequence number.
-fn demo_self_view() -> VideoFrame {
+/// Background of the self-view per demo camera, as BGR: teal, then plum.
+const DEMO_CAMERA_BACKGROUNDS: [(u8, u8, u8); 2] = [(0x80, 0x70, 0x20), (0x70, 0x30, 0x68)];
+
+/// The user's own camera as the camera sends it: a pale head and
+/// shoulders, with a yellow lamp on the picture's left so a mirrored
+/// self-view shows. Each camera has its own background and keeps one
+/// sequence number, so switching cameras changes the picture.
+fn demo_self_view(camera: usize) -> VideoFrame {
     let (w, h) = (DEMO_SELF_VIEW_WIDTH, DEMO_SELF_VIEW_HEIGHT);
     let head = (i64::from(w / 2), i64::from(h * 2 / 5), i64::from(h / 5));
+    let lamp = (i64::from(w / 8), i64::from(h / 4), i64::from(h / 8));
+    let background = DEMO_CAMERA_BACKGROUNDS[camera % DEMO_CAMERA_BACKGROUNDS.len()];
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (i64::from(x) - head.0, i64::from(y) - head.1);
             let in_head = dx * dx + dy * dy <= head.2 * head.2;
             let in_shoulders = y > h * 7 / 10 && dx.abs() < i64::from(w / 4);
+            let (lx, ly) = (i64::from(x) - lamp.0, i64::from(y) - lamp.1);
+            let in_lamp = lx * lx + ly * ly <= lamp.2 * lamp.2;
             let (b, g, r) = if in_head || in_shoulders {
                 (0xc8, 0xd8, 0xf0)
+            } else if in_lamp {
+                (0x30, 0xd0, 0xf8)
             } else {
-                (0x80, 0x70, 0x20)
+                background
             };
             bgra.extend_from_slice(&[b, g, r, 0xff]);
         }
@@ -699,7 +813,7 @@ fn demo_self_view() -> VideoFrame {
         width: w,
         height: h,
         bgra: bgra.into(),
-        sequence: 1,
+        sequence: 1 + camera as u64,
     }
 }
 
@@ -717,7 +831,7 @@ fn demo_call_after() -> Option<Duration> {
 
 async fn ring_once(tx: mpsc::Sender<Event>, after: Duration) {
     tokio::time::sleep(after).await;
-    let call = CallId("demo-call".into());
+    let call = CallId(DEMO_CALL_ID.into());
     let ringing = Event::IncomingCall {
         call: call.clone(),
         caller: "Maja Holm".into(),
@@ -1206,6 +1320,51 @@ mod tests {
         block_on(backend.set_camera(&call, false)).expect("off");
         assert!(!lock(&backend.cameras_on).contains(&call));
         assert!(backend.local_video(&call).is_none());
+    }
+
+    #[test]
+    fn devices_are_listed_and_the_chosen_one_is_used() {
+        let backend = DemoBackend::default();
+        let devices = block_on(backend.list_devices()).expect("lists");
+        assert_eq!(devices.cameras, DEMO_CAMERAS);
+        assert_eq!(devices.speakers.len(), DEMO_SPEAKERS.len());
+        assert_eq!(backend.device_in_use(DeviceKind::Camera), 0);
+        block_on(backend.set_device(DeviceKind::Camera, Some("Desk Camera"))).expect("set");
+        assert_eq!(backend.device_in_use(DeviceKind::Camera), 1);
+        block_on(backend.set_device(DeviceKind::Camera, None)).expect("set");
+        assert_eq!(backend.device_in_use(DeviceKind::Camera), 0);
+    }
+
+    #[test]
+    fn a_chosen_device_that_is_missing_falls_back_to_the_default() {
+        let backend = DemoBackend::default();
+        block_on(backend.set_device(DeviceKind::Microphone, Some("Unplugged headset")))
+            .expect("set");
+        assert_eq!(backend.device_in_use(DeviceKind::Microphone), 0);
+    }
+
+    #[test]
+    fn switching_cameras_changes_the_self_view() {
+        let backend = DemoBackend::default();
+        let call = CallId(DEMO_CALL_ID.into());
+        block_on(backend.set_camera(&call, true)).expect("on");
+        let first = backend.local_video(&call).expect("a self-view");
+        block_on(backend.set_device(DeviceKind::Camera, Some("Desk Camera"))).expect("set");
+        let second = backend.local_video(&call).expect("a self-view");
+        assert_ne!(first.sequence, second.sequence);
+        assert_ne!(first.bgra, second.bgra);
+    }
+
+    #[test]
+    fn the_self_view_is_not_symmetric_so_mirroring_shows() {
+        let own = demo_self_view(0);
+        let w = own.width as usize;
+        let pixel = |x: usize, y: usize| {
+            let at = (y * w + x) * 4;
+            own.bgra[at..at + 4].to_vec()
+        };
+        let y = own.height as usize / 4;
+        assert_ne!(pixel(w / 8, y), pixel(w - 1 - w / 8, y));
     }
 
     #[test]

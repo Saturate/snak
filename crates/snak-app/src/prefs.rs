@@ -1,10 +1,12 @@
-//! Sidebar organisation that only exists in Snak: stars, sections, hide and mute.
-//! Teams has no server-side place for these, so they live in a local file.
+//! Sidebar organisation that only exists in Snak: stars, sections, hide and
+//! mute, and the devices calls use. Teams has no server-side place for
+//! these, so they live in a local file, one per backend.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use snak_chat::DeviceKind;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +24,37 @@ pub struct Prefs {
     pub thread_width: Option<f32>,
     /// Conversations and teams (see [`team_key`]) left out of the timeline.
     pub timeline_excluded: HashSet<String>,
+    pub call_devices: CallDeviceChoice,
+}
+
+/// The microphone, speaker and camera calls use, by the name the system
+/// gives them; `None` follows the system default. Per backend, so picking
+/// a demo device never replaces the real choice.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallDeviceChoice {
+    pub microphone: Option<String>,
+    pub speaker: Option<String>,
+    pub camera: Option<String>,
+}
+
+impl CallDeviceChoice {
+    pub fn get(&self, kind: DeviceKind) -> Option<&str> {
+        match kind {
+            DeviceKind::Microphone => self.microphone.as_deref(),
+            DeviceKind::Speaker => self.speaker.as_deref(),
+            DeviceKind::Camera => self.camera.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, kind: DeviceKind, name: Option<String>) {
+        let slot = match kind {
+            DeviceKind::Microphone => &mut self.microphone,
+            DeviceKind::Speaker => &mut self.speaker,
+            DeviceKind::Camera => &mut self.camera,
+        };
+        *slot = name;
+    }
 }
 
 /// Sidebar groups and whole teams share one key space with conversations,
@@ -65,8 +98,12 @@ pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &std::path::
 }
 
 impl Prefs {
-    /// One file per backend, so the demo workspace never touches real settings.
+    /// One file per backend, so the demo workspace never touches real
+    /// settings. Tests get none, so they never read or write the user's.
     fn path(profile: &str) -> Option<PathBuf> {
+        if cfg!(test) {
+            return None;
+        }
         let home = std::env::home_dir()?;
         let slug: String = profile
             .chars()
@@ -246,6 +283,21 @@ mod tests {
         assert!(prefs.timeline_excluded.contains("team:t1"));
         prefs.toggle_timeline_excluded("team:t1");
         assert!(prefs.timeline_excluded.is_empty());
+    }
+
+    #[test]
+    fn device_choices_round_trip_by_name() {
+        let mut prefs = Prefs::default();
+        prefs
+            .call_devices
+            .set(DeviceKind::Camera, Some("Desk Camera".into()));
+        let saved = serde_json::to_string(&prefs).expect("saves");
+        let loaded: Prefs = serde_json::from_str(&saved).expect("loads");
+        assert_eq!(
+            loaded.call_devices.get(DeviceKind::Camera),
+            Some("Desk Camera")
+        );
+        assert_eq!(loaded.call_devices.get(DeviceKind::Microphone), None);
     }
 
     #[test]

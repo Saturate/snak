@@ -9,7 +9,9 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Gate before saying "done" (CI's lint job runs it with `--no-test`; there the changeset steps skip and `changeset-check.yml` covers them) | `scripts/check.sh` (`--no-test` to skip tests) |
 | Run against the demo workspace, no account | `cargo run -p snak-app -- --demo` |
 | Still demo, opened on a conversation, fixed size | `SNAK_DEMO_STILL=1 SNAK_OPEN=eng-backend SNAK_WINDOW_SIZE=1024x704 cargo run -p snak-app -- --demo` |
+| Whole calls end to end without an account: a fake Teams on loopback and a real media session as the far end | `cargo test -p snak-teams --features calls` (`crates/snak-teams/src/call_control/e2e.rs`) |
 | Demo that rings, for call UI work | `SNAK_DEMO_CALL=5 cargo run -p snak-app -- --demo`: Maja calls 5 s after start and stops ringing 30 s later |
+| Demo already in a call, camera on | `SNAK_DEMO_CALL_ACTIVE=1 SNAK_DEMO_CAMERA=1 cargo run -p snak-app --features calls -- --demo` |
 | Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas`, or `timeline` |
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |

@@ -20,6 +20,10 @@ const TEAMS: &str = "https://teams.microsoft.com";
 const GRAPH_BATCH_LIMIT: usize = 20;
 // Skype tokens share the access token cache; this key can never collide with a scope URL.
 const SKYPE_TOKEN_KEY: &str = "skypetoken";
+#[cfg(all(test, feature = "calls"))]
+pub(crate) const TEST_BEARER_TOKEN: &str = "test-bearer-token";
+#[cfg(all(test, feature = "calls"))]
+pub(crate) const TEST_SKYPE_TOKEN: &str = "test-skype-token";
 
 pub struct SearchHit {
     pub conversation_id: String,
@@ -60,6 +64,33 @@ impl TeamsClient {
             .get_json(scope::GRAPH, "https://graph.microsoft.com/v1.0/me")
             .await?;
         Ok(client)
+    }
+
+    /// A signed-in client for tests: fixed tokens that never expire within a
+    /// test, so nothing reaches the token endpoint or the Keychain.
+    #[cfg(all(test, feature = "calls"))]
+    pub(crate) fn signed_in_for_tests(id: &str, display_name: &str) -> Self {
+        let token = |value: &str| AccessToken {
+            value: value.to_string(),
+            expires_at: Instant::now() + Duration::from_secs(3600),
+        };
+        let tokens = HashMap::from([
+            (scope::CHAT, token(TEST_BEARER_TOKEN)),
+            (SKYPE_TOKEN_KEY, token(TEST_SKYPE_TOKEN)),
+        ]);
+        Self {
+            http: reqwest::Client::new(),
+            refresh_token: Mutex::new(String::new()),
+            tokens: Mutex::new(tokens),
+            region: "emea".into(),
+            me: Me {
+                id: id.to_string(),
+                display_name: Some(display_name.to_string()),
+                mail: None,
+                user_principal_name: None,
+            },
+            store_epoch: 0,
+        }
     }
 
     pub fn me(&self) -> &Me {

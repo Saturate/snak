@@ -187,14 +187,16 @@ impl CameraSource {
         Ok(source)
     }
 
-    /// The default camera, set up for a call.
+    /// The camera called `name`, or the first one when none is asked for
+    /// or none has that name, set up for a call.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    pub fn open_default(
+    pub fn open(
+        name: Option<String>,
         clock: Arc<VideoClock>,
         preview: Option<LatestPicture>,
     ) -> anyhow::Result<Self> {
         Self::start(
-            webcam::Webcam::open_default,
+            move || webcam::Webcam::open(name.as_deref()),
             EncoderSettings::CALL,
             clock,
             preview,
@@ -368,6 +370,32 @@ fn stride_for(row: usize, rows: usize, len: usize) -> Option<usize> {
     (len >= tight && len - tight < row).then_some(row)
 }
 
+/// Names of the cameras, for choosing one, numbered where two share a
+/// name. Names can identify a person, so show them and never log them.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn camera_names() -> Vec<String> {
+    webcam::names()
+}
+
+/// The name of the camera [`CameraSource::open`] would open for `name`:
+/// that one while it is listed, else the first. `None` with no camera.
+/// Two choices with the same answer open the same device.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn camera_in_use(name: Option<&str>) -> Option<String> {
+    in_use(webcam::names(), name)
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code, reason = "only the webcam backends list cameras")
+)]
+fn in_use(names: Vec<String>, wanted: Option<&str>) -> Option<String> {
+    match wanted {
+        Some(wanted) if names.iter().any(|n| n == wanted) => Some(wanted.to_string()),
+        _ => names.into_iter().next(),
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod webcam {
     use std::sync::mpsc;
@@ -375,11 +403,13 @@ mod webcam {
 
     use nokhwa::Camera;
     use nokhwa::utils::{
-        CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+        ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
+        Resolution,
     };
 
     use super::{FrameGrabber, stride_for};
     use crate::encode::{PixelFormat, RawFrame};
+    use crate::{find_labelled, labelled};
 
     /// How long to wait for the user to answer the system's camera prompt.
     const PERMISSION_WAIT: Duration = Duration::from_secs(60);
@@ -427,10 +457,38 @@ mod webcam {
         format: PixelFormat,
     }
 
+    /// The cameras the system lists, in its order, the first being the
+    /// one [`CameraIndex::Index`] 0 opens.
+    pub(super) fn names() -> Vec<String> {
+        let cameras = nokhwa::query(ApiBackend::Auto).unwrap_or_default();
+        labelled(
+            cameras
+                .into_iter()
+                .map(|info| (Some(info.human_name()), ())),
+        )
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect()
+    }
+
+    /// Which camera to open: the one called `name`, else the first.
+    fn index_for(name: Option<&str>) -> CameraIndex {
+        name.and_then(|wanted| {
+            let cameras = nokhwa::query(ApiBackend::Auto).ok()?;
+            find_labelled(
+                cameras
+                    .into_iter()
+                    .map(|info| (Some(info.human_name()), info.index().clone())),
+                wanted,
+            )
+        })
+        .unwrap_or(CameraIndex::Index(0))
+    }
+
     impl Webcam {
-        pub(super) fn open_default() -> anyhow::Result<Self> {
+        pub(super) fn open(name: Option<&str>) -> anyhow::Result<Self> {
             ensure_permission()?;
-            let index = CameraIndex::Index(0);
+            let index = index_for(name);
             for request in requests() {
                 let request = RequestedFormat::with_formats(request, &READABLE);
                 let Ok(mut camera) = Camera::new(index.clone(), request) else {
@@ -751,6 +809,18 @@ mod tests {
         assert_eq!(stride_for(640, 360, 640 * 360 - 1), None);
         assert_eq!(stride_for(640, 360, 700 * 360), None);
         assert_eq!(stride_for(0, 360, 0), None);
+    }
+
+    #[test]
+    fn the_camera_in_use_is_the_chosen_one_while_listed_else_the_first() {
+        let names = || vec!["FaceTime HD".to_string(), "Desk".to_string()];
+        assert_eq!(in_use(names(), Some("Desk")).as_deref(), Some("Desk"));
+        assert_eq!(in_use(names(), None).as_deref(), Some("FaceTime HD"));
+        assert_eq!(
+            in_use(names(), Some("Gone")).as_deref(),
+            Some("FaceTime HD")
+        );
+        assert_eq!(in_use(Vec::new(), None), None);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

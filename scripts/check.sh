@@ -79,8 +79,10 @@ changeset() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step calls cargo clippy -p snak-app --all-targets --features calls -- -D warnings
+step teams-lint cargo clippy -p snak-teams --all-targets --features calls -- -D warnings
 $run_tests && step test cargo test --workspace
 $run_tests && step calls-test cargo test -p snak-calls -p snak-media --all-features
+$run_tests && step teams-calls cargo test -p snak-teams --features calls
 step layering layering
 step changeset changeset
 if command -v changesetter >/dev/null; then

@@ -28,6 +28,8 @@ pub struct SdpOfferInfo {
 /// Extracted video-specific fields from the SDP offer.
 #[derive(Debug, Clone)]
 pub struct SdpVideoInfo {
+    /// The m-line's port; 0 means the video is refused or turned off.
+    pub port: u16,
     pub ice_ufrag: String,
     pub ice_pwd: String,
     pub crypto_lines: Vec<String>,
@@ -69,6 +71,7 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
     let mut vid_candidate_ip = String::new();
     let mut vid_candidate_port: u16 = 0;
     let mut vid_formats: Vec<u8> = Vec::new();
+    let mut vid_port: u16 = 0;
     let mut vid_rtpmaps: Vec<(u8, String)> = Vec::new();
     let mut has_video = false;
 
@@ -89,6 +92,11 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
         } else if line.starts_with("m=video") {
             section = Section::Video;
             if !has_video {
+                vid_port = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|port| port.parse().ok())
+                    .unwrap_or(0);
                 vid_formats = line
                     .split_whitespace()
                     .skip(3)
@@ -167,6 +175,7 @@ pub fn parse_sdp_offer(blob: &str) -> Result<SdpOfferInfo> {
 
     let video = if has_video {
         Some(SdpVideoInfo {
+            port: vid_port,
             ice_ufrag: if vid_ice_ufrag.is_empty() {
                 ice_ufrag.clone()
             } else {
@@ -1322,6 +1331,15 @@ a=rtpmap:8 PCMA/8000\r\n";
                 microsoft_svc: true,
             })
         );
+    }
+
+    #[test]
+    fn the_video_m_lines_port_tells_a_refused_video() {
+        let live = "a=ice-ufrag:a\r\nm=audio 1 RTP/SAVP 0\r\nm=video 5002 RTP/SAVP 96\r\n";
+        let refused = "a=ice-ufrag:a\r\nm=audio 1 RTP/SAVP 0\r\nm=video 0 RTP/SAVP 96\r\n";
+        let port = |sdp: &str| parse_sdp_offer(sdp).expect("parses").video.map(|v| v.port);
+        assert_eq!(port(live), Some(5002));
+        assert_eq!(port(refused), Some(0));
     }
 
     #[test]

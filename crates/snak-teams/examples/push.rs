@@ -63,6 +63,7 @@ async fn main() {
             Event::CallStopped(_) => println!("{elapsed:?}: call stopped ringing"),
             Event::CallConnected { .. } => println!("{elapsed:?}: call connected"),
             Event::CallEnded(_) => println!("{elapsed:?}: call ended"),
+            Event::CallDeviceFailed { .. } => println!("{elapsed:?}: call device failed"),
             Event::MissedUpdates => println!("{elapsed:?}: missed updates"),
         }
         total += 1;

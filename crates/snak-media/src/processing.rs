@@ -45,7 +45,9 @@ impl EchoReference {
         samples.extend(played);
     }
 
-    fn clear(&self) {
+    /// Forgets what was played, for when another speaker takes over and
+    /// the old one's sound shouldn't be cancelled any more.
+    pub fn clear(&self) {
         self.lock().clear();
     }
 

@@ -42,7 +42,7 @@ serde_json = "1"
 snak-chat = { path = "../snak-chat" }
 snak-demo = { path = "../snak-demo" }
 snak-teams = { path = "../snak-teams" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 

@@ -1,0 +1,293 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Teams' calling service on loopback: a small HTTP/1.1 server that
+//! answers the POSTs [`TeamsCalls`](crate::calls::TeamsCalls) makes once it
+//! is rerouted here, and records each one for the tests to read.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::calls::REROUTED_HOST;
+use crate::client::{TEST_BEARER_TOKEN, TEST_SKYPE_TOKEN};
+
+pub(crate) const FLIGHTPROXY_HOST: &str = "api.flightproxy.teams.microsoft.com";
+/// A Microsoft host other than FlightProxy, where only the Skype token goes.
+pub(crate) const CONTROLLER_HOST: &str = "api.cc.skype.com";
+pub(crate) const EPCONV_PATH: &str = "/api/v2/epconv";
+pub(crate) const CONVERSATION_PATH: &str = "/conv/c1";
+pub(crate) const LEAVE_PATH: &str = "/conv/c1/leave";
+const RELAY_TOKEN_PATH: &str = "/api/v2/ep/relay/token";
+const WAIT: Duration = Duration::from_secs(5);
+
+/// A link on FlightProxy, as Teams hands them out.
+pub(crate) fn flightproxy(path: &str) -> String {
+    format!("https://{FLIGHTPROXY_HOST}{path}")
+}
+
+pub(crate) fn controller(path: &str) -> String {
+    format!("https://{CONTROLLER_HOST}{path}")
+}
+
+/// The tenant's service map, pointing `epconv` at FlightProxy.
+pub(crate) fn region_gtms() -> Value {
+    json!({ "calling_conversationServiceUrl": flightproxy(EPCONV_PATH) })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Token {
+    Bearer,
+    Skype,
+    None,
+    /// A token header whose value isn't the test client's token.
+    Unexpected,
+}
+
+/// One POST as the server saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// The host the request was meant for before it was rerouted here.
+    pub(crate) host: String,
+    pub(crate) token: Token,
+    pub(crate) body: Value,
+    /// When the server read it.
+    pub(crate) at: Instant,
+}
+
+impl Request {
+    /// The SDP in the body at `pointer`.
+    pub(crate) fn sdp(&self, pointer: &str) -> String {
+        self.body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{} carries no SDP at {pointer}", self.path))
+            .to_string()
+    }
+
+    pub(crate) fn link(&self, pointer: &str) -> String {
+        self.body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{} carries no link at {pointer}", self.path))
+            .to_string()
+    }
+}
+
+/// How the service answers where Teams' answers differ between calls.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Service {
+    /// The `epconv` answer carries a link to leave the conversation.
+    pub(crate) leave: bool,
+}
+
+pub(crate) struct FakeTeams {
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl FakeTeams {
+    pub(crate) fn start() -> Self {
+        Self::start_with(Service::default())
+    }
+
+    pub(crate) fn start_with(service: Service) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
+        let addr = listener.local_addr().expect("listener address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let log = log.clone();
+                std::thread::spawn(move || serve(stream, &log, service));
+            }
+        });
+        Self { addr, requests }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn requests(&self) -> Vec<Request> {
+        self.requests.lock().expect("request log").clone()
+    }
+
+    /// The paths posted so far, in order.
+    pub(crate) fn paths(&self) -> Vec<String> {
+        self.requests().into_iter().map(|r| r.path).collect()
+    }
+
+    pub(crate) fn find(&self, path: &str) -> Option<Request> {
+        self.requests().into_iter().find(|r| r.path == path)
+    }
+
+    /// Every POST to `path` so far, in order.
+    pub(crate) fn all(&self, path: &str) -> Vec<Request> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .collect()
+    }
+
+    /// Waits for the first POST to `path`.
+    pub(crate) async fn wait_for(&self, path: &str) -> Request {
+        let started = Instant::now();
+        loop {
+            if let Some(request) = self.find(path) {
+                return request;
+            }
+            assert!(
+                started.elapsed() < WAIT,
+                "nothing was posted to {path}; saw {:?}",
+                self.paths()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Every request carried a token, and the bearer token only ever went
+    /// to FlightProxy.
+    pub(crate) fn assert_tokens_stayed_put(&self) {
+        for request in self.requests() {
+            assert_eq!(request.method, "POST", "{}", request.path);
+            assert_ne!(request.token, Token::None, "{} had no token", request.path);
+            assert_ne!(
+                request.token,
+                Token::Unexpected,
+                "{} carried a token the test client doesn't hold",
+                request.path
+            );
+            if request.token == Token::Bearer {
+                assert_eq!(
+                    request.host, FLIGHTPROXY_HOST,
+                    "the bearer token went to {} for {}",
+                    request.host, request.path
+                );
+            }
+        }
+    }
+}
+
+/// What the service answers for `path`.
+fn respond(path: &str, service: Service) -> (u16, Value) {
+    if path == RELAY_TOKEN_PATH {
+        return (404, json!({ "message": "no relay in tests" }));
+    }
+    if path == EPCONV_PATH {
+        let mut answer = json!({ "conversationController": flightproxy(CONVERSATION_PATH) });
+        if service.leave {
+            answer["links"] = json!({ "leave": flightproxy(LEAVE_PATH) });
+        }
+        return (201, answer);
+    }
+    if let Some(call) = path
+        .strip_prefix("/cc/v1/forked/")
+        .and_then(|p| p.strip_suffix("/attach"))
+    {
+        let incoming = |end: &str| flightproxy(&format!("/cc/v1/incoming/{call}/{end}"));
+        return (
+            200,
+            json!({
+                "callInvitation": {
+                    "callModalities": ["audio"],
+                    "links": {
+                        "progress": incoming("progress"),
+                        "mediaAnswer": incoming("mediaAnswer"),
+                        "acceptance": incoming("accept"),
+                        "callLeg": incoming("reject"),
+                    },
+                    "mediaContent": null,
+                },
+            }),
+        );
+    }
+    if let Some(call) = path
+        .strip_prefix("/cc/v1/incoming/")
+        .and_then(|p| p.strip_suffix("/accept"))
+    {
+        return (
+            200,
+            json!({
+                "callAcceptanceAcknowledgement": {
+                    "links": { "callLeg": flightproxy(&format!("/cc/v1/active/{call}/leg")) },
+                    "callKeepAliveInterval": 2700,
+                },
+            }),
+        );
+    }
+    (200, json!({}))
+}
+
+fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: Service) {
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let mut length = 0;
+        let mut host = String::new();
+        let mut token = Token::None;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            let Some((name, value)) = header.split_once(':') else {
+                continue;
+            };
+            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+            match name.as_str() {
+                "content-length" => length = value.parse().unwrap_or(0),
+                n if n == REROUTED_HOST => host = value.to_string(),
+                "authorization" if value == format!("Bearer {TEST_BEARER_TOKEN}") => {
+                    token = Token::Bearer;
+                }
+                "x-skypetoken" if value == TEST_SKYPE_TOKEN => token = Token::Skype,
+                "authorization" | "x-skypetoken" => token = Token::Unexpected,
+                _ => {}
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let path_only = path.split('?').next().unwrap_or_default().to_string();
+        let (status, answer) = respond(&path_only, service);
+        log.lock().expect("request log").push(Request {
+            method,
+            path: path_only,
+            host,
+            token,
+            body,
+            at: Instant::now(),
+        });
+        let answer = answer.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        );
+        if writer.write_all(response.as_bytes()).is_err() {
+            return;
+        }
+    }
+}

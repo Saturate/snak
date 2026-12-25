@@ -48,6 +48,9 @@ const HEARD_FRAMES: usize = 10;
 /// A second microphone the user can switch to, and the tone it hears.
 const DESK_MICROPHONE: &str = "Desk microphone";
 const DESK_TONE_HZ: f64 = 700.0;
+/// How long the far end may take to get its first frames of a stream:
+/// the two ends start sending at different moments, later on a busy runner.
+const MUTED_STREAM_WAIT: Duration = Duration::from_secs(10);
 /// Leaves time for something that shouldn't happen to show.
 const QUIET: Duration = Duration::from_millis(300);
 
@@ -774,7 +777,12 @@ async fn a_mute_while_ringing_holds_once_the_far_end_picks_up() {
         snak.heard.loud_since(from) >= HEARD_FRAMES
     })
     .await;
-    assert!(far_call.heard.len() >= HEARD_FRAMES);
+    until_within(
+        MUTED_STREAM_WAIT,
+        "the far end to get Snak's muted stream",
+        || far_call.heard.len() >= HEARD_FRAMES,
+    )
+    .await;
     assert_eq!(far_call.heard.loud_since(0), 0, "a muted call sent sound");
     snak.control.set_muted(&id, false).expect("unmute");
     hear_each_other(&snak, &far_call).await;

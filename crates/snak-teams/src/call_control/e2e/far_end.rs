@@ -4,24 +4,27 @@
 
 //! The other person in a call: a real [`MediaSession`] on loopback that
 //! offers or answers in SDP, runs ICE as the peer, sends a tone and, with
-//! video, a synthetic camera, and keeps what it hears and sees.
+//! video, a synthetic camera, and keeps what it hears and sees. It keys
+//! media with SDES, or with DTLS only, as Teams does.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use snak_calls::camera::{CameraSource, FrameGrabber, Grab};
 use snak_calls::decode::{DecodingSink, LatestPicture};
+use snak_calls::dtls::{DtlsIdentity, DtlsParams, Setup};
 use snak_calls::encode::{EncoderSettings, PixelFormat, RawFrame};
 use snak_calls::ice::{self, IceAgent, IceCredentials};
 use snak_calls::media::{
-    AudioSink, AudioSource, MediaSession, SessionConfig, ToneSource, VideoConfig, VideoTransport,
+    AudioSink, AudioSource, Keying, MediaSession, SessionConfig, ToneSource, VideoConfig,
+    VideoTransport,
 };
 use snak_calls::sdp;
 use snak_calls::srtp;
 use snak_calls::video::{self, VideoClock};
 use tokio::net::UdpSocket;
 
-use super::super::{RemoteMedia, RemoteVideo};
+use super::super::{FarSdp, RemoteKeys, RemoteMedia, RemoteVideo};
 use crate::call_audio::{LiveSink, LiveSource};
 
 /// What the far end says; Snak's side of a test call says [`NEAR_TONE_HZ`].
@@ -183,25 +186,63 @@ impl Transport {
     }
 }
 
+/// How the far end keys its media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keys {
+    /// `a=crypto` lines, as ost's peers did.
+    Sdes,
+    /// A fingerprint and `a=setup` on every m-line and no SDES key, as
+    /// Teams offers and answers; its offers say `passive`.
+    DtlsOnly,
+}
+
+/// The `a=setup` Teams' offers carry.
+const TEAMS_OFFER_SETUP: Setup = Setup::Passive;
+
 pub(crate) struct FarEnd {
     audio: Transport,
     video: Option<Transport>,
+    keys: Keys,
+    identity: Arc<DtlsIdentity>,
+    /// The last SDP exchange started from our offer, so Snak's SDP is an
+    /// answer.
+    offered: bool,
 }
 
 impl FarEnd {
     pub(crate) async fn new(video: bool) -> Self {
+        Self::keyed(video, Keys::Sdes).await
+    }
+
+    pub(crate) async fn keyed(video: bool, keys: Keys) -> Self {
         let audio = Transport::bind().await;
         let video = if video {
             Some(Transport::bind().await)
         } else {
             None
         };
-        Self { audio, video }
+        Self {
+            audio,
+            video,
+            keys,
+            identity: Arc::new(DtlsIdentity::generate().expect("a DTLS certificate")),
+            offered: false,
+        }
+    }
+
+    /// The far end's certificate, whose fingerprint its SDP carries.
+    pub(crate) fn identity(&self) -> &Arc<DtlsIdentity> {
+        &self.identity
     }
 
     /// The far end's offer, as a caller's client sends it.
     pub(crate) fn offer(&mut self) -> String {
-        match &mut self.video {
+        self.offered = true;
+        let dtls = (self.keys == Keys::DtlsOnly).then(|| sdp::OfferDtls {
+            fingerprint: self.identity.fingerprint(),
+            setup: TEAMS_OFFER_SETUP,
+        });
+        let offer = match &mut self.video {
             None => {
                 let offer = sdp::generate_sdp_offer(
                     "127.0.0.1",
@@ -209,6 +250,7 @@ impl FarEnd {
                     &self.audio.ice.ufrag,
                     &self.audio.ice.pwd,
                     &self.audio.candidates,
+                    dtls,
                 );
                 self.audio.crypto = Some(offer.crypto_line);
                 offer.sdp
@@ -226,18 +268,34 @@ impl FarEnd {
                     video_candidates: &video.candidates,
                     video_ssrc_base: 7_000,
                     audio_ssrc: 6_000,
+                    dtls,
                 });
                 self.audio.crypto = Some(offer.audio_crypto_line);
                 video.crypto = Some(offer.video_crypto_line);
                 offer.sdp
             }
+        };
+        match self.keys {
+            Keys::Sdes => offer,
+            Keys::DtlsOnly => without_sdes(&offer),
         }
     }
 
     /// The far end's answer to Snak's `offer`.
     pub(crate) fn answer(&mut self, offer: &str) -> String {
+        self.offered = false;
         let audio_crypto = sdp::generate_crypto_line();
         let video_crypto = self.video.as_ref().map(|_| sdp::generate_crypto_line());
+        let (sdes, dtls) = match self.keys {
+            Keys::Sdes => (true, None),
+            Keys::DtlsOnly => (
+                false,
+                Some(sdp::LocalDtls {
+                    fingerprint: self.identity.fingerprint(),
+                    role: None,
+                }),
+            ),
+        };
         let answer = sdp::generate_sdp_answer_to(
             offer,
             &sdp::AnswerParams {
@@ -246,7 +304,8 @@ impl FarEnd {
                     port: self.audio.port,
                     ufrag: &self.audio.ice.ufrag,
                     pwd: &self.audio.ice.pwd,
-                    crypto_line: &audio_crypto,
+                    crypto_line: sdes.then_some(audio_crypto.as_str()),
+                    dtls,
                     candidates: &self.audio.candidates,
                     ssrc: None,
                 },
@@ -258,7 +317,8 @@ impl FarEnd {
                         port: v.port,
                         ufrag: &v.ice.ufrag,
                         pwd: &v.ice.pwd,
-                        crypto_line: crypto,
+                        crypto_line: sdes.then_some(crypto),
+                        dtls,
                         candidates: &v.candidates,
                         ssrc: None,
                     }),
@@ -272,9 +332,38 @@ impl FarEnd {
         answer
     }
 
-    /// Runs ICE against Snak's `remote_sdp` and starts media.
+    /// Which side of the exchange Snak's SDP is.
+    fn snaks_side(&self) -> FarSdp {
+        if self.offered {
+            FarSdp::Answer
+        } else {
+            FarSdp::Offer { current: None }
+        }
+    }
+
+    fn keying(&self, transport: &Transport, keys: &RemoteKeys) -> Keying {
+        match keys {
+            RemoteKeys::Sdes(remote) => Keying::Sdes {
+                local: transport.key(),
+                remote: remote.clone(),
+            },
+            RemoteKeys::Dtls { fingerprint, role } => Keying::Dtls(DtlsParams {
+                identity: self.identity.clone(),
+                remote_fingerprint: fingerprint.clone(),
+                role: *role,
+            }),
+        }
+    }
+
+    /// Runs ICE against Snak's `remote_sdp` and starts media. A DTLS-only
+    /// far end reads past Snak's SDES keys, as its answer did.
     pub(crate) async fn connect(&self, remote_sdp: &str, controlling: bool) -> FarCall {
-        let remote = RemoteMedia::from_sdp(remote_sdp).expect("Snak's SDP has usable audio");
+        let remote_sdp = &match self.keys {
+            Keys::Sdes => remote_sdp.to_string(),
+            Keys::DtlsOnly => without_sdes(remote_sdp),
+        };
+        let remote = RemoteMedia::from_sdp(remote_sdp, self.snaks_side(), None)
+            .expect("Snak's SDP has usable audio");
         let agent = IceAgent::new(self.audio.ice.clone(), remote.ice.clone(), controlling)
             .expect("ICE agent");
         let picture = LatestPicture::default();
@@ -290,8 +379,7 @@ impl FarEnd {
             SessionConfig {
                 socket: self.audio.socket.clone(),
                 remote_addr: path.remote_addr,
-                local_key: self.audio.key(),
-                remote_key: remote.key,
+                keying: self.keying(&self.audio, &remote.keys),
                 ice: Some(ice),
                 video,
                 ssrc: None,
@@ -314,7 +402,7 @@ impl FarEnd {
         picture: LatestPicture,
     ) -> Option<VideoConfig> {
         let local = self.video.as_ref()?;
-        let remote = RemoteVideo::from_sdp(remote_sdp)?;
+        let remote = RemoteVideo::from_sdp(remote_sdp, self.snaks_side(), None)?;
         let agent =
             IceAgent::new(local.ice.clone(), remote.ice.clone(), controlling).expect("ICE agent");
         let path = agent
@@ -340,8 +428,7 @@ impl FarEnd {
             payload_type: remote.format.payload_type,
             wrapping: remote.wrapping(),
             mtu: video::DEFAULT_MTU,
-            local_key: local.key(),
-            remote_key: remote.key,
+            keying: self.keying(local, &remote.keys),
             source: Box::new(camera),
             sink: Box::new(decoder),
             transport: Some(VideoTransport {
@@ -352,6 +439,17 @@ impl FarEnd {
             ssrc: None,
         })
     }
+}
+
+/// `sdp` without its SDES keys.
+pub(crate) fn without_sdes(sdp: &str) -> String {
+    let mut out: String = sdp
+        .lines()
+        .filter(|line| !line.starts_with("a=crypto:"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    out.push_str("\r\n");
+    out
 }
 
 /// The far end's side of a connected call.

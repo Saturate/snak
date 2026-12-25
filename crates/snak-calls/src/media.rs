@@ -16,6 +16,11 @@
 //! A renegotiation can move the far end while the session runs: [`FarEnd`]
 //! restarts ICE against new candidates and switches to a new peer key
 //! without stopping the sources, sinks or SSRCs.
+//!
+//! Keys come from the SDP ([`Keying::Sdes`]) or from a DTLS handshake on
+//! each stream's path ([`Keying::Dtls`]). DTLS records share the socket
+//! too, told apart by their first byte; nothing is sent on a stream until
+//! its keys are agreed.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,10 +29,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
 
+use crate::dtls::{Association, DtlsParams, ExportedKeys, Failure};
 use crate::ice::{self, IceAgent, IceCandidate};
 use crate::rtcp::{self, RtpRecvStats, RtpSendStats};
 use crate::rtp;
@@ -48,6 +54,53 @@ const RTP_PAYLOAD_TYPE_MASK: u8 = 0x7F;
 /// STUN replies an ICE restart can have waiting; more are dropped, as a
 /// lost reply is retried anyway.
 const TAP_CAPACITY: usize = 64;
+/// DTLS records waiting for the handshake; more are dropped, as DTLS
+/// retransmits.
+const DTLS_INBOX_CAPACITY: usize = 64;
+/// How long the DTLS driver sleeps when its handshake asks for no timer.
+const DTLS_IDLE: Duration = Duration::from_secs(3600);
+/// How long a DTLS client that starts over (after a failure, or for a
+/// renegotiation) waits, dropping what arrives, before its first flight:
+/// replies to the flight it gave up on would otherwise reach the new
+/// association, and a client takes only one cookie (HelloVerifyRequest),
+/// bound to the ClientHello it answered.
+const DTLS_RESTART_QUIET: Duration = Duration::from_millis(500);
+
+/// How a stream's SRTP keys are agreed.
+#[derive(Clone)]
+pub enum Keying {
+    /// Both keys came in the SDP, in `a=crypto` lines.
+    Sdes {
+        /// Ours, the one in our SDP.
+        local: SrtpKeyingMaterial,
+        /// The peer's, from its SDP.
+        remote: SrtpKeyingMaterial,
+    },
+    /// A DTLS handshake on the stream's path agrees them.
+    Dtls(DtlsParams),
+}
+
+impl std::fmt::Debug for Keying {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sdes { .. } => f.write_str("Sdes"),
+            Self::Dtls(params) => f.debug_tuple("Dtls").field(&params.role).finish(),
+        }
+    }
+}
+
+/// Where a stream's keys are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Security {
+    /// A DTLS handshake is running; with an earlier one done, media goes on
+    /// under its keys meanwhile.
+    Handshaking,
+    /// Keys are in use.
+    Secured,
+    /// The handshake failed, for the reason given, and the stream has no
+    /// keys anymore, so nothing goes out or comes in on it.
+    Failed(String),
+}
 
 /// A socket of its own for video, when its m-line has its own ICE and port.
 pub struct VideoTransport {
@@ -70,10 +123,9 @@ pub struct VideoConfig {
     pub wrapping: Wrapping,
     /// Largest RTP payload; [`video::DEFAULT_MTU`] suits most paths.
     pub mtu: usize,
-    /// Our SDES key from the video m-line.
-    pub local_key: SrtpKeyingMaterial,
-    /// The peer's SDES key from its video m-line.
-    pub remote_key: SrtpKeyingMaterial,
+    /// From the video m-line. On the audio socket it must key the way audio
+    /// does, and a DTLS video takes the keys of audio's handshake.
+    pub keying: Keying,
     pub source: Box<dyn VideoSource>,
     pub sink: Box<dyn VideoSink>,
     /// `None` shares the audio socket. Teams gives video its own ICE
@@ -117,6 +169,9 @@ pub struct MediaStats {
     pub pli_sent: u64,
     /// PLI and FIR from the peer handed to the [`VideoSource`].
     pub keyframe_requests: u64,
+    /// DTLS associations started over after a protocol failure before
+    /// keys, as a forged record can cause.
+    pub dtls_retries: u64,
 }
 
 /// What a session needs once ICE has picked a path.
@@ -124,10 +179,7 @@ pub struct SessionConfig {
     /// The socket ICE ran on; the session keeps using it.
     pub socket: Arc<UdpSocket>,
     pub remote_addr: SocketAddr,
-    /// Our SDES key, the one in our SDP.
-    pub local_key: SrtpKeyingMaterial,
-    /// The peer's SDES key, from its SDP.
-    pub remote_key: SrtpKeyingMaterial,
+    pub keying: Keying,
     /// Answers the peer's ICE checks during the call. `None` ignores them.
     pub ice: Option<IceAgent>,
     /// `None` makes an audio-only session.
@@ -145,8 +197,70 @@ impl std::fmt::Debug for SessionConfig {
     }
 }
 
+/// One stream's SRTP context, empty until its keys are agreed.
+#[derive(Default)]
+struct StreamKeys(Mutex<Option<SrtpContext>>);
+
+impl StreamKeys {
+    fn new(keying: &Keying) -> Self {
+        match keying {
+            Keying::Sdes { local, remote } => {
+                Self(Mutex::new(Some(srtp::create_context(local, remote))))
+            }
+            Keying::Dtls(_) => Self::default(),
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut SrtpContext) -> Result<T>) -> Result<T> {
+        let mut ctx = lock(&self.0);
+        f(ctx.as_mut().context("no SRTP keys yet")?)
+    }
+
+    fn protect(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::protect(ctx, packet))
+    }
+
+    fn protect_rtcp(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::protect_rtcp(ctx, packet))
+    }
+
+    fn unprotect(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::unprotect(ctx, packet))
+    }
+
+    fn unprotect_rtcp(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::unprotect_rtcp(ctx, packet))
+    }
+
+    fn rekey_remote(&self, remote: &SrtpKeyingMaterial) -> Result<()> {
+        self.with(|ctx| {
+            srtp::rekey_remote(ctx, remote);
+            Ok(())
+        })
+    }
+
+    /// Drops the keys: nothing goes out or comes in until new ones arrive.
+    fn clear(&self) {
+        lock(&self.0).take();
+    }
+
+    /// Keys a finished handshake gave: the first set starts the context;
+    /// a later one replaces ours, and the peer's goes in next to its last
+    /// proven key until it proves itself.
+    fn install(&self, keys: &ExportedKeys) {
+        let mut ctx = lock(&self.0);
+        match ctx.as_mut() {
+            Some(ctx) => {
+                srtp::rekey_local(ctx, &keys.local);
+                srtp::rekey_remote(ctx, &keys.remote);
+            }
+            None => *ctx = Some(srtp::create_context(&keys.local, &keys.remote)),
+        }
+    }
+}
+
 struct Shared {
-    srtp: Mutex<SrtpContext>,
+    srtp: Arc<StreamKeys>,
     stats: Mutex<MediaStats>,
     send: Mutex<RtpSendStats>,
     recv: Mutex<RecvState>,
@@ -154,7 +268,7 @@ struct Shared {
 }
 
 struct VideoShared {
-    srtp: Mutex<SrtpContext>,
+    srtp: Arc<StreamKeys>,
     ssrc: u32,
     payload_type: u8,
     remote_ssrc: Mutex<Option<u32>>,
@@ -183,7 +297,7 @@ struct VideoRx {
 
 impl VideoRx {
     async fn receive(&mut self, path: &Path, shared: &Shared, data: &[u8]) {
-        let plain = srtp::unprotect(&mut lock(&self.shared.srtp), data);
+        let plain = self.shared.srtp.unprotect(data);
         let Some(plain) = plain.ok().filter(|p| p.len() >= rtp::RTP_HEADER_SIZE) else {
             lock(&shared.stats).rejected += 1;
             return;
@@ -220,7 +334,7 @@ impl VideoRx {
             return;
         };
         let pli = rtcp::build_pli(self.shared.ssrc, media);
-        let protected = srtp::protect_rtcp(&mut lock(&self.shared.srtp), &pli);
+        let protected = self.shared.srtp.protect_rtcp(&pli);
         if let Ok(protected) = protected
             && path.send(&protected).await
         {
@@ -242,6 +356,82 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type TapSender = mpsc::Sender<(Vec<u8>, SocketAddr)>;
 
+/// What a path's DTLS driver is asked to do, besides reading records.
+enum DtlsControl {
+    /// Run association `generation` with these params, replacing any.
+    Start(u64, DtlsParams),
+    /// The path moved: send the running handshake's last flight again now
+    /// instead of waiting out the retransmit timer.
+    Resend,
+    /// The stream is given up: drop the running association.
+    Stop,
+}
+
+/// Where association `generation` of a path is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DtlsState {
+    generation: u64,
+    security: Security,
+}
+
+/// A path's line to its DTLS driver.
+struct DtlsLink {
+    /// Records from the far end, stamped with the newest generation asked
+    /// for when they came, so the driver drops what came for an older one.
+    records: mpsc::Sender<(u64, Vec<u8>)>,
+    control: mpsc::UnboundedSender<DtlsControl>,
+    /// The newest generation asked for.
+    generation: Mutex<u64>,
+    state: watch::Sender<DtlsState>,
+}
+
+impl DtlsLink {
+    fn newest(&self) -> u64 {
+        *lock(&self.generation)
+    }
+
+    /// Asks for a new association. The state says it is handshaking
+    /// before the driver can hear of it, so nothing it reports is lost.
+    fn start(&self, params: DtlsParams) -> Result<()> {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
+        self.state.send_replace(DtlsState {
+            generation: *generation,
+            security: Security::Handshaking,
+        });
+        self.control
+            .send(DtlsControl::Start(*generation, params))
+            .map_err(|_| anyhow::anyhow!("the session has stopped"))
+    }
+
+    /// Runs `apply` and reports `security`, only when `generation` is the
+    /// newest, all under the generation lock, so a stop or a newer start
+    /// can't slip in between and see its keys undone. Lock order is the
+    /// generation lock, then the watch; nothing takes them the other way.
+    fn settle_newest(&self, generation: u64, security: Security, apply: impl FnOnce()) {
+        let newest = lock(&self.generation);
+        if generation == *newest {
+            apply();
+            self.state.send_replace(DtlsState {
+                generation,
+                security,
+            });
+        }
+    }
+
+    /// Gives the stream up: no association runs and none reports, until a
+    /// new one is asked for.
+    fn stop(&self) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
+        self.state.send_replace(DtlsState {
+            generation: *generation,
+            security: Security::Failed("the stream was given up".into()),
+        });
+        self.control.send(DtlsControl::Stop).ok();
+    }
+}
+
 /// One socket's far end: where media goes, who answers the peer's checks,
 /// and, while ICE restarts, where STUN replies are handed over.
 struct Path {
@@ -250,6 +440,8 @@ struct Path {
     ice: Mutex<Option<Arc<IceAgent>>>,
     restart: Mutex<Option<Restart>>,
     restarts: std::sync::atomic::AtomicU64,
+    /// `None` when the path's keys came in the SDP.
+    dtls: Option<DtlsLink>,
 }
 
 /// The ICE restart running on a path; a newer one replaces it.
@@ -262,14 +454,61 @@ struct Restart {
 }
 
 impl Path {
-    fn new(socket: Arc<UdpSocket>, remote: SocketAddr, ice: Option<IceAgent>) -> Arc<Self> {
+    fn new(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        ice: Option<IceAgent>,
+        dtls: Option<DtlsLink>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             socket,
             remote: Mutex::new(remote),
             ice: Mutex::new(ice.map(Arc::new)),
             restart: Mutex::new(None),
             restarts: std::sync::atomic::AtomicU64::new(0),
+            dtls,
         })
+    }
+
+    /// A path for `keying`, with its DTLS driver started (into `tasks`)
+    /// when the keys come from a handshake. The driver keys `keys` and
+    /// counts into `shared`.
+    fn start(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        ice: Option<IceAgent>,
+        keying: &Keying,
+        (keys, shared): (Vec<Arc<StreamKeys>>, Arc<Shared>),
+        tasks: &mut Vec<JoinHandle<()>>,
+    ) -> Arc<Self> {
+        let Keying::Dtls(params) = keying else {
+            return Self::new(socket, remote, ice, None);
+        };
+        let (records, inbox) = mpsc::channel(DTLS_INBOX_CAPACITY);
+        let (control, control_inbox) = mpsc::unbounded_channel();
+        control.send(DtlsControl::Start(0, params.clone())).ok();
+        let (state, _) = watch::channel(DtlsState {
+            generation: 0,
+            security: Security::Handshaking,
+        });
+        let path = Self::new(
+            socket,
+            remote,
+            ice,
+            Some(DtlsLink {
+                records,
+                control,
+                generation: Mutex::new(0),
+                state,
+            }),
+        );
+        tasks.push(tokio::spawn(dtls_loop(
+            path.clone(),
+            (inbox, control_inbox),
+            keys,
+            shared,
+        )));
+        path
     }
 
     /// Whether media from `from` belongs to this path.
@@ -396,6 +635,9 @@ impl FarEnd {
         *lock(&path.remote) = found.remote_addr;
         *lock(&path.ice) = Some(Arc::new(agent));
         drop(restart);
+        if let Some(link) = &path.dtls {
+            link.control.send(DtlsControl::Resend).ok();
+        }
         Ok(found.remote_addr)
     }
 
@@ -407,17 +649,117 @@ impl FarEnd {
         }
     }
 
-    /// Decrypts what the peer sends on `stream` with `remote_key` from now
-    /// on; packets under the old key are rejected.
-    pub fn rekey(&self, stream: Stream, remote_key: &SrtpKeyingMaterial) -> Result<()> {
+    /// The path `stream` runs on, shared with audio or not.
+    fn carrier(&self, stream: Stream) -> Result<&Arc<Path>> {
         match (stream, &self.video) {
-            (Stream::Audio, _) => srtp::rekey_remote(&mut lock(&self.shared.srtp), remote_key),
-            (Stream::Video, Some((_, video))) => {
-                srtp::rekey_remote(&mut lock(&video.srtp), remote_key);
-            }
+            (Stream::Audio, _) => Ok(&self.audio),
+            (Stream::Video, Some((path, _))) => Ok(path),
+            (Stream::Video, None) => bail!("the session has no video"),
+        }
+    }
+
+    /// The path `stream` runs on when it is the stream's own: video on
+    /// audio's socket has none.
+    fn own_carrier(&self, stream: Stream) -> Option<&Arc<Path>> {
+        let path = self.carrier(stream).ok()?;
+        (stream == Stream::Audio || !Arc::ptr_eq(path, &self.audio)).then_some(path)
+    }
+
+    /// Decrypts what the peer sends on `stream` with `remote_key` from now
+    /// on; packets under the old key are rejected. Only for SDES keys.
+    pub fn rekey(&self, stream: Stream, remote_key: &SrtpKeyingMaterial) -> Result<()> {
+        if self.carrier(stream)?.dtls.is_some() {
+            bail!("this stream's keys come from DTLS, not the SDP");
+        }
+        match (stream, &self.video) {
+            (Stream::Audio, _) => self.shared.srtp.rekey_remote(remote_key),
+            (Stream::Video, Some((_, video))) => video.srtp.rekey_remote(remote_key),
+            (Stream::Video, None) => bail!("the session has no video"),
+        }
+    }
+
+    /// Drops `stream`'s keys and stops its DTLS, so nothing goes out or
+    /// comes in on it and no handshake still running brings keys back, as
+    /// when a renegotiation asks for keys the stream can't switch to.
+    /// Video on audio's socket only loses its own keys; audio's handshake
+    /// goes on.
+    pub fn drop_keys(&self, stream: Stream) -> Result<()> {
+        if let Some(link) = self.own_carrier(stream).and_then(|path| path.dtls.as_ref()) {
+            link.stop();
+        }
+        match (stream, &self.video) {
+            (Stream::Audio, _) => self.shared.srtp.clear(),
+            (Stream::Video, Some((_, video))) => video.srtp.clear(),
             (Stream::Video, None) => bail!("the session has no video"),
         }
         Ok(())
+    }
+
+    /// Starts a new DTLS association on `stream`'s path, as a renegotiation
+    /// with a new fingerprint or role asks. Media goes on under the current
+    /// keys until the new handshake gives new ones; if it fails, the path's
+    /// keys are dropped. [`Self::secured`] tells how it went.
+    pub fn rehandshake(&self, stream: Stream, params: DtlsParams) -> Result<()> {
+        self.carrier(stream)?
+            .dtls
+            .as_ref()
+            .context("this stream's keys came in the SDP, not from DTLS")?
+            .start(params)
+    }
+
+    /// Where `stream`'s keys are now.
+    pub fn security(&self, stream: Stream) -> Result<Security> {
+        Ok(match &self.carrier(stream)?.dtls {
+            Some(link) => link.state.borrow().security.clone(),
+            None => Security::Secured,
+        })
+    }
+
+    /// Waits until `stream`'s keys are lost for good: the newest handshake
+    /// asked for failed, whenever it was asked for, so a call can watch one
+    /// place for the life of the stream. Returns why; never returns for
+    /// SDES keys, for video on audio's socket (audio's watch covers it),
+    /// nor once the session stopped. Every state written is the newest
+    /// generation's, so the wait reads the state alone and never takes
+    /// the generation lock inside the watch's.
+    pub async fn lost(&self, stream: Stream) -> String {
+        let Some(link) = self.own_carrier(stream).and_then(|path| path.dtls.as_ref()) else {
+            return std::future::pending().await;
+        };
+        let mut state = link.state.subscribe();
+        let failed = state
+            .wait_for(|s| matches!(s.security, Security::Failed(_)))
+            .await
+            .map(|s| s.security.clone());
+        match failed {
+            Ok(Security::Failed(reason)) => reason,
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// Waits until the newest handshake asked for on `stream` settles: at
+    /// once for SDES keys. Fails when that handshake does, as when the far
+    /// end's certificate doesn't match its fingerprint; what an older one
+    /// did doesn't count. A newer handshake asked for meanwhile reports on
+    /// its own, so this one returns.
+    pub async fn secured(&self, stream: Stream) -> Result<()> {
+        let Some(link) = &self.carrier(stream)?.dtls else {
+            return Ok(());
+        };
+        let target = link.newest();
+        let mut state = link.state.subscribe();
+        let settled = state
+            .wait_for(|s| {
+                s.generation > target
+                    || (s.generation == target && s.security != Security::Handshaking)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("the session has stopped"))?
+            .clone();
+        match settled.security {
+            Security::Failed(reason) if settled.generation == target => bail!("{reason}"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -450,8 +792,9 @@ impl MediaSession {
             .local_addr()
             .context("media socket has no local address")?;
         let ssrc = config.ssrc.map_or_else(random_ssrc, Ok)?;
+        let audio_keys = Arc::new(StreamKeys::new(&config.keying));
         let shared = Arc::new(Shared {
-            srtp: Mutex::new(srtp::create_context(&config.local_key, &config.remote_key)),
+            srtp: audio_keys.clone(),
             stats: Mutex::new(MediaStats::default()),
             send: Mutex::new(RtpSendStats {
                 ssrc,
@@ -460,25 +803,52 @@ impl MediaSession {
             recv: Mutex::new(RecvState::default()),
             muted: AtomicBool::new(false),
         });
-        let audio_path = Path::new(config.socket, config.remote_addr, config.ice);
-        let mut tasks = vec![
-            tokio::spawn(send_loop(audio_path.clone(), shared.clone(), ssrc, source)),
-            tokio::spawn(rtcp_loop(audio_path.clone(), shared.clone())),
-        ];
-        let mut video_on_audio_socket = None;
-        let mut far_video = None;
+        let mut tasks = Vec::new();
+        let mut audio_carries = vec![audio_keys];
+        let mut video_parts = None;
         if let Some(video) = config.video {
             if video.payload_type == rtp::PT_PCMU {
                 anyhow::bail!("video can't use the audio payload type");
+            }
+            let same_keying = matches!(
+                (&config.keying, &video.keying),
+                (Keying::Sdes { .. }, Keying::Sdes { .. }) | (Keying::Dtls(_), Keying::Dtls(_))
+            );
+            if video.transport.is_none() && !same_keying {
+                anyhow::bail!("video on the audio socket has to key the way audio does");
             }
             let packetizer = Packetizer::new(
                 video.ssrc.map_or_else(random_ssrc, Ok)?,
                 video.payload_type,
                 video.mtu,
-                video.wrapping,
+                video.wrapping.clone(),
             )?;
+            let video_keys = Arc::new(StreamKeys::new(&video.keying));
+            if video.transport.is_none() {
+                audio_carries.push(video_keys.clone());
+            }
+            video_parts = Some((video, packetizer, video_keys));
+        }
+        let audio_path = Path::start(
+            config.socket,
+            config.remote_addr,
+            config.ice,
+            &config.keying,
+            (audio_carries, shared.clone()),
+            &mut tasks,
+        );
+        tasks.push(tokio::spawn(send_loop(
+            audio_path.clone(),
+            shared.clone(),
+            ssrc,
+            source,
+        )));
+        tasks.push(tokio::spawn(rtcp_loop(audio_path.clone(), shared.clone())));
+        let mut video_on_audio_socket = None;
+        let mut far_video = None;
+        if let Some((video, packetizer, video_keys)) = video_parts {
             let video_shared = Arc::new(VideoShared {
-                srtp: Mutex::new(srtp::create_context(&video.local_key, &video.remote_key)),
+                srtp: video_keys.clone(),
                 ssrc: packetizer.ssrc(),
                 payload_type: video.payload_type,
                 remote_ssrc: Mutex::new(None),
@@ -492,7 +862,14 @@ impl MediaSession {
             };
             let path = match video.transport {
                 Some(transport) => {
-                    let path = Path::new(transport.socket, transport.remote_addr, transport.ice);
+                    let path = Path::start(
+                        transport.socket,
+                        transport.remote_addr,
+                        transport.ice,
+                        &video.keying,
+                        (vec![video_keys], shared.clone()),
+                        &mut tasks,
+                    );
                     tasks.push(tokio::spawn(recv_loop(
                         path.clone(),
                         shared.clone(),
@@ -583,6 +960,7 @@ fn random_ssrc() -> Result<u32> {
 #[derive(Debug, PartialEq, Eq)]
 enum Datagram {
     Stun,
+    Dtls,
     Rtp,
     Rtcp,
     Other,
@@ -592,6 +970,7 @@ enum Datagram {
 fn classify(data: &[u8]) -> Datagram {
     match data {
         [0..=3, ..] => Datagram::Stun,
+        [20..=63, ..] => Datagram::Dtls,
         [128..=191, second, ..] if (192..=223).contains(second) => Datagram::Rtcp,
         [128..=191, _, ..] => Datagram::Rtp,
         _ => Datagram::Other,
@@ -626,7 +1005,7 @@ async fn send_loop(
             encode_frame(frame)
         };
         let packet = rtp::encode(rtp::PT_PCMU, seq, timestamp, ssrc, &payload);
-        let protected = srtp::protect(&mut lock(&shared.srtp), &packet);
+        let protected = shared.srtp.protect(&packet);
         if let Ok(protected) = protected
             && path.send(&protected).await
         {
@@ -661,7 +1040,7 @@ async fn video_send_loop(
         };
         let nals = video::split_annex_b(&frame.annex_b);
         for packet in packetizer.packetize(&nals, frame.timestamp) {
-            let protected = srtp::protect(&mut lock(&video.srtp), &packet);
+            let protected = video.srtp.protect(&packet);
             if let Ok(protected) = protected
                 && path.send(&protected).await
             {
@@ -682,7 +1061,7 @@ async fn rtcp_loop(path: Arc<Path>, shared: Arc<Shared>) {
             let recv = lock(&shared.recv);
             rtcp::build_sender_report(&send, &recv.stats, recv.remote_ssrc, RTCP_CNAME)
         };
-        let protected = srtp::protect_rtcp(&mut lock(&shared.srtp), &report);
+        let protected = shared.srtp.protect_rtcp(&report);
         if let Ok(protected) = protected
             && path.send(&protected).await
         {
@@ -719,6 +1098,16 @@ async fn recv_loop(
                     stats.ignored += 1;
                 }
             }
+            Datagram::Dtls if path.is_peer(from) => {
+                let queued = path.dtls.as_ref().is_some_and(|link| {
+                    link.records
+                        .try_send((link.newest(), data.to_vec()))
+                        .is_ok()
+                });
+                if !queued {
+                    lock(&shared.stats).ignored += 1;
+                }
+            }
             Datagram::Rtp if path.is_peer(from) => {
                 let payload_type = data[1] & RTP_PAYLOAD_TYPE_MASK;
                 match (&mut video, &mut audio) {
@@ -732,11 +1121,8 @@ async fn recv_loop(
             Datagram::Rtcp if path.is_peer(from) => {
                 let report = audio
                     .as_ref()
-                    .and_then(|_| srtp::unprotect_rtcp(&mut lock(&shared.srtp), data).ok())
-                    .or_else(|| {
-                        let video = video.as_ref()?;
-                        srtp::unprotect_rtcp(&mut lock(&video.shared.srtp), data).ok()
-                    });
+                    .and_then(|_| shared.srtp.unprotect_rtcp(data).ok())
+                    .or_else(|| video.as_ref()?.shared.srtp.unprotect_rtcp(data).ok());
                 match report {
                     Some(report) => {
                         let blocks = rtcp::parse_rtcp(&report);
@@ -753,8 +1139,286 @@ async fn recv_loop(
     }
 }
 
+/// The association a path's driver runs now.
+struct Running {
+    generation: u64,
+    params: DtlsParams,
+    /// `None` once it failed, or once it broke after giving keys, which
+    /// stay in use.
+    association: Option<Association>,
+    /// It gave keys.
+    keyed: bool,
+    /// It was started over once after a protocol failure.
+    retried: bool,
+    /// What it sent last, to send again when the path moves.
+    last_flight: Vec<Vec<u8>>,
+    wake_at: Option<std::time::Instant>,
+    /// A client waiting out [`DTLS_RESTART_QUIET`] before it starts.
+    pending: bool,
+    /// As server, the random of the ClientHello it is answering.
+    client_random: Option<[u8; 32]>,
+    /// When it fails unless it has keys: [`crate::dtls::HANDSHAKE_TIMEOUT`]
+    /// after it was asked for, retries included. Ours, as `dimpl`'s own
+    /// timer starts only once a server hears a ClientHello.
+    give_up_at: std::time::Instant,
+}
+
+impl Running {
+    /// The first association of a path starts at once; a later client one
+    /// waits out [`DTLS_RESTART_QUIET`].
+    fn start(
+        generation: u64,
+        params: DtlsParams,
+    ) -> (Self, Result<crate::dtls::Progress, Failure>) {
+        let mut running = Self {
+            generation,
+            params,
+            association: None,
+            keyed: false,
+            retried: false,
+            last_flight: Vec::new(),
+            wake_at: None,
+            pending: false,
+            client_random: None,
+            give_up_at: std::time::Instant::now() + crate::dtls::HANDSHAKE_TIMEOUT,
+        };
+        let started = if generation == 0 {
+            running.fresh()
+        } else {
+            running.restart()
+        };
+        (running, started)
+    }
+
+    /// Starts over: at once for a server, after [`DTLS_RESTART_QUIET`] for
+    /// a client.
+    fn restart(&mut self) -> Result<crate::dtls::Progress, Failure> {
+        self.association = None;
+        self.last_flight.clear();
+        self.client_random = None;
+        if self.params.role == crate::dtls::DtlsRole::Server {
+            return self.fresh();
+        }
+        self.pending = true;
+        Ok(crate::dtls::Progress {
+            wake_at: Some(std::time::Instant::now() + DTLS_RESTART_QUIET),
+            ..Default::default()
+        })
+    }
+
+    fn fresh(&mut self) -> Result<crate::dtls::Progress, Failure> {
+        let now = std::time::Instant::now();
+        let mut association =
+            Association::new(&self.params, now).map_err(|e| Failure::Protocol(e.to_string()))?;
+        let started = association.start(now);
+        self.association = Some(association);
+        started
+    }
+
+    fn handshaking(&self) -> bool {
+        self.association.is_some() && !self.keyed
+    }
+}
+
+/// Drives one path's DTLS: records from the far end, retransmit timers,
+/// and the associations asked for, the first at start and later ones by a
+/// renegotiation, each with its generation. Only the newest generation
+/// keys the path and reports; records that came for an older one are
+/// dropped. A protocol failure before keys, which one forged record can
+/// cause, starts the association over once. As server, a ClientHello with
+/// a new random before keys means the client started over, so the server
+/// does too, which uses up the same one retry. A timeout isn't retried,
+/// and no association goes past [`crate::dtls::HANDSHAKE_TIMEOUT`] without
+/// keys. A failure that stands drops the path's keys, so nothing goes out
+/// under keys a superseded or failed handshake left. Once keyed, a broken
+/// association leaves its keys in use.
+async fn dtls_loop(
+    path: Arc<Path>,
+    (mut records, mut control): (
+        mpsc::Receiver<(u64, Vec<u8>)>,
+        mpsc::UnboundedReceiver<DtlsControl>,
+    ),
+    keys: Vec<Arc<StreamKeys>>,
+    shared: Arc<Shared>,
+) {
+    let driver = Driver {
+        path: &path,
+        keys: &keys,
+        shared: &shared,
+    };
+    let Some(link) = path.dtls.as_ref() else {
+        return;
+    };
+    let mut running: Option<Running> = None;
+    loop {
+        let idle = time::Instant::now() + DTLS_IDLE;
+        let deadline = running
+            .as_ref()
+            .and_then(|r| {
+                let give_up =
+                    (!r.keyed && (r.association.is_some() || r.pending)).then_some(r.give_up_at);
+                r.wake_at.into_iter().chain(give_up).min()
+            })
+            .map_or(idle, time::Instant::from_std);
+        let progress = tokio::select! {
+            command = control.recv() => match command {
+                None => return,
+                Some(DtlsControl::Start(generation, params)) => {
+                    let (fresh, started) = Running::start(generation, params);
+                    running = Some(fresh);
+                    started
+                }
+                Some(DtlsControl::Stop) => {
+                    running = None;
+                    continue;
+                }
+                Some(DtlsControl::Resend) => {
+                    if let Some(current) = running.as_ref().filter(|r| r.handshaking()) {
+                        for record in &current.last_flight {
+                            path.send(record).await;
+                        }
+                    }
+                    continue;
+                }
+            },
+            record = records.recv() => {
+                let Some((stamp, record)) = record else { return };
+                if running.as_ref().is_some_and(|r| stamp > r.generation) {
+                    while let Ok(command) = control.try_recv() {
+                        match command {
+                            DtlsControl::Start(generation, params) => {
+                                let (fresh, started) = Running::start(generation, params);
+                                let current = running.insert(fresh);
+                                driver.settle(link, current, started).await;
+                            }
+                            DtlsControl::Stop => running = None,
+                            DtlsControl::Resend => {
+                                if let Some(current) = running.as_ref().filter(|r| r.handshaking()) {
+                                    for record in &current.last_flight {
+                                        path.send(record).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(current) = running.as_mut().filter(|r| r.generation == stamp) else {
+                    continue;
+                };
+                if let Some(random) = crate::dtls::client_hello_random(&record)
+                    .filter(|_| current.params.role == crate::dtls::DtlsRole::Server)
+                {
+                    let restarted = current.client_random.is_some_and(|seen| seen != random);
+                    if restarted && current.handshaking() && !current.retried {
+                        current.retried = true;
+                        lock(&shared.stats).dtls_retries += 1;
+                        let started = current.fresh();
+                        driver.settle(link, current, started).await;
+                    }
+                    current.client_random = Some(random);
+                }
+                let Some(association) = current.association.as_mut() else {
+                    continue;
+                };
+                association.handle_packet(&record, std::time::Instant::now())
+            }
+            () = time::sleep_until(deadline) => {
+                let Some(current) = running.as_mut() else { continue };
+                let gave_up = !current.keyed
+                    && (current.association.is_some() || current.pending)
+                    && std::time::Instant::now() >= current.give_up_at;
+                if gave_up {
+                    current.pending = false;
+                    let failed = Err(Failure::TimedOut(format!(
+                        "the DTLS handshake took longer than {} s",
+                        crate::dtls::HANDSHAKE_TIMEOUT.as_secs()
+                    )));
+                    driver.settle(link, current, failed).await;
+                    continue;
+                }
+                if std::mem::take(&mut current.pending) {
+                    let started = current.fresh();
+                    driver.settle(link, current, started).await;
+                    continue;
+                }
+                let Some(association) = current.association.as_mut() else {
+                    current.wake_at = None;
+                    continue;
+                };
+                association.handle_timeout(std::time::Instant::now())
+            }
+        };
+        if let Some(current) = running.as_mut() {
+            driver.settle(link, current, progress).await;
+        }
+    }
+}
+
+/// What a path's DTLS driver acts on.
+struct Driver<'a> {
+    path: &'a Path,
+    keys: &'a [Arc<StreamKeys>],
+    shared: &'a Shared,
+}
+
+impl Driver<'_> {
+    /// Acts on what driving `current` gave, starting it over once after a
+    /// protocol failure before keys.
+    async fn settle(
+        &self,
+        link: &DtlsLink,
+        current: &mut Running,
+        mut progress: Result<crate::dtls::Progress, Failure>,
+    ) {
+        let (path, keys) = (self.path, self.keys);
+        loop {
+            match progress {
+                Ok(done) => {
+                    for record in &done.send {
+                        path.send(record).await;
+                    }
+                    if !done.send.is_empty() {
+                        current.last_flight = done.send;
+                    }
+                    current.wake_at = done.wake_at;
+                    if let Some(exported) = &done.keys {
+                        current.keyed = true;
+                        link.settle_newest(current.generation, Security::Secured, || {
+                            for stream in keys {
+                                stream.install(exported);
+                            }
+                        });
+                    }
+                    return;
+                }
+                Err(_) if current.keyed => {
+                    current.association = None;
+                    current.wake_at = None;
+                    return;
+                }
+                Err(Failure::Protocol(_)) if !current.retried => {
+                    current.retried = true;
+                    lock(&self.shared.stats).dtls_retries += 1;
+                    progress = current.restart();
+                }
+                Err(failure) => {
+                    current.association = None;
+                    current.wake_at = None;
+                    let reason = Security::Failed(failure.to_string());
+                    link.settle_newest(current.generation, reason, || {
+                        for stream in keys {
+                            stream.clear();
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn receive_audio(shared: &Shared, sink: &mut dyn AudioSink, data: &[u8]) {
-    let plain = srtp::unprotect(&mut lock(&shared.srtp), data);
+    let plain = shared.srtp.unprotect(data);
     let packet = plain.and_then(|p| rtp::decode(&p));
     let Ok(packet) = packet else {
         lock(&shared.stats).rejected += 1;
@@ -784,6 +1448,7 @@ fn receive_audio(shared: &Shared, sink: &mut dyn AudioSink, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtls::{DtlsIdentity, DtlsRole};
     use crate::ice::{CandidateType, IceCandidate, IceCredentials, Transport};
     use crate::video::AccessUnit;
     use tokio::sync::mpsc::Receiver;
@@ -794,6 +1459,10 @@ mod tests {
             master_salt: [fill.wrapping_add(1); 14],
             tag: 1,
         }
+    }
+
+    fn sdes(local: SrtpKeyingMaterial, remote: SrtpKeyingMaterial) -> Keying {
+        Keying::Sdes { local, remote }
     }
 
     fn creds(ufrag: &str, pwd: &str) -> IceCredentials {
@@ -829,8 +1498,7 @@ mod tests {
             SessionConfig {
                 socket: sock,
                 remote_addr: peer.local_addr().expect("peer address"),
-                local_key: key(0x11),
-                remote_key: key(0x22),
+                keying: sdes(key(0x11), key(0x22)),
                 ice: None,
                 video: None,
                 ssrc: Some(ADVERTISED),
@@ -914,8 +1582,7 @@ mod tests {
             SessionConfig {
                 socket: sock_a,
                 remote_addr: found_a.remote_addr,
-                local_key: key_a.clone(),
-                remote_key: key_b.clone(),
+                keying: sdes(key_a.clone(), key_b.clone()),
                 ice: Some(agent_a),
                 video: None,
                 ssrc: None,
@@ -929,8 +1596,7 @@ mod tests {
             SessionConfig {
                 socket: sock_b,
                 remote_addr: found_b.remote_addr,
-                local_key: key_b,
-                remote_key: key_a,
+                keying: sdes(key_b, key_a),
                 ice: Some(agent_b),
                 video: None,
                 ssrc: None,
@@ -1031,8 +1697,7 @@ mod tests {
             SessionConfig {
                 socket: sock_b,
                 remote_addr: peer_addr,
-                local_key: key_b.clone(),
-                remote_key: key_peer.clone(),
+                keying: sdes(key_b.clone(), key_peer.clone()),
                 ice: None,
                 video: None,
                 ssrc: None,
@@ -1129,8 +1794,7 @@ mod tests {
             SessionConfig {
                 socket: moved,
                 remote_addr: us.addr,
-                local_key: key(0x55),
-                remote_key: us.key.clone(),
+                keying: sdes(key(0x55), us.key.clone()),
                 ice: None,
                 video: None,
                 ssrc: None,
@@ -1291,8 +1955,7 @@ mod tests {
             SessionConfig {
                 socket,
                 remote_addr: remote,
-                local_key: key.clone(),
-                remote_key,
+                keying: sdes(key.clone(), remote_key),
                 ice: Some(agent),
                 video: None,
                 ssrc: Some(0x5EED_CAFE),
@@ -1324,8 +1987,7 @@ mod tests {
             SessionConfig {
                 socket,
                 remote_addr: remote,
-                local_key,
-                remote_key,
+                keying: sdes(local_key, remote_key),
                 ice: Some(agent),
                 video: None,
                 ssrc: None,
@@ -1453,6 +2115,430 @@ mod tests {
         us.session.stop().await;
     }
 
+    /// Generous: debug builds on a slow CI runner sign and verify slowly,
+    /// and a lost first flight waits a second for its retransmit.
+    const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
+
+    fn identity() -> Arc<DtlsIdentity> {
+        Arc::new(DtlsIdentity::generate().expect("certificate"))
+    }
+
+    fn dtls(ours: &Arc<DtlsIdentity>, theirs: &DtlsIdentity, role: DtlsRole) -> Keying {
+        Keying::Dtls(DtlsParams {
+            identity: ours.clone(),
+            remote_fingerprint: theirs.fingerprint().clone(),
+            role,
+        })
+    }
+
+    struct DtlsEnd {
+        session: MediaSession,
+        heard: Receiver<Vec<i16>>,
+    }
+
+    /// One end of a call on `socket` sending to `remote` with a tone of
+    /// `pitch`, keyed by `keying`.
+    fn dtls_end(socket: Arc<UdpSocket>, remote: SocketAddr, keying: Keying, pitch: f64) -> DtlsEnd {
+        let (sink, heard) = ChannelSink::new(256);
+        let session = MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: remote,
+                keying,
+                ice: None,
+                video: None,
+                ssrc: None,
+            },
+            Box::new(ToneSource::new(pitch)),
+            Box::new(sink),
+        )
+        .expect("starts");
+        DtlsEnd { session, heard }
+    }
+
+    async fn secured(end: &DtlsEnd) -> Result<()> {
+        time::timeout(HANDSHAKE_WAIT, end.session.far_end().secured(Stream::Audio))
+            .await
+            .context("the handshake neither finished nor failed in time")?
+    }
+
+    async fn dtls_pair(
+        (a_id, b_id): (&Arc<DtlsIdentity>, &Arc<DtlsIdentity>),
+        a_role: DtlsRole,
+    ) -> (DtlsEnd, DtlsEnd) {
+        let b_role = match a_role {
+            DtlsRole::Client => DtlsRole::Server,
+            DtlsRole::Server => DtlsRole::Client,
+        };
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let b = dtls_end(sock_b, addr_a, dtls(b_id, a_id, b_role), 660.0);
+        let a = dtls_end(sock_a, addr_b, dtls(a_id, b_id, a_role), 440.0);
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn audio_flows_both_ways_once_a_dtls_handshake_agrees_the_keys_in_either_role() {
+        let (one, two) = (identity(), identity());
+        for a_role in [DtlsRole::Client, DtlsRole::Server] {
+            let (mut a, mut b) = dtls_pair((&one, &two), a_role).await;
+            secured(&a).await.expect("a's handshake");
+            secured(&b).await.expect("b's handshake");
+            hears_tone(&mut a.heard).await;
+            hears_tone(&mut b.heard).await;
+            assert_eq!(
+                a.session.far_end().security(Stream::Audio).expect("audio"),
+                Security::Secured
+            );
+            assert!(
+                a.session.far_end().rekey(Stream::Audio, &key(1)).is_err(),
+                "DTLS keys aren't replaced from the SDP"
+            );
+            a.session.stop().await;
+            b.session.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_does_not_match_the_fingerprint_fails_and_nothing_is_sent() {
+        let (one, two, stranger) = (identity(), identity(), identity());
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let mut b = dtls_end(sock_b, addr_a, dtls(&two, &one, DtlsRole::Server), 660.0);
+        let a = dtls_end(
+            sock_a,
+            addr_b,
+            dtls(&one, &stranger, DtlsRole::Client),
+            440.0,
+        );
+        let error = secured(&a).await.expect_err("mismatch").to_string();
+        assert!(error.contains("fingerprint"), "{error}");
+        time::sleep(FRAME_INTERVAL * 10).await;
+        let at_a = a.session.stop().await;
+        assert_eq!(at_a.packets_sent, 0, "no media without agreed keys");
+        assert_eq!(at_a.rtcp_sent, 0);
+        assert!(b.heard.try_recv().is_err());
+        assert_eq!(b.session.stop().await.packets_sent, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_fingerprint_runs_a_new_handshake_while_the_call_goes_on() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (mut a, mut b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        hears_tone(&mut a.heard).await;
+        let Keying::Dtls(b_params) = dtls(&renewed, &one, DtlsRole::Server) else {
+            unreachable!("dtls() makes DTLS keying");
+        };
+        b.session
+            .far_end()
+            .rehandshake(Stream::Audio, b_params)
+            .expect("b starts over");
+        let Keying::Dtls(a_params) = dtls(&one, &renewed, DtlsRole::Client) else {
+            unreachable!("dtls() makes DTLS keying");
+        };
+        a.session
+            .far_end()
+            .rehandshake(Stream::Audio, a_params)
+            .expect("a starts over");
+        secured(&a).await.expect("a's second handshake");
+        secured(&b).await.expect("b's second handshake");
+        hears_tone(&mut a.heard).await;
+        hears_tone(&mut b.heard).await;
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    fn dtls_params(ours: &Arc<DtlsIdentity>, theirs: &DtlsIdentity, role: DtlsRole) -> DtlsParams {
+        DtlsParams {
+            identity: ours.clone(),
+            remote_fingerprint: theirs.fingerprint().clone(),
+            role,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_quick_rehandshake_that_fails_is_reported_and_drops_the_keys() {
+        let (one, two, renewed, stranger) = (identity(), identity(), identity(), identity());
+        let (mut a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        hears_tone(&mut a.heard).await;
+        let (far_a, far_b) = (a.session.far_end(), b.session.far_end());
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        far_a
+            .rehandshake(Stream::Audio, dtls_params(&one, &renewed, DtlsRole::Client))
+            .expect("a's first new handshake");
+        far_a
+            .rehandshake(
+                Stream::Audio,
+                dtls_params(&one, &stranger, DtlsRole::Client),
+            )
+            .expect("a's second new handshake");
+        let error = secured(&a).await.expect_err("the newest handshake fails");
+        assert!(error.to_string().contains("fingerprint"), "{error}");
+        assert!(matches!(
+            far_a.security(Stream::Audio).expect("audio"),
+            Security::Failed(_)
+        ));
+        let sent = a.session.stats().packets_sent;
+        time::sleep(FRAME_INTERVAL * 10).await;
+        assert_eq!(
+            a.session.stats().packets_sent,
+            sent,
+            "nothing goes out under keys a superseded handshake left"
+        );
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn one_forged_alert_mid_handshake_starts_the_association_over_instead_of_failing() {
+        let (one, two) = (identity(), identity());
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let mut a = dtls_end(sock_a, addr_b, dtls(&one, &two, DtlsRole::Client), 440.0);
+        sock_b
+            .send_to(&crate::dtls::FORGED_ALERT, addr_a)
+            .await
+            .expect("forged alert");
+        let deadline = time::Instant::now() + HANDSHAKE_WAIT;
+        while a.session.stats().dtls_retries == 0 && time::Instant::now() < deadline {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            a.session.stats().dtls_retries,
+            1,
+            "the alert broke the first try"
+        );
+        let mut b = dtls_end(sock_b, addr_a, dtls(&two, &one, DtlsRole::Server), 660.0);
+        secured(&a).await.expect("a's second try");
+        secured(&b).await.expect("b's handshake");
+        hears_tone(&mut a.heard).await;
+        hears_tone(&mut b.heard).await;
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    /// Forwards between `a` and `b`, and once `target` has had `after`
+    /// datagrams from the other side, sends it a forged alert from the
+    /// relay's address, which is the one it talks to.
+    async fn forging_relay(
+        socket: Arc<UdpSocket>,
+        (a, b): (SocketAddr, SocketAddr),
+        target: SocketAddr,
+        after: usize,
+    ) {
+        let mut buf = [0u8; RECV_BUFFER_LEN];
+        let mut to_target = 0;
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                continue;
+            };
+            let to = if from == a { b } else { a };
+            let _ = socket.send_to(&buf[..len], to).await;
+            if to == target && classify(&buf[..len]) == Datagram::Dtls {
+                to_target += 1;
+                if to_target == after {
+                    let _ = socket.send_to(&crate::dtls::FORGED_ALERT, target).await;
+                }
+            }
+        }
+    }
+
+    /// A client and a server behind a relay that forges an alert to
+    /// `target` once it has had `after` DTLS datagrams.
+    async fn forged_mid_handshake(
+        target_is_client: bool,
+        after: usize,
+    ) -> (DtlsEnd, DtlsEnd, JoinHandle<()>) {
+        let (one, two) = (identity(), identity());
+        let (sock_a, sock_b, relay) = (bind().await, bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let relay_addr = relay.local_addr().expect("relay");
+        let target = if target_is_client { addr_a } else { addr_b };
+        let relay = tokio::spawn(forging_relay(relay, (addr_a, addr_b), target, after));
+        let b = dtls_end(
+            sock_b,
+            relay_addr,
+            dtls(&two, &one, DtlsRole::Server),
+            660.0,
+        );
+        let a = dtls_end(
+            sock_a,
+            relay_addr,
+            dtls(&one, &two, DtlsRole::Client),
+            440.0,
+        );
+        (a, b, relay)
+    }
+
+    #[tokio::test]
+    async fn a_forged_alert_after_the_cookie_reaches_the_client_and_the_call_recovers() {
+        let (mut a, mut b, relay) = forged_mid_handshake(true, 1).await;
+        secured(&a).await.expect("a's second try");
+        secured(&b).await.expect("b met the new hello");
+        hears_tone(&mut a.heard).await;
+        hears_tone(&mut b.heard).await;
+        assert_eq!(
+            a.session.stats().dtls_retries,
+            1,
+            "the client started over once"
+        );
+        relay.abort();
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_forged_alert_after_the_cookie_flight_reaches_the_server_and_both_ends_fail_in_time()
+    {
+        let started = time::Instant::now();
+        let (a, b, relay) = forged_mid_handshake(false, 2).await;
+        let (at_a, at_b) = tokio::join!(secured(&a), secured(&b));
+        let took = started.elapsed();
+        assert_eq!(
+            b.session.stats().dtls_retries,
+            1,
+            "the alert broke the server's first try"
+        );
+        assert!(
+            at_a.is_err() && at_b.is_err(),
+            "a client already past its cookie flight doesn't start over, so the \
+             restarted server never hears a ClientHello it can answer"
+        );
+        assert!(
+            took <= crate::dtls::HANDSHAKE_TIMEOUT + Duration::from_secs(3),
+            "both gave up after {took:?}"
+        );
+        assert!(matches!(
+            b.session.far_end().security(Stream::Audio).expect("audio"),
+            Security::Failed(_)
+        ));
+        relay.abort();
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_renegotiation_no_client_starts_fails_after_the_handshake_timeout() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        let far_b = b.session.far_end();
+        let started = time::Instant::now();
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        let reason = time::timeout(HANDSHAKE_WAIT, far_b.lost(Stream::Audio))
+            .await
+            .expect("b's keys are lost in time");
+        assert!(reason.contains("longer than"), "{reason}");
+        assert!(started.elapsed() >= crate::dtls::HANDSHAKE_TIMEOUT);
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    /// Its own runtime, with fewer waiters than workers and a shutdown
+    /// that doesn't wait on wedged threads, so a deadlock fails the bound
+    /// instead of hanging the run.
+    #[test]
+    fn waiting_for_lost_keys_while_handshakes_start_stop_and_report_never_deadlocks() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let finished = runtime.block_on(async {
+            let (one, two) = (identity(), identity());
+            let (sock, peer) = (bind().await, bind().await);
+            let alone = dtls_end(
+                sock,
+                peer.local_addr().expect("peer"),
+                dtls(&one, &two, DtlsRole::Client),
+                440.0,
+            );
+            let far = alone.session.far_end();
+            let waiters: Vec<_> = (0..2)
+                .map(|_| {
+                    let far = far.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            far.lost(Stream::Audio).await;
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                })
+                .collect();
+            let hammers: Vec<_> = (0..4)
+                .map(|_| {
+                    let far = far.clone();
+                    let params = dtls_params(&one, &two, DtlsRole::Server);
+                    tokio::task::spawn_blocking(move || {
+                        for _ in 0..2_000 {
+                            far.rehandshake(Stream::Audio, params.clone()).ok();
+                            far.drop_keys(Stream::Audio).ok();
+                        }
+                    })
+                })
+                .collect();
+            let finished = time::timeout(Duration::from_secs(20), async {
+                for hammer in hammers {
+                    hammer.await.expect("hammer");
+                }
+            })
+            .await;
+            for waiter in waiters {
+                waiter.abort();
+            }
+            finished.is_ok()
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert!(finished, "start, stop and report wedged against a waiter");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_streams_keys_stops_its_running_handshake() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        let (far_a, far_b) = (a.session.far_end(), b.session.far_end());
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        far_a
+            .rehandshake(Stream::Audio, dtls_params(&one, &renewed, DtlsRole::Client))
+            .expect("a starts over");
+        far_a.drop_keys(Stream::Audio).expect("dropped");
+        time::sleep(DTLS_RESTART_QUIET * 4).await;
+        assert!(matches!(
+            far_a.security(Stream::Audio).expect("audio"),
+            Security::Failed(_)
+        ));
+        let sent = a.session.stats().packets_sent;
+        time::sleep(FRAME_INTERVAL * 10).await;
+        assert_eq!(a.session.stats().packets_sent, sent, "no keys came back");
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
     const VIDEO_PT: u8 = 96;
     const TICKS_PER_FRAME: u32 = 3000;
 
@@ -1536,8 +2622,7 @@ mod tests {
             payload_type: VIDEO_PT,
             wrapping: Wrapping::Plain,
             mtu: video::DEFAULT_MTU,
-            local_key: key(local),
-            remote_key: key(remote),
+            keying: sdes(key(local), key(remote)),
             source,
             sink,
             transport,
@@ -1566,8 +2651,7 @@ mod tests {
             SessionConfig {
                 socket: sockets.0,
                 remote_addr: remotes.0,
-                local_key: key(0x11),
-                remote_key: key(0x22),
+                keying: sdes(key(0x11), key(0x22)),
                 ice: None,
                 video: Some(video_config(
                     0x55,
@@ -1587,8 +2671,7 @@ mod tests {
             SessionConfig {
                 socket: sockets.1,
                 remote_addr: remotes.1,
-                local_key: key(0x22),
-                remote_key: key(0x11),
+                keying: sdes(key(0x22), key(0x11)),
                 ice: None,
                 video: Some(video_config(
                     0x66,
@@ -1745,8 +2828,7 @@ mod tests {
                 SessionConfig {
                     socket: bind().await,
                     remote_addr: "127.0.0.1:9".parse().expect("addr"),
-                    local_key: key(1),
-                    remote_key: key(2),
+                    keying: sdes(key(1), key(2)),
                     ice: None,
                     video: Some(config),
                     ssrc: None,
@@ -1771,7 +2853,8 @@ mod tests {
         assert_eq!(classify(&[0x80, 0x80, 0, 0]), Datagram::Rtp);
         assert_eq!(classify(&[0x80, 200, 0, 6]), Datagram::Rtcp);
         assert_eq!(classify(&[0x81, 201, 0, 6]), Datagram::Rtcp);
-        assert_eq!(classify(&[0x16, 0xfe, 0xfd]), Datagram::Other);
+        assert_eq!(classify(&[0x16, 0xfe, 0xfd]), Datagram::Dtls);
+        assert_eq!(classify(&[0x40, 0, 0]), Datagram::Other);
         assert_eq!(classify(&[]), Datagram::Other);
     }
 

@@ -5,6 +5,7 @@
 //! service's signalling (for Teams, `snak-teams` with its `calls` feature)
 //! drives this crate. Where it fits is in `docs/decisions/0001-calls.md`.
 
+pub mod dtls;
 pub mod media;
 pub mod sdp;
 

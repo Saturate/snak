@@ -2,7 +2,7 @@
 // MIT licensed; ost's notice is in LICENSE-ost next to this crate's Cargo.toml.
 
 //! SRTP and SRTCP with `AES_CM_128_HMAC_SHA1_80` (RFC 3711), keyed from an
-//! SDES `a=crypto` line (RFC 4568).
+//! SDES `a=crypto` line (RFC 4568) or from a DTLS-SRTP export (RFC 5764).
 //!
 //! One [`SrtpContext`] covers one media stream in both directions: outbound
 //! packets use the local keys, inbound packets the remote keys. Inbound
@@ -325,6 +325,17 @@ pub fn rekey_remote(ctx: &mut SrtpContext, remote: &SrtpKeyingMaterial) {
         }
     }
     ctx.srtcp_unproven = true;
+}
+
+/// Switches the outbound direction to a new key of ours, as a new key
+/// exchange (a fresh DTLS association) gives. The peer keys a new context
+/// for it, so the rollover counter and SRTCP index start over with it.
+/// Inbound keys and state are left alone.
+pub fn rekey_local(ctx: &mut SrtpContext, local: &SrtpKeyingMaterial) {
+    ctx.local = SessionKeys::srtp(local);
+    ctx.local_srtcp = SessionKeys::srtcp(local);
+    ctx.local_roc = 0;
+    ctx.local_srtcp_index = 0;
 }
 
 /// Checks and decrypts `srtp_packet` with `keys` against `window`, without
@@ -800,6 +811,30 @@ mod tests {
         unprotect(&mut them_after, &ours_next).unwrap();
         let report = protect_rtcp(&mut them_after, &rtcp_sender_report(2)).unwrap();
         unprotect_rtcp(&mut us, &report).unwrap();
+    }
+
+    #[test]
+    fn our_new_key_reaches_a_peer_that_keyed_a_fresh_context_for_it() {
+        let ours = test_material();
+        let (mut us, mut them) = (create_context(&ours, &ours), create_context(&ours, &ours));
+        for seq in [0xFFFEu16, 0xFFFF, 0] {
+            let sealed = protect(&mut us, &rtp::encode(0, seq, 0, 1, &[1; 20])).unwrap();
+            unprotect(&mut them, &sealed).unwrap();
+        }
+        protect_rtcp(&mut us, &rtcp_sender_report(1)).unwrap();
+        rekey_local(&mut us, &other_material());
+        let mut fresh = create_context(&ours, &other_material());
+        let sealed = protect(&mut us, &rtp::encode(0, 1, 0, 1, &[3; 20])).unwrap();
+        assert_eq!(
+            unprotect(&mut fresh, &sealed).unwrap()[rtp::RTP_HEADER_SIZE..],
+            [3; 20]
+        );
+        assert!(
+            unprotect(&mut them, &sealed).is_err(),
+            "the old key no longer opens it"
+        );
+        let report = protect_rtcp(&mut us, &rtcp_sender_report(1)).unwrap();
+        unprotect_rtcp(&mut fresh, &report).unwrap();
     }
 
     fn other_material() -> SrtpKeyingMaterial {

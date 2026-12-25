@@ -33,16 +33,24 @@ use fake_teams::{
     Scripted, Service, Token, controller, endpoint_state_path, flightproxy, region_gtms,
 };
 use far_end::{
-    Ear, FAR_TONE_HZ, FarCall, FarEnd, Heard, Hum, NEAR_TONE_HZ, TEST_CAMERA, synthetic_camera,
+    Ear, FAR_TONE_HZ, FarCall, FarEnd, Heard, Hum, Keys, NEAR_TONE_HZ, TEST_CAMERA,
+    synthetic_camera,
 };
 
 const SURL: &str = "https://pub.trouter.teams.microsoft.com:3443/v4/f/test-session/";
 const WAIT: Duration = Duration::from_secs(5);
+/// How long a call may take to connect: a DTLS handshake whose first flight
+/// was lost waits a second or more for its retransmit, longer on a slow
+/// runner.
+const CONNECT_WAIT: Duration = Duration::from_secs(20);
 /// Frames of a tone each side must hear before it counts as heard: 200 ms.
 const HEARD_FRAMES: usize = 10;
 /// A second microphone the user can switch to, and the tone it hears.
 const DESK_MICROPHONE: &str = "Desk microphone";
 const DESK_TONE_HZ: f64 = 700.0;
+/// How long the far end may take to get its first frames of a stream:
+/// the two ends start sending at different moments, later on a busy runner.
+const MUTED_STREAM_WAIT: Duration = Duration::from_secs(10);
 /// Leaves time for something that shouldn't happen to show.
 const QUIET: Duration = Duration::from_millis(300);
 
@@ -190,7 +198,11 @@ impl Snak {
     }
 
     async fn connected(&mut self) -> (CallId, String) {
-        match self.next_event().await {
+        let event = tokio::time::timeout(CONNECT_WAIT, self.events.recv())
+            .await
+            .expect("the call connects in time")
+            .expect("events open");
+        match event {
             Event::CallConnected { call, with } => (call, with),
             other => panic!("expected the call to connect, got {other:?}"),
         }
@@ -219,9 +231,13 @@ impl Snak {
 }
 
 async fn until(what: &str, check: impl Fn() -> bool) {
+    until_within(WAIT, what, check).await;
+}
+
+async fn until_within(wait: Duration, what: &str, check: impl Fn() -> bool) {
     let started = Instant::now();
     while !check() {
-        assert!(started.elapsed() < WAIT, "timed out waiting for {what}");
+        assert!(started.elapsed() < wait, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -236,8 +252,12 @@ fn assert_pitch(heard: &Heard, from: usize, hz: f64, who: &str) {
 
 /// Each side hears the other's tone from now on.
 async fn hear_each_other(snak: &Snak, far: &FarCall) {
+    hear_each_other_within(WAIT, snak, far).await;
+}
+
+async fn hear_each_other_within(wait: Duration, snak: &Snak, far: &FarCall) {
     let (near_from, far_from) = (snak.heard.len(), far.heard.len());
-    until("both sides to hear each other", || {
+    until_within(wait, "both sides to hear each other", || {
         far.heard.loud_since(far_from) >= HEARD_FRAMES
             && snak.heard.loud_since(near_from) >= HEARD_FRAMES
     })
@@ -757,7 +777,12 @@ async fn a_mute_while_ringing_holds_once_the_far_end_picks_up() {
         snak.heard.loud_since(from) >= HEARD_FRAMES
     })
     .await;
-    assert!(far_call.heard.len() >= HEARD_FRAMES);
+    until_within(
+        MUTED_STREAM_WAIT,
+        "the far end to get Snak's muted stream",
+        || far_call.heard.len() >= HEARD_FRAMES,
+    )
+    .await;
     assert_eq!(far_call.heard.loud_since(0), 0, "a muted call sent sound");
     snak.control.set_muted(&id, false).expect("unmute");
     hear_each_other(&snak, &far_call).await;
@@ -1088,4 +1113,336 @@ async fn a_stalled_mute_report_holds_up_the_acceptance_only_briefly() {
         took < Duration::from_secs(8),
         "the acceptance waited {took:?} on the mute report"
     );
+}
+
+fn fingerprint_and_setup(sdp: &str) -> (usize, Vec<&str>) {
+    let fingerprints = sdp
+        .lines()
+        .filter(|l| l.starts_with("a=fingerprint:sha-256 "))
+        .count();
+    let setups = sdp
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=setup:"))
+        .collect();
+    (fingerprints, setups)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_only_caller_gets_our_fingerprint_and_audio_flows_once_the_handshake_is_done() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-d1").await;
+    let accept = teams
+        .find("/cc/v1/incoming/in-d1/accept")
+        .expect("accepted")
+        .sdp("/callAcceptance/mediaContent/blob");
+    assert!(accept.contains("a=crypto:"), "our offer keeps SDES too");
+    assert_eq!(fingerprint_and_setup(&accept), (1, vec!["active"]));
+    assert!(!call.far_offer.contains("a=crypto:"));
+    assert_eq!(fingerprint_and_setup(&call.far_offer).1, ["passive"]);
+    assert!(!call.answer.contains("a=crypto:"));
+    assert_eq!(fingerprint_and_setup(&call.answer), (1, vec!["active"]));
+    hear_each_other(&snak, &call.far).await;
+
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&call.far_offer, "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    let again = teams.wait_for("/cc/v1/negotiations/2/answer").await;
+    assert_eq!(
+        again.sdp("/mediaAnswer/mediaContent/blob"),
+        call.answer,
+        "the same fingerprint and setup keep the association"
+    );
+    hear_each_other(&snak, &call.far).await;
+
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    teams.assert_tokens_stayed_put();
+    call.far.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_call_answered_dtls_only_runs_the_handshake_as_the_server() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let (id, epconv) = place(&snak, &teams).await;
+    let offer = epconv.sdp("/callInvitation/mediaContent/blob");
+    assert!(offer.contains("a=crypto:"));
+    assert_eq!(fingerprint_and_setup(&offer), (1, vec!["actpass"]));
+    let far_call = accept_placed(&mut snak, &teams, &mut far, &id, &epconv).await;
+    hear_each_other(&snak, &far_call).await;
+
+    snak.control
+        .hang_up(&snak.client, &id)
+        .await
+        .expect("hung up");
+    snak.ended(&id).await;
+    far_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renegotiation_to_a_new_dtls_certificate_runs_a_new_handshake_and_audio_keeps_flowing() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-d2").await;
+    hear_each_other(&snak, &call.far).await;
+    call.far.media.stop().await;
+
+    let mut moved = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let moved_offer = moved.offer();
+    assert_ne!(moved.identity().fingerprint(), far.identity().fingerprint());
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&moved_offer, "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    let answered = teams.wait_for("/cc/v1/negotiations/2/answer").await;
+    let moved_call = moved
+        .connect(&answered.sdp("/mediaAnswer/mediaContent/blob"), true)
+        .await;
+    hear_each_other_within(CONNECT_WAIT, &snak, &moved_call).await;
+    assert!(snak.has_call(), "the call survived the new handshake");
+
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    moved_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_whose_certificate_does_not_match_its_fingerprint_is_hung_up() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let impostor = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let invite = web_invite("in-d3", flightproxy, false);
+    snak.ring("in-d3", &invite).await;
+    snak.answer("in-d3").await.expect("answered");
+    let accept = teams.wait_for("/cc/v1/incoming/in-d3/accept").await;
+    let offer = far.offer().replace(
+        &far.identity().fingerprint().sdp_value(),
+        &impostor.identity().fingerprint().sdp_value(),
+    );
+    snak.signal(
+        &accept.link("/callAcceptance/links/mediaRenegotiation"),
+        negotiation(&offer, "/cc/v1/negotiations/1/answer"),
+    )
+    .await;
+    let answered = teams.wait_for("/cc/v1/negotiations/1/answer").await;
+    let far_call = far
+        .connect(&answered.sdp("/mediaAnswer/mediaContent/blob"), true)
+        .await;
+    let event = tokio::time::timeout(CONNECT_WAIT, snak.events.recv())
+        .await
+        .expect("an event in time")
+        .expect("events open");
+    assert!(
+        matches!(event, Event::CallEnded(ref call) if call.0 == "in-d3"),
+        "expected the call to end, got {event:?}"
+    );
+    assert!(!snak.has_call());
+    assert_eq!(far_call.heard.loud_since(0), 0, "no media went out");
+    far_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_only_video_call_takes_the_callers_video_and_sends_the_camera() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(
+        &teams,
+        Setup {
+            video: true,
+            ..Setup::default()
+        },
+    );
+    let mut far = FarEnd::keyed(true, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-d4").await;
+    assert!(snak_calls::sdp::accepts_video(&call.answer));
+    assert_eq!(
+        fingerprint_and_setup(&call.answer),
+        (2, vec!["active", "active"])
+    );
+    hear_each_other(&snak, &call.far).await;
+    until_within(CONNECT_WAIT, "Snak to decode the caller's camera", || {
+        snak.control.remote_picture(&call.id).is_some()
+    })
+    .await;
+    snak.control
+        .set_camera(&call.id, true)
+        .await
+        .expect("camera on");
+    until_within(CONNECT_WAIT, "the caller to decode Snak's camera", || {
+        call.far.picture.get().is_some()
+    })
+    .await;
+
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    call.far.media.stop().await;
+}
+
+async fn ends_within(snak: &mut Snak, id: &CallId, wait: Duration) {
+    let event = tokio::time::timeout(wait, snak.events.recv())
+        .await
+        .expect("an event in time")
+        .expect("events open");
+    assert!(
+        matches!(event, Event::CallEnded(ref call) if call == id),
+        "expected the call to end, got {event:?}"
+    );
+}
+
+/// `offer` with an SDES key added to its audio m-line.
+fn with_sdes_on_audio(offer: &str) -> String {
+    let crypto = snak_calls::sdp::generate_crypto_line();
+    let mut out = String::new();
+    for line in offer.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+        if line.starts_with("m=audio") {
+            out.push_str(&crypto);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_call_re_offered_both_keys_keeps_answering_with_dtls() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m1").await;
+    hear_each_other(&snak, &call.far).await;
+
+    snak.signal(
+        &call.renegotiation,
+        negotiation(
+            &with_sdes_on_audio(&call.far_offer),
+            "/cc/v1/negotiations/2/answer",
+        ),
+    )
+    .await;
+    let again = teams.wait_for("/cc/v1/negotiations/2/answer").await;
+    assert_eq!(
+        again.sdp("/mediaAnswer/mediaContent/blob"),
+        call.answer,
+        "the running DTLS stream stays on DTLS"
+    );
+    hear_each_other(&snak, &call.far).await;
+    assert!(snak.has_call());
+
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    call.far.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_call_re_offered_dtls_only_ends_instead_of_going_mute() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::new(false).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m2").await;
+    hear_each_other(&snak, &call.far).await;
+
+    let mut dtls = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&dtls.offer(), "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
+    assert!(!snak.has_call());
+    assert!(
+        teams.find("/cc/v1/negotiations/2/answer").is_none(),
+        "no answer promised keys Snak can't use"
+    );
+    call.far.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_quick_renegotiations_whose_second_certificate_is_wrong_end_the_call() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m3").await;
+    hear_each_other(&snak, &call.far).await;
+    call.far.media.stop().await;
+
+    let mut moved = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let impostor = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let first = moved.offer();
+    let second = first.replace(
+        &moved.identity().fingerprint().sdp_value(),
+        &impostor.identity().fingerprint().sdp_value(),
+    );
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&first, "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&second, "/cc/v1/negotiations/3/answer"),
+    )
+    .await;
+    let answered = teams.wait_for("/cc/v1/negotiations/3/answer").await;
+    let moved_call = moved
+        .connect(&answered.sdp("/mediaAnswer/mediaContent/blob"), true)
+        .await;
+    ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
+    assert!(!snak.has_call());
+    moved_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_certificate_that_fails_after_a_same_fingerprint_follow_up_offer_still_ends_the_call()
+{
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m4").await;
+    hear_each_other(&snak, &call.far).await;
+    call.far.media.stop().await;
+
+    let mut moved = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let impostor = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let lying = moved.offer().replace(
+        &moved.identity().fingerprint().sdp_value(),
+        &impostor.identity().fingerprint().sdp_value(),
+    );
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&lying, "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    let answered = teams.wait_for("/cc/v1/negotiations/2/answer").await;
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&lying, "/cc/v1/negotiations/3/answer"),
+    )
+    .await;
+    teams.wait_for("/cc/v1/negotiations/3/answer").await;
+    let moved_call = moved
+        .connect(&answered.sdp("/mediaAnswer/mediaContent/blob"), true)
+        .await;
+    ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
+    assert!(!snak.has_call());
+    moved_call.media.stop().await;
 }

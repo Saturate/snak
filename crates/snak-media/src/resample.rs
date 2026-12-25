@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::rtp::SAMPLES_PER_PACKET;
+use snak_rtp::rtp::SAMPLES_PER_PACKET;
 
 /// What the send loop keeps when it takes a frame. Some devices deliver
 /// 40 ms or more per callback, so this leaves room for one such burst.
@@ -123,7 +123,7 @@ pub(crate) fn to_i16(sample: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::SAMPLE_RATE_HZ;
+    use crate::SAMPLE_RATE_HZ;
 
     #[test]
     fn a_48_khz_microphone_comes_out_at_8_khz_with_its_level_kept() {

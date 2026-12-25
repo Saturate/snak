@@ -1,0 +1,22 @@
+[package]
+name = "snak-rtp"
+description = "RTP, RTCP, SRTP, SDP and H.264 RTP payloading for calls. No I/O, no service knowledge."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+keywords = ["rtc", "voip", "calls"]
+categories = ["network-programming", "multimedia"]
+
+[dependencies]
+aes = "0.8.4"
+anyhow = "1"
+base64 = "0.22"
+ctr = "0.9.2"
+getrandom = "0.3"
+hmac = "0.12.1"
+sha1 = "0.10.7"
+
+[lints]
+workspace = true

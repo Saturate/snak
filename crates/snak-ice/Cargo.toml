@@ -1,0 +1,24 @@
+[package]
+name = "snak-ice"
+description = "STUN, ICE and TURN over tokio UDP for calls. No service knowledge."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+keywords = ["rtc", "voip", "calls"]
+categories = ["network-programming", "multimedia"]
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+hmac = "0.12.1"
+md-5 = "0.10.6"
+sha1 = "0.10.7"
+tokio = { version = "1", features = ["net", "time", "rt", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "time", "rt", "sync", "macros"] }
+
+[lints]
+workspace = true

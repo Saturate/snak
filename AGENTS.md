@@ -30,7 +30,7 @@ The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`
 4. New `ChatBackend` methods get a default body, so `snak-demo` keeps compiling and the demo stays usable for UI work.
 5. `unsafe` is a compile error (`[workspace.lints]`). Ask before changing that.
 6. `snak-teams` is MPL-2.0 and derived from Squads. Code copied from Squads goes there and nowhere else.
-7. Calls: `snak-calls` holds the media and knows nothing about Teams; only `snak-teams` depends on it, behind the `calls` feature (`cargo run -p snak-app --features calls`). See `docs/decisions/0001-calls.md`.
+7. Calls: `snak-rtp`, `snak-ice`, `snak-media` and `snak-calls` hold the media and know nothing about Teams; only `snak-teams` depends on `snak-calls`, behind the `calls` feature (`cargo run -p snak-app --features calls`). See `docs/decisions/0001-calls.md`.
 
 ## Security
 

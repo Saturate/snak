@@ -11,11 +11,11 @@ use anyhow::{Context as _, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
-use crate::media::{AudioSink, AudioSource, SAMPLE_RATE_HZ};
 use crate::resample::{
     CAPTURE_LIMIT, Decimator, MICROPHONE_BUFFER, PlayoutBuffer, SPEAKER_BUFFER, Upsampler,
     take_frame, to_i16, trim,
 };
+use crate::{AudioSink, AudioSource, SAMPLE_RATE_HZ};
 
 /// The default input device, captured into 20 ms frames.
 pub struct Microphone {

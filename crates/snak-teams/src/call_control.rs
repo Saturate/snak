@@ -372,10 +372,15 @@ impl Offers {
         self.entries.retain(|e| e.call_id != call_id);
     }
 
-    /// The call stopped ringing: answered elsewhere or ended.
-    pub(crate) fn stop(&mut self, call_id: &str, now: Instant) {
+    /// The call stopped ringing. Only a call the caller ended is
+    /// remembered as stopped: "answered elsewhere" may be Teams telling
+    /// this very endpoint that its own answer went through.
+    pub(crate) fn stop(&mut self, call_id: &str, ended: bool, now: Instant) {
         self.forget(call_id);
         self.expire(now);
+        if !ended {
+            return;
+        }
         if self.stopped.len() >= OFFERS_KEPT {
             self.stopped.pop_front();
         }
@@ -509,8 +514,15 @@ impl Gathered {
     ) -> Result<Active, ChatError> {
         let local_key = srtp::parse_crypto_line(&crypto.audio)
             .map_err(|e| other(format!("bad local SRTP key: {e}")))?;
-        let video = match (self.video, crypto.video) {
-            (Some(video), Some(line)) => {
+        let clock = match VideoClock::new() {
+            Ok(clock) => Some(Arc::new(clock)),
+            Err(error) => {
+                tracing::warn!(%error, "call: no video clock, audio only");
+                None
+            }
+        };
+        let video = match (self.video, crypto.video, clock) {
+            (Some(video), Some(line), Some(clock)) => {
                 let key = srtp::parse_crypto_line(&line)
                     .map_err(|e| other(format!("bad local video SRTP key: {e}")))?;
                 Some(LocalVideo {
@@ -525,9 +537,7 @@ impl Gathered {
                     ssrc: video.ssrc,
                     camera: VideoSwitch::default(),
                     self_view: LatestPicture::default(),
-                    clock: Arc::new(
-                        VideoClock::new().map_err(|e| other(format!("no video clock: {e}")))?,
-                    ),
+                    clock,
                     camera_generation: 0,
                     camera_wanted: false,
                 })
@@ -800,7 +810,7 @@ impl CallControl {
     /// A call stopped ringing here. If it ended while Snak was answering
     /// it, that call is over too.
     pub(crate) async fn on_call_stopped(&self, call_id: &str, reason: CallStopReason) {
-        lock(&self.offers).stop(call_id, Instant::now());
+        lock(&self.offers).stop(call_id, reason == CallStopReason::Ended, Instant::now());
         let ours = lock(&self.active)
             .as_ref()
             .is_some_and(|a| a.id.0 == call_id);
@@ -1436,7 +1446,7 @@ impl CallControl {
                 return Err(other(if offer_video() {
                     "this call was set up without video, so the camera can't join it"
                 } else {
-                    "video in calls is off: start Snak with SNAK_CALL_VIDEO=1 and place a new call"
+                    "video in calls is off: start Snak with SNAK_CALL_VIDEO=1 to use the camera in calls"
                 }));
             };
             if !video_up {
@@ -2327,11 +2337,21 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         offers.keep(offer("c1"), now);
         assert!(offers.peek("c1", now).is_some());
         assert!(offers.peek("c1", now).is_some());
-        offers.stop("c1", now);
+        offers.stop("c1", true, now);
         assert!(offers.peek("c1", now).is_none());
         assert!(offers.was_stopped("c1", now));
         assert!(!offers.was_stopped("c2", now));
         assert!(!offers.was_stopped("c1", now + RING_TIMEOUT));
+    }
+
+    #[test]
+    fn answered_elsewhere_drops_the_offer_but_is_not_a_hang_up() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        offers.keep(offer("c1"), now);
+        offers.stop("c1", false, now);
+        assert!(offers.peek("c1", now).is_none());
+        assert!(!offers.was_stopped("c1", now));
     }
 
     #[tokio::test]
@@ -2340,11 +2360,21 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         let id = CallId("c1".into());
         *lock(&control.active) = Some(active(&id, Stage::Ringing).await);
         assert!(control.check_still_ringing(&id).is_ok());
+        control.on_call_stopped("c1", CallStopReason::Ended).await;
+        assert!(control.check_still_ringing(&id).is_err());
+        assert!(lock(&control.active).is_none());
+    }
+
+    #[tokio::test]
+    async fn answered_elsewhere_while_answering_leaves_our_answer_running() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(active(&id, Stage::Ringing).await);
         control
             .on_call_stopped("c1", CallStopReason::AnsweredElsewhere)
             .await;
-        assert!(control.check_still_ringing(&id).is_err());
-        assert!(lock(&control.active).is_none());
+        assert!(control.check_still_ringing(&id).is_ok());
+        assert!(lock(&control.active).is_some());
     }
 
     #[tokio::test]

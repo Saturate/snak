@@ -785,6 +785,192 @@ pub fn generate_av_sdp_answer(
     })
 }
 
+/// A fresh SDES crypto line in the form every generator here writes.
+pub fn generate_crypto_line() -> String {
+    format!(
+        "a=crypto:2 AES_CM_128_HMAC_SHA1_80 inline:{}|2^31",
+        generate_srtp_key()
+    )
+}
+
+/// Our side of one media transport. Answers repeat it unchanged, so a
+/// renegotiation keeps the call on the same port, ICE credentials and key.
+#[derive(Clone, Copy)]
+pub struct LocalMedia<'a> {
+    pub port: u16,
+    pub ufrag: &'a str,
+    pub pwd: &'a str,
+    pub crypto_line: &'a str,
+    pub candidates: &'a [super::ice::IceCandidate],
+    pub ssrc: Option<u32>,
+}
+
+/// What [`generate_sdp_answer_to`] answers with.
+#[derive(Clone, Copy)]
+pub struct AnswerParams<'a> {
+    pub local_ip: &'a str,
+    pub audio: LocalMedia<'a>,
+    /// `None` refuses video even when it is offered.
+    pub video: Option<LocalMedia<'a>>,
+}
+
+struct OfferedMedia {
+    kind: String,
+    proto: String,
+    formats: Vec<String>,
+    mid: Option<String>,
+    rtpmaps: Vec<(u8, String)>,
+}
+
+fn offered_media(offer: &str) -> Vec<OfferedMedia> {
+    let mut sections: Vec<OfferedMedia> = Vec::new();
+    for line in offer.lines().map(str::trim) {
+        if let Some(m) = line.strip_prefix("m=") {
+            let mut parts = m.split_whitespace();
+            let kind = parts.next().unwrap_or_default().to_string();
+            let proto = parts.nth(1).unwrap_or("RTP/SAVP").to_string();
+            sections.push(OfferedMedia {
+                kind,
+                proto,
+                formats: parts.map(str::to_string).collect(),
+                mid: None,
+                rtpmaps: Vec::new(),
+            });
+            continue;
+        }
+        let Some(section) = sections.last_mut() else {
+            continue;
+        };
+        if let Some(mid) = line.strip_prefix("a=mid:") {
+            section.mid = Some(mid.trim().to_string());
+        } else if let Some(map) = line.strip_prefix("a=rtpmap:")
+            && let Some((pt, name)) = map.split_once(' ')
+            && let Ok(pt) = pt.trim().parse::<u8>()
+        {
+            section.rtpmaps.push((pt, name.trim().to_string()));
+        }
+    }
+    sections
+}
+
+fn push_transport(sdp: &mut String, local_ip: &str, media: &LocalMedia) {
+    sdp.push_str(&format!("a=ice-ufrag:{}\r\n", media.ufrag));
+    sdp.push_str(&format!("a=ice-pwd:{}\r\n", media.pwd));
+    if media.candidates.is_empty() {
+        sdp.push_str(&format!(
+            "a=candidate:1 1 UDP 2130706431 {} {} typ host\r\n",
+            local_ip, media.port
+        ));
+    } else {
+        for c in media.candidates {
+            sdp.push_str(&format!("a={}\r\n", c.to_sdp_line()));
+        }
+    }
+    sdp.push_str(media.crypto_line);
+    sdp.push_str("\r\n");
+}
+
+fn push_mid(sdp: &mut String, mid: Option<&String>) {
+    if let Some(mid) = mid {
+        sdp.push_str(&format!("a=mid:{mid}\r\n"));
+    }
+}
+
+/// Answers `offer` m-line for m-line, as RFC 3264 asks: the first audio
+/// m-line with PCMU on our transport, the first video m-line with its first
+/// H.264 format when `video` is set, and every other m-line refused with
+/// port 0. Fails when the offer has no audio with PCMU.
+pub fn generate_sdp_answer_to(offer: &str, p: &AnswerParams) -> Result<String> {
+    let sections = offered_media(offer);
+    let mut sdp = String::new();
+    sdp.push_str("v=0\r\n");
+    sdp.push_str(&format!("o=- 0 0 IN IP4 {}\r\n", p.local_ip));
+    sdp.push_str("s=session\r\n");
+    sdp.push_str(&format!("c=IN IP4 {}\r\n", p.local_ip));
+    sdp.push_str("t=0 0\r\n");
+    let mut audio_done = false;
+    let mut video_done = false;
+    for section in &sections {
+        if section.kind == "audio" && !audio_done {
+            if !section.formats.iter().any(|f| f == "0") {
+                anyhow::bail!("the offer's audio has no PCMU");
+            }
+            audio_done = true;
+            let audio = &p.audio;
+            sdp.push_str(&format!("m=audio {} RTP/SAVP 0\r\n", audio.port));
+            push_mid(&mut sdp, section.mid.as_ref());
+            if let Some(ssrc) = audio.ssrc {
+                sdp.push_str(&format!("a=x-ssrc-range:{ssrc}-{ssrc}\r\n"));
+            }
+            sdp.push_str("a=rtpmap:0 PCMU/8000\r\n");
+            sdp.push_str("a=ptime:20\r\n");
+            sdp.push_str("a=sendrecv\r\n");
+            sdp.push_str("a=rtcp-mux\r\n");
+            sdp.push_str("a=label:main-audio\r\n");
+            sdp.push_str("a=x-source:main-audio\r\n");
+            push_transport(&mut sdp, p.local_ip, audio);
+            continue;
+        }
+        let formats: Vec<u8> = section
+            .formats
+            .iter()
+            .filter_map(|f| f.parse().ok())
+            .collect();
+        let h264 = (section.kind == "video" && !video_done)
+            .then(|| pick_h264(&formats, &section.rtpmaps))
+            .flatten();
+        if let (Some(video), Some(format)) = (p.video.as_ref(), h264) {
+            video_done = true;
+            let pt = format.payload_type;
+            let codec = section
+                .rtpmaps
+                .iter()
+                .find(|(p, _)| *p == pt)
+                .map_or("H264/90000", |(_, name)| name.as_str());
+            sdp.push_str(&format!("m=video {} RTP/SAVP {pt}\r\n", video.port));
+            push_mid(&mut sdp, section.mid.as_ref());
+            sdp.push_str(&format!("a=rtpmap:{pt} {codec}\r\n"));
+            if format.microsoft_svc {
+                sdp.push_str(&format!(
+                    "a=fmtp:{pt} packetization-mode=1;mst-mode=NI-TC\r\n"
+                ));
+                sdp.push_str("a=rtcp-fb:* x-message app send:src,x-pli recv:src,x-pli\r\n");
+            } else {
+                sdp.push_str(&format!("a=fmtp:{pt} packetization-mode=1\r\n"));
+                sdp.push_str("a=rtcp-fb:* nack pli\r\n");
+            }
+            sdp.push_str("a=rtcp-rsize\r\n");
+            if let Some(base) = video.ssrc {
+                sdp.push_str(&format!(
+                    "a=x-ssrc-range:{}-{}\r\n",
+                    base,
+                    base.saturating_add(super::video::VIDEO_SSRC_RANGE_SIZE - 1)
+                ));
+            }
+            sdp.push_str("a=sendrecv\r\n");
+            sdp.push_str("a=rtcp-mux\r\n");
+            sdp.push_str("a=label:main-video\r\n");
+            sdp.push_str("a=x-source:main-video\r\n");
+            push_transport(&mut sdp, p.local_ip, video);
+            continue;
+        }
+        let formats = if section.formats.is_empty() {
+            "0".to_string()
+        } else {
+            section.formats.join(" ")
+        };
+        sdp.push_str(&format!(
+            "m={} 0 {} {formats}\r\n",
+            section.kind, section.proto
+        ));
+        push_mid(&mut sdp, section.mid.as_ref());
+    }
+    if !audio_done {
+        anyhow::bail!("the offer has no audio");
+    }
+    Ok(sdp)
+}
+
 /// Get the local IP address (best effort — falls back to 127.0.0.1).
 pub fn get_local_ip() -> String {
     // Try to determine local IP by connecting a UDP socket to a public address.
@@ -1059,5 +1245,94 @@ a=rtpmap:8 PCMA/8000\r\n";
         assert_eq!(video.h264, None);
         let audio_only = generate_sdp_offer("10.0.0.1", 1, "u", "p", &[]).sdp;
         assert!(!audio_only.contains("m=video"));
+    }
+
+    const WEB_OFFER: &str = "v=0\r\no=- 1 0 IN IP4 10.0.0.9\r\ns=session\r\nc=IN IP4 10.0.0.9\r\nt=0 0\r\n\
+a=group:BUNDLE audio_0 video_1 data_2\r\n\
+m=audio 3480 RTP/SAVP 102 9 0 8 13 101\r\na=mid:audio_0\r\na=ice-ufrag:ru\r\na=ice-pwd:rpwd\r\n\
+a=rtpmap:102 opus/48000/2\r\na=rtpmap:0 PCMU/8000\r\n\
+a=candidate:1 1 UDP 2130706431 10.0.0.9 3480 typ host\r\n\
+m=video 3480 RTP/SAVP 107 99\r\na=mid:video_1\r\na=rtpmap:107 H264/90000\r\na=rtpmap:99 rtx/90000\r\n\
+m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n";
+
+    fn local<'a>(port: u16, crypto: &'a str) -> LocalMedia<'a> {
+        LocalMedia {
+            port,
+            ufrag: "ours",
+            pwd: "ourpassword",
+            crypto_line: crypto,
+            candidates: &[],
+            ssrc: Some(42),
+        }
+    }
+
+    fn m_lines(sdp: &str) -> Vec<&str> {
+        sdp.lines().filter(|l| l.starts_with("m=")).collect()
+    }
+
+    #[test]
+    fn an_answer_keeps_every_offered_m_line_and_refuses_what_it_cannot_carry() {
+        let crypto = generate_crypto_line();
+        let answer = generate_sdp_answer_to(
+            WEB_OFFER,
+            &AnswerParams {
+                local_ip: "192.168.1.2",
+                audio: local(5000, &crypto),
+                video: None,
+            },
+        )
+        .expect("answer");
+        assert_eq!(
+            m_lines(&answer),
+            [
+                "m=audio 5000 RTP/SAVP 0",
+                "m=video 0 RTP/SAVP 107 99",
+                "m=x-data 0 RTP/SAVP 127 126"
+            ]
+        );
+        assert!(answer.contains("a=mid:audio_0\r\n"));
+        assert!(answer.contains("a=mid:data_2\r\n"));
+        assert!(answer.contains(&format!("{crypto}\r\n")));
+        assert!(answer.contains("a=ice-ufrag:ours\r\n"));
+        assert!(answer.contains("a=candidate:1 1 UDP 2130706431 192.168.1.2 5000 typ host"));
+        assert!(!answer.contains("BUNDLE"));
+        let info = parse_sdp_offer(&answer).expect("parses back");
+        assert_eq!(info.ice_ufrag, "ours");
+        assert_eq!(info.crypto_lines, [crypto]);
+    }
+
+    #[test]
+    fn an_answer_takes_offered_h264_video_only_when_asked() {
+        let (audio, video) = (generate_crypto_line(), generate_crypto_line());
+        let answer = generate_sdp_answer_to(
+            WEB_OFFER,
+            &AnswerParams {
+                local_ip: "192.168.1.2",
+                audio: local(5000, &audio),
+                video: Some(local(5002, &video)),
+            },
+        )
+        .expect("answer");
+        assert_eq!(m_lines(&answer)[1], "m=video 5002 RTP/SAVP 107");
+        assert!(answer.contains("a=rtpmap:107 H264/90000\r\n"));
+        assert!(answer.contains("a=x-ssrc-range:42-141\r\n"));
+        let info = parse_sdp_offer(&answer).expect("parses back");
+        let video_info = info.video.expect("video");
+        assert_eq!(video_info.crypto_lines, [video]);
+        assert_eq!(video_info.h264.map(|f| f.payload_type), Some(107));
+    }
+
+    #[test]
+    fn an_offer_without_pcmu_audio_cannot_be_answered() {
+        let crypto = generate_crypto_line();
+        let params = AnswerParams {
+            local_ip: "192.168.1.2",
+            audio: local(5000, &crypto),
+            video: None,
+        };
+        let opus_only = "v=0\r\nm=audio 1 RTP/SAVP 102\r\na=rtpmap:102 opus/48000/2\r\n";
+        assert!(generate_sdp_answer_to(opus_only, &params).is_err());
+        let no_audio = "v=0\r\nm=video 1 RTP/SAVP 107\r\n";
+        assert!(generate_sdp_answer_to(no_audio, &params).is_err());
     }
 }

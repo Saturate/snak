@@ -580,7 +580,7 @@ impl ChatBackend for TeamsBackend {
 
     #[cfg(feature = "calls")]
     fn answers_in_app(&self) -> bool {
-        false
+        true
     }
 
     #[cfg(feature = "calls")]
@@ -650,21 +650,16 @@ impl ChatBackend for TeamsBackend {
     }
 
     #[cfg(feature = "calls")]
-    fn answer<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
-        Box::pin(async {
-            Err(ChatError::Other(
-                "Snak can't answer Teams calls yet; answer this one in Teams".into(),
-            ))
+    fn answer<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let session = self.push_session();
+            self.calls.answer(&self.client, session, call).await
         })
     }
 
     #[cfg(feature = "calls")]
-    fn decline<'a>(&'a self, _call: &'a CallId) -> BoxFuture<'a, ()> {
-        Box::pin(async {
-            Err(ChatError::Other(
-                "Snak can't decline Teams calls yet; it only stops ringing here".into(),
-            ))
-        })
+    fn decline<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.calls.decline(&self.client, call).await })
     }
 
     #[cfg(feature = "calls")]
@@ -715,6 +710,12 @@ impl ChatBackend for TeamsBackend {
                     self.subscribe_new_presences().await;
                 }
                 #[cfg(feature = "calls")]
+                if let Some(ring) = self.ringing(&event)
+                    && tx.send(ring).await.is_err()
+                {
+                    return;
+                }
+                #[cfg(feature = "calls")]
                 if let PushEvent::CallSignal(signal) = &event {
                     let (backend, signal) = (self.clone(), signal.clone());
                     tokio::spawn(async move {
@@ -734,6 +735,29 @@ impl ChatBackend for TeamsBackend {
             }
         });
         rx
+    }
+}
+
+#[cfg(feature = "calls")]
+impl TeamsBackend {
+    /// Keeps ringing calls answerable, and raises the ring when only the
+    /// offer, not the invite, could be read.
+    fn ringing(self: &Arc<Self>, event: &PushEvent) -> Option<Event> {
+        match event {
+            PushEvent::IncomingCall(call) => {
+                self.calls.rang(&call.call_id);
+                None
+            }
+            PushEvent::IncomingOffer(offer) => self.calls.keep_offer((**offer).clone()),
+            PushEvent::CallStopped { call_id, reason } => {
+                let (backend, call_id, reason) = (self.clone(), call_id.clone(), *reason);
+                tokio::spawn(async move {
+                    backend.calls.on_call_stopped(&call_id, reason).await;
+                });
+                None
+            }
+            _ => None,
+        }
     }
 }
 

@@ -127,8 +127,7 @@ fn from_swift(body: &str, lower: &str) -> Option<Value> {
     let swift = lower.find("<swift")?;
     let tag_end = swift + lower[swift..].find('>')?;
     let b64: String = attribute(&body[swift..tag_end], "b64")?
-        .chars()
-        .filter(|c| !c.is_whitespace())
+        .matches(|c: char| !c.is_whitespace())
         .collect();
     let engine = base64::engine::GeneralPurpose::new(
         &base64::alphabet::STANDARD,

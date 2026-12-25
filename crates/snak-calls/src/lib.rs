@@ -9,8 +9,10 @@ pub mod media;
 pub mod sdp;
 
 pub use snak_ice::{ice, stun, turn};
-#[cfg(feature = "h264")]
-pub use snak_media::decode;
+#[cfg(feature = "camera")]
+pub use snak_media::camera;
 #[cfg(feature = "devices")]
 pub use snak_media::devices;
+#[cfg(feature = "h264")]
+pub use snak_media::{decode, encode};
 pub use snak_rtp::{rtcp, rtp, srtp, video};

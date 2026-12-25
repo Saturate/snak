@@ -18,6 +18,15 @@ sonora = { version = "=0.3.0", optional = true }
 tokio = { version = "1", features = ["sync"] }
 tracing = { version = "0.1", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"], optional = true }
+
 [lints]
 workspace = true
 
@@ -25,3 +34,4 @@ workspace = true
 devices = ["dep:cpal", "dep:tracing", "processing"]
 processing = ["dep:sonora"]
 h264 = ["dep:openh264"]
+camera = ["dep:nokhwa", "h264"]

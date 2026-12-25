@@ -1,16 +1,22 @@
 //! Audio and video for calls. The traits a media session pulls frames
 //! from and pushes frames to, simple sources and sinks, and (behind
-//! features) microphone and speakers through cpal with echo cancellation
-//! and an H.264 decoder.
-//! Audio is 20 ms frames of 8 kHz mono `i16`.
+//! features) microphone and speakers through cpal with echo cancellation,
+//! an H.264 decoder and encoder, and the camera through nokhwa. Audio is
+//! 20 ms frames of 8 kHz mono `i16`.
+
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use snak_rtp::rtp;
 use snak_rtp::video::AccessUnit;
 
+#[cfg(feature = "camera")]
+pub mod camera;
 #[cfg(feature = "h264")]
 pub mod decode;
 #[cfg(feature = "devices")]
 pub mod devices;
+#[cfg(feature = "h264")]
+pub mod encode;
 #[cfg(feature = "processing")]
 #[cfg_attr(
     not(feature = "devices"),
@@ -141,4 +147,120 @@ pub trait VideoSource: Send + 'static {
 /// than wait.
 pub trait VideoSink: Send + 'static {
     fn show(&mut self, unit: AccessUnit);
+}
+
+/// Swaps the video a running session sends, such as a camera turned on and
+/// off mid-call. The session holds the [`SwitchedSource`]; while the
+/// switch is empty it sends nothing.
+pub struct VideoSwitch<S> {
+    current: Arc<Mutex<Option<S>>>,
+}
+
+impl<S> Clone for VideoSwitch<S> {
+    fn clone(&self) -> Self {
+        Self {
+            current: self.current.clone(),
+        }
+    }
+}
+
+impl<S> Default for VideoSwitch<S> {
+    fn default() -> Self {
+        Self {
+            current: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl<S: VideoSource> VideoSwitch<S> {
+    /// The source to hand the session.
+    pub fn source(&self) -> SwitchedSource<S> {
+        SwitchedSource {
+            current: self.current.clone(),
+        }
+    }
+
+    /// Puts `source` in place (or empties the switch) and returns what was
+    /// there, so the caller drops it outside the lock.
+    pub fn replace(&self, source: Option<S>) -> Option<S> {
+        std::mem::replace(&mut *lock(&self.current), source)
+    }
+
+    pub fn is_on(&self) -> bool {
+        lock(&self.current).is_some()
+    }
+
+    /// Looks at the current source, if there is one.
+    pub fn inspect<R>(&self, f: impl FnOnce(&S) -> R) -> Option<R> {
+        lock(&self.current).as_ref().map(f)
+    }
+}
+
+/// The session's end of a [`VideoSwitch`].
+pub struct SwitchedSource<S> {
+    current: Arc<Mutex<Option<S>>>,
+}
+
+impl<S: VideoSource> VideoSource for SwitchedSource<S> {
+    fn next_access_unit(&mut self) -> Option<VideoFrame> {
+        lock(&self.current).as_mut()?.next_access_unit()
+    }
+
+    fn request_keyframe(&mut self) {
+        if let Some(source) = lock(&self.current).as_mut() {
+            source.request_keyframe();
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Counting {
+        frames: u32,
+        keyframes: u32,
+    }
+
+    impl VideoSource for Counting {
+        fn next_access_unit(&mut self) -> Option<VideoFrame> {
+            self.frames += 1;
+            Some(VideoFrame {
+                annex_b: vec![0, 0, 0, 1, 0x65],
+                timestamp: self.frames,
+            })
+        }
+
+        fn request_keyframe(&mut self) {
+            self.keyframes += 1;
+        }
+    }
+
+    #[test]
+    fn an_empty_switch_sends_nothing() {
+        let switch = VideoSwitch::<Counting>::default();
+        let mut source = switch.source();
+        assert!(source.next_access_unit().is_none());
+        source.request_keyframe();
+        assert!(!switch.is_on());
+    }
+
+    #[test]
+    fn the_session_follows_what_the_switch_holds() {
+        let switch = VideoSwitch::default();
+        let mut source = switch.source();
+        assert!(switch.replace(Some(Counting::default())).is_none());
+        assert!(switch.is_on());
+        assert_eq!(source.next_access_unit().map(|f| f.timestamp), Some(1));
+        source.request_keyframe();
+        assert_eq!(switch.inspect(|c| c.keyframes), Some(1));
+        let old = switch.replace(None).expect("the camera that was on");
+        assert_eq!(old.frames, 1);
+        assert!(source.next_access_unit().is_none());
+    }
 }

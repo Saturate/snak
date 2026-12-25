@@ -237,6 +237,8 @@ struct ActiveCall {
     camera_on: bool,
     /// The far end's newest picture, and the frame number it came from.
     video: Option<(u64, Arc<RenderImage>)>,
+    /// What the user's own camera sends, the same way.
+    self_view: Option<(u64, Arc<RenderImage>)>,
     _tick: Option<Task<()>>,
     _video_tick: Option<Task<()>>,
 }
@@ -244,11 +246,39 @@ struct ActiveCall {
 /// About 15 frames a second: smooth enough for a face, light on redraws.
 const VIDEO_POLL: Duration = Duration::from_millis(66);
 const CALL_VIDEO_HEIGHT: f32 = 240.;
+const SELF_VIEW_HEIGHT: f32 = 72.;
 
 /// A GPUI image of a BGRA frame; `None` when the buffer doesn't match its size.
 fn video_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Puts `frame` in `slot` when it is new and frees the picture it
+/// replaces; `true` when the slot changed.
+fn swap_frame(
+    slot: &mut Option<(u64, Arc<RenderImage>)>,
+    frame: Option<VideoFrame>,
+    cx: &mut Context<Snak>,
+) -> bool {
+    let shown = slot.as_ref().map(|(sequence, _)| *sequence);
+    let replaced = match frame {
+        Some(frame) if Some(frame.sequence) != shown => {
+            let Some(image) = video_image(&frame) else {
+                return false;
+            };
+            slot.replace((frame.sequence, image))
+        }
+        Some(_) => return false,
+        None => match slot.take() {
+            Some(old) => Some(old),
+            None => return false,
+        },
+    };
+    if let Some((_, old)) = replaced {
+        cx.drop_image(old, None);
+    }
+    true
 }
 
 impl ActiveCall {
@@ -260,6 +290,7 @@ impl ActiveCall {
             muted: false,
             camera_on: false,
             video: None,
+            self_view: None,
             _tick: None,
             _video_tick: None,
         }
@@ -1056,37 +1087,54 @@ impl Snak {
         self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.video_in_calls())
     }
 
-    /// Swaps in the far end's newest picture, if there is a new one, and
-    /// frees the one it replaces.
+    /// Swaps in the newest pictures from both cameras, where they changed,
+    /// and frees the ones they replace.
     fn show_remote_video(&mut self, call: &CallId, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.as_ref() else {
             return;
         };
-        let frame = backend.remote_video(call);
+        let remote = backend.remote_video(call);
+        let local = backend.local_video(call);
+        let camera_stopped = backend.camera_stopped(call);
         let Some(active) = self.active_call.as_mut().filter(|a| a.is(call)) else {
             return;
         };
-        let shown = active.video.as_ref().map(|(sequence, _)| *sequence);
-        let replaced = match frame {
-            Some(frame) if Some(frame.sequence) != shown => {
-                let Some(image) = video_image(&frame) else {
-                    return;
-                };
-                active.video.replace((frame.sequence, image))
-            }
-            Some(_) => return,
-            None => active.video.take(),
-        };
-        if let Some((_, old)) = replaced {
-            cx.drop_image(old, None);
+        let remote_changed = swap_frame(&mut active.video, remote, cx);
+        let local_changed = swap_frame(&mut active.self_view, local, cx);
+        if camera_stopped && active.camera_on {
+            active.camera_on = false;
+            self.release_camera(call.clone(), cx);
+            self.show_error(
+                ChatError::Other("The camera stopped sending pictures".into()),
+                cx,
+            );
+            return;
         }
-        cx.notify();
+        if remote_changed || local_changed {
+            cx.notify();
+        }
+    }
+
+    /// Closes a camera that stopped on its own, so it doesn't stay open.
+    fn release_camera(&mut self, call: CallId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |_, _| {
+            io(async move { backend.set_camera(&call, false).await })
+                .await
+                .ok();
+        })
+        .detach();
     }
 
     /// Ends the call locally: the bar goes and its last picture is freed.
     fn clear_call(&mut self, cx: &mut Context<Self>) -> Option<ActiveCall> {
         let mut active = self.active_call.take()?;
-        if let Some((_, image)) = active.video.take() {
+        for (_, image) in [active.video.take(), active.self_view.take()]
+            .into_iter()
+            .flatten()
+        {
             cx.drop_image(image, None);
         }
         cx.notify();
@@ -1192,19 +1240,44 @@ impl Snak {
     }
 
     fn render_call_video(&self) -> Option<impl IntoElement> {
-        let (_, image) = self.active_call.as_ref()?.video.as_ref()?;
+        let active = self.active_call.as_ref()?;
+        if active.video.is_none() && active.self_view.is_none() {
+            return None;
+        }
+        let remote = active.video.as_ref().map(|(_, image)| image.clone());
+        let own = active.self_view.as_ref().map(|(_, image)| image.clone());
         Some(
             div()
                 .id("call-video")
+                .relative()
                 .flex()
                 .justify_center()
                 .h(px(CALL_VIDEO_HEIGHT))
                 .bg(gpui_kit::black())
-                .child(
-                    img(ImageSource::Render(image.clone()))
-                        .h_full()
-                        .object_fit(ObjectFit::Contain),
-                ),
+                .when_some(remote, |el, image| {
+                    el.child(
+                        img(ImageSource::Render(image))
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                })
+                .when_some(own, |el, image| {
+                    el.child(
+                        div()
+                            .id("call-self-view")
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .h(px(SELF_VIEW_HEIGHT))
+                            .border_1()
+                            .border_color(gpui_kit::white().opacity(0.6))
+                            .child(
+                                img(ImageSource::Render(image))
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                }),
         )
     }
 
@@ -7213,6 +7286,35 @@ mod ui_tests {
             .update(cx, |snak, _, cx| snak.toggle_camera(cx))
             .expect("window open");
         assert_eq!(camera(cx), Some(false));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn my_own_picture_shows_while_the_camera_is_on(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| call(snak).is_some_and(|c| c.2)));
+        let self_view = |snak: &Snak| {
+            snak.active_call
+                .as_ref()
+                .is_some_and(|c| c.self_view.is_some())
+        };
+        assert!(
+            !window
+                .read_with(cx, |snak, _| self_view(snak))
+                .expect("window open")
+        );
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, self_view));
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| !self_view(snak)));
     }
 
     #[cfg(feature = "calls")]

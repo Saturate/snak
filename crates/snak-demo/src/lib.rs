@@ -487,6 +487,10 @@ impl ChatBackend for DemoBackend {
         lock(&self.video).get(call).cloned().flatten()
     }
 
+    fn local_video(&self, call: &CallId) -> Option<VideoFrame> {
+        lock(&self.cameras_on).contains(call).then(demo_self_view)
+    }
+
     fn hang_up<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
         lock(&self.video).remove(call);
         lock(&self.cameras_on).remove(call);
@@ -666,6 +670,36 @@ fn demo_frame(sequence: u64) -> VideoFrame {
         height: h,
         bgra: bgra.into(),
         sequence,
+    }
+}
+
+const DEMO_SELF_VIEW_WIDTH: u32 = 128;
+const DEMO_SELF_VIEW_HEIGHT: u32 = 72;
+
+/// The user's own camera: a pale head and shoulders on teal. It never
+/// changes, so it keeps one sequence number.
+fn demo_self_view() -> VideoFrame {
+    let (w, h) = (DEMO_SELF_VIEW_WIDTH, DEMO_SELF_VIEW_HEIGHT);
+    let head = (i64::from(w / 2), i64::from(h * 2 / 5), i64::from(h / 5));
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (i64::from(x) - head.0, i64::from(y) - head.1);
+            let in_head = dx * dx + dy * dy <= head.2 * head.2;
+            let in_shoulders = y > h * 7 / 10 && dx.abs() < i64::from(w / 4);
+            let (b, g, r) = if in_head || in_shoulders {
+                (0xc8, 0xd8, 0xf0)
+            } else {
+                (0x80, 0x70, 0x20)
+            };
+            bgra.extend_from_slice(&[b, g, r, 0xff]);
+        }
+    }
+    VideoFrame {
+        width: w,
+        height: h,
+        bgra: bgra.into(),
+        sequence: 1,
     }
 }
 
@@ -1164,10 +1198,14 @@ mod tests {
     fn set_camera_turns_the_local_camera_on_and_off() {
         let backend = DemoBackend::default();
         let call = CallId("demo-call".into());
+        assert!(backend.local_video(&call).is_none());
         block_on(backend.set_camera(&call, true)).expect("on");
         assert!(lock(&backend.cameras_on).contains(&call));
+        let own = backend.local_video(&call).expect("a self-view");
+        assert_eq!(own.bgra.len(), (own.width * own.height * 4) as usize);
         block_on(backend.set_camera(&call, false)).expect("off");
         assert!(!lock(&backend.cameras_on).contains(&call));
+        assert!(backend.local_video(&call).is_none());
     }
 
     #[test]

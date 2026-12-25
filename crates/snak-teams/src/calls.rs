@@ -9,7 +9,8 @@
 //! Teams call signalling: placing a call through the conversation service
 //! (`epconv`), answering, acknowledging, hanging up, and fetching TURN
 //! credentials. Media lives in `snak-calls`; this module only speaks to
-//! Teams. None of it has been checked against a live call yet (#64).
+//! Teams. Answering is checked against one recorded web client call
+//! (`call_control/e2e/replay.rs`), never against a live one (#64).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +41,8 @@ const ENDPOINT_CAPABILITIES: u64 = 73_463;
 const CLIENT_ENDPOINT_CAPABILITIES: u64 = 9_336_554;
 const HOLOGRAPHIC_CAPABILITIES: u64 = 3;
 const CAUSE_ID_LEN: usize = 8;
+const PARTICIPANT_ID_MAX: usize = 64;
+const REPORT_MODE: &str = "FullInformation";
 
 const RELAY_TOKEN_URL: &str = "https://api.flightproxy.teams.microsoft.com/api/v2/ep/relay/token";
 const DEFAULT_TURN_HOST: &str = "api.flightproxy.teams.microsoft.com";
@@ -676,6 +679,9 @@ pub struct IncomingOffer {
     pub conversation_controller: Option<Url>,
     /// The caller's display name, from the invite's `from`.
     pub caller_name: Option<String>,
+    /// The participant id Teams gave this user's leg of the call, from the
+    /// invite's `to`. The web client speaks as it in every request.
+    pub participant_id: Option<String>,
 }
 
 impl std::fmt::Debug for IncomingOffer {
@@ -687,6 +693,7 @@ impl std::fmt::Debug for IncomingOffer {
             .field("group", &self.group)
             .field("has_caller_name", &self.caller_name.is_some())
             .field("has_conversation", &self.conversation_controller.is_some())
+            .field("has_participant_id", &self.participant_id.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -724,7 +731,18 @@ pub fn parse_incoming_offer(call_id: &str, payload: &Value) -> Option<IncomingOf
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .map(str::to_string),
+        participant_id: invitation
+            .pointer("/to/participantId")
+            .or_else(|| payload.pointer("/debugContent/participantId"))
+            .and_then(Value::as_str)
+            .filter(|id| is_participant_id(id))
+            .map(str::to_string),
     })
+}
+
+fn is_participant_id(id: &str) -> bool {
+    (1..=PARTICIPANT_ID_MAX).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn offers_video(invitation: &Value) -> bool {
@@ -794,6 +812,9 @@ pub struct AttachedCall {
     pub video: bool,
     /// The joined conversation's `leave` link, from the `join` answer.
     pub leave: Option<Url>,
+    /// Where the joined conversation takes our mute state, from the `join`
+    /// answer.
+    pub update_endpoint_state: Option<Url>,
 }
 
 impl std::fmt::Debug for AttachedCall {
@@ -805,6 +826,10 @@ impl std::fmt::Debug for AttachedCall {
             .field("reject", &self.reject.is_some())
             .field("has_sdp", &self.sdp_offer.is_some())
             .field("leave", &self.leave.is_some())
+            .field(
+                "update_endpoint_state",
+                &self.update_endpoint_state.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -812,6 +837,13 @@ impl std::fmt::Debug for AttachedCall {
 pub fn parse_attached_call(body: &Value) -> Option<AttachedCall> {
     let invitation = body.get("callInvitation")?;
     let links = |name: &str| link(invitation, &format!("/links/{name}"));
+    let joined = |name: &str| {
+        body.get("additionalActionResponses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find_map(|action| link(action, &format!("/output/links/{name}")))
+    };
     Some(AttachedCall {
         acceptance: links("acceptance"),
         media_answer: links("mediaAnswer"),
@@ -822,12 +854,24 @@ pub fn parse_attached_call(body: &Value) -> Option<AttachedCall> {
             .and_then(Value::as_str)
             .map(str::to_string),
         video: offers_video(invitation),
-        leave: body
-            .get("additionalActionResponses")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find_map(|action| link(action, "/output/links/leave")),
+        leave: joined("leave"),
+        update_endpoint_state: joined("updateEndpointState"),
+    })
+}
+
+/// Body of the POST that tells the joined conversation whether we are
+/// muted, in the web client's shape; it sends this once, just before
+/// accepting.
+pub fn endpoint_state_body(caller: &Caller, callbacks: &Callbacks, muted: bool) -> Value {
+    json!({
+        "from": caller.as_participant(&callbacks.endpoint_id),
+        "endpointState": {
+            "state": { "isMuted": muted },
+            "endpointProperties": {
+                "additionalEndpointProperties": { "infoShownInReportMode": REPORT_MODE },
+            },
+            "endpointStateSequenceNumber": 1,
+        },
     })
 }
 
@@ -1397,6 +1441,20 @@ impl TeamsCalls {
         })?;
         tracing::debug!(?attached, "call: attached");
         Ok(attached)
+    }
+
+    /// Tells the conversation a call joined whether we are muted.
+    pub async fn update_endpoint_state(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        url: &Url,
+        muted: bool,
+    ) -> Result<()> {
+        let callbacks = Callbacks::new(session);
+        self.post_link(url, &endpoint_state_body(caller, &callbacks, muted))
+            .await?;
+        Ok(())
     }
 
     /// Accepts an attached call with our own SDP offer; the caller's media
@@ -2147,5 +2205,34 @@ mod tests {
         )
         .unwrap();
         assert!(unnamed.caller_name.is_none());
+    }
+
+    #[test]
+    fn the_ring_names_the_participant_this_user_answers_as() {
+        let named = |payload: Value| parse_incoming_offer("c", &payload).unwrap().participant_id;
+        let to = json!({ "callNotification": { "to": { "participantId": "p-1" } },
+            "debugContent": { "participantId": "p-2" } });
+        assert_eq!(named(to).as_deref(), Some("p-1"));
+        let debug = json!({ "callNotification": {}, "debugContent": { "participantId": "p-2" } });
+        assert_eq!(named(debug).as_deref(), Some("p-2"));
+        let odd = json!({ "callNotification": { "to": { "participantId": "a/b" } } });
+        assert_eq!(named(odd), None);
+        assert_eq!(named(json!({ "callNotification": {} })), None);
+    }
+
+    #[test]
+    fn the_mute_state_goes_to_the_joined_conversations_endpoint_state_link() {
+        let attached = parse_attached_call(&json!({
+            "callInvitation": {},
+            "additionalActionResponses": [{ "name": "join", "output": { "links": {
+                "updateEndpointState": "https://api.flightproxy.teams.microsoft.com/conv/c/updateEndpointState"
+            } } }]
+        }))
+        .unwrap();
+        assert!(attached.update_endpoint_state.is_some());
+        let body = endpoint_state_body(&caller(), &callbacks(), true);
+        assert_eq!(body["endpointState"]["state"]["isMuted"], true);
+        assert_eq!(body["endpointState"]["endpointStateSequenceNumber"], 1);
+        assert_eq!(body["from"]["endpointId"], "endpoint-1");
     }
 }

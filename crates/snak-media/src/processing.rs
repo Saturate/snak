@@ -8,40 +8,56 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sonora::config::{EchoCanceller, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
-use crate::resample::trim;
-
 /// Samples in one 10 ms chunk at 8 kHz, the unit sonora processes.
 pub(crate) const CHUNK: usize = 80;
-/// How much of what the speaker played may wait for the microphone. The
-/// echo canceller needs the reference to reach it no later than the echo
-/// does, so this stays below the usual output plus input latency while
-/// leaving room for the two devices' callbacks not lining up.
-pub(crate) const REFERENCE_BUFFER: usize = 3 * CHUNK;
+/// A ceiling on what the speaker played that waits for the microphone,
+/// for when the microphone stalls. Normally the microphone takes every
+/// whole chunk each 10 ms and sonora's own render buffer absorbs the
+/// two devices' bursts, so the queue stays far below this.
+pub(crate) const REFERENCE_LIMIT: usize = 20 * CHUNK;
 
 const STREAM: StreamConfig = StreamConfig::new(8_000, 1);
 
 /// What the speaker actually played, for the microphone's echo canceller.
 /// Clones share one buffer; give the same one to the speaker and the
 /// microphone of a call.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct EchoReference {
     samples: Arc<Mutex<VecDeque<f32>>>,
 }
 
+impl Default for EchoReference {
+    fn default() -> Self {
+        Self {
+            samples: Arc::new(Mutex::new(VecDeque::with_capacity(REFERENCE_LIMIT))),
+        }
+    }
+}
+
 impl EchoReference {
+    /// Adds what was just played, dropping the oldest samples past the
+    /// limit first so the queue never grows past its first allocation.
     pub(crate) fn record(&self, played: &[f32]) {
+        let played = &played[played.len().saturating_sub(REFERENCE_LIMIT)..];
         let mut samples = self.lock();
+        let excess = (samples.len() + played.len()).saturating_sub(REFERENCE_LIMIT);
+        samples.drain(..excess);
         samples.extend(played);
-        trim(&mut samples, REFERENCE_BUFFER);
     }
 
-    fn take_chunk(&self, out: &mut [f32; CHUNK]) {
+    fn clear(&self) {
+        self.lock().clear();
+    }
+
+    /// Moves every whole chunk into `out` and leaves the partial rest;
+    /// returns how many samples were moved.
+    pub(crate) fn take_whole_chunks(&self, out: &mut [f32; REFERENCE_LIMIT]) -> usize {
         let mut samples = self.lock();
-        let available = samples.len().min(CHUNK);
-        for (slot, sample) in out.iter_mut().zip(samples.drain(..available)) {
+        let whole = samples.len() / CHUNK * CHUNK;
+        for (slot, sample) in out.iter_mut().zip(samples.drain(..whole)) {
             *slot = sample;
         }
-        out[available..].fill(0.0);
+        whole
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<f32>> {
@@ -57,12 +73,14 @@ pub(crate) struct CaptureProcessor {
     reference: EchoReference,
     capture: [f32; CHUNK],
     filled: usize,
-    render: [f32; CHUNK],
+    render: Box<[f32; REFERENCE_LIMIT]>,
     render_out: [f32; CHUNK],
     out: [f32; CHUNK],
 }
 
 impl CaptureProcessor {
+    /// Starts with an empty reference: whatever the speaker played before
+    /// this microphone opened can't line up with what it captures.
     pub(crate) fn new(reference: EchoReference) -> Self {
         let config = Config {
             echo_canceller: Some(EchoCanceller::default()),
@@ -74,19 +92,22 @@ impl CaptureProcessor {
             .capture_config(STREAM)
             .render_config(STREAM)
             .build();
+        reference.clear();
         Self {
             apm,
             reference,
             capture: [0.0; CHUNK],
             filled: 0,
-            render: [0.0; CHUNK],
+            render: Box::new([0.0; REFERENCE_LIMIT]),
             render_out: [0.0; CHUNK],
             out: [0.0; CHUNK],
         }
     }
 
     /// Takes one captured sample in `-1.0..=1.0`; every 10 ms hands back
-    /// the cleaned chunk.
+    /// the cleaned chunk. Before each, every whole chunk the speaker played
+    /// since goes to the echo canceller; none is invented when it played
+    /// nothing.
     pub(crate) fn push(&mut self, sample: f32) -> Option<&[f32; CHUNK]> {
         self.capture[self.filled] = sample;
         self.filled += 1;
@@ -94,14 +115,18 @@ impl CaptureProcessor {
             return None;
         }
         self.filled = 0;
-        self.reference.take_chunk(&mut self.render);
-        let processed = self
-            .apm
-            .process_render_f32(&[&self.render], &mut [&mut self.render_out])
-            .and_then(|()| {
+        let played = self.reference.take_whole_chunks(&mut self.render);
+        let mut processed = Ok(());
+        for chunk in self.render[..played].chunks_exact(CHUNK) {
+            processed = processed.and_then(|()| {
                 self.apm
-                    .process_capture_f32(&[&self.capture], &mut [&mut self.out])
+                    .process_render_f32(&[chunk], &mut [&mut self.render_out])
             });
+        }
+        let processed = processed.and_then(|()| {
+            self.apm
+                .process_capture_f32(&[&self.capture], &mut [&mut self.out])
+        });
         if processed.is_err() {
             self.out = self.capture;
         }
@@ -200,23 +225,109 @@ mod tests {
         assert!(loss < 6.0, "voice {loss:.1} dB quieter");
     }
 
-    #[test]
-    fn the_reference_never_holds_more_than_its_buffer() {
-        let reference = EchoReference::default();
-        for _ in 0..100 {
-            reference.record(&[0.5; CHUNK]);
+    const ECHO_10_MS: usize = CHUNK;
+    const ECHO_20_MS: usize = 2 * CHUNK;
+
+    /// Plays noise through a speaker whose callback asks for
+    /// `speaker_frames` at 48 kHz, and captures its echo `echo_delay`
+    /// samples after it plays through a microphone whose callback delivers
+    /// `mic_frames`. Returns how much quieter the echo is over the last two
+    /// seconds, in dB.
+    fn cancel_through_bursts(
+        reference: &EchoReference,
+        speaker_frames: usize,
+        mic_frames: usize,
+        echo_delay: usize,
+    ) -> f32 {
+        const SECONDS: usize = 8;
+        const RATE: usize = 8_000;
+        let mut processor = CaptureProcessor::new(reference.clone());
+        let mut noise = Noise(0x0bad_cafe);
+        let far: Vec<f32> = (0..(SECONDS + 1) * RATE)
+            .map(|_| noise.next() * 0.3)
+            .collect();
+        let speaker_step = speaker_frames as f64 / 6.0;
+        let mic_step = mic_frames as f64 / 6.0;
+        let (mut next_speaker, mut recorded) = (0.0f64, 0usize);
+        let (mut next_mic, mut captured) = (mic_step, 0usize);
+        let (mut input, mut output) = (Vec::new(), Vec::new());
+        for now in 0..SECONDS * RATE {
+            if now as f64 >= next_speaker {
+                next_speaker += speaker_step;
+                let upto = (next_speaker.ceil() as usize).min(far.len());
+                reference.record(&far[recorded..upto]);
+                recorded = upto;
+            }
+            if now as f64 >= next_mic {
+                next_mic += mic_step;
+                for n in captured..now {
+                    let echo = n.checked_sub(echo_delay).map_or(0.0, |m| far[m] * 0.5);
+                    input.push(echo);
+                    if let Some(chunk) = processor.push(echo) {
+                        output.extend_from_slice(chunk);
+                    }
+                }
+                captured = now;
+            }
         }
-        assert_eq!(reference.lock().len(), REFERENCE_BUFFER);
+        let end = output.len();
+        let last = end - 2 * RATE;
+        db(energy(&input[last..end]) / energy(&output[last..end]))
     }
 
     #[test]
-    fn a_short_reference_is_padded_with_silence() {
+    fn audio_played_before_the_microphone_opened_does_not_misalign_the_echo() {
         let reference = EchoReference::default();
-        reference.record(&[0.5; 10]);
-        let mut chunk = [1.0; CHUNK];
-        reference.take_chunk(&mut chunk);
-        assert!(chunk[..10].iter().all(|s| *s == 0.5));
-        assert!(chunk[10..].iter().all(|s| *s == 0.0));
+        let mut stale = Noise(0x5eed_5eed);
+        let before: Vec<f32> = (0..REFERENCE_LIMIT).map(|_| stale.next()).collect();
+        reference.record(&before);
+        let reduction = cancel_through_bursts(&reference, 480, 480, ECHO_10_MS);
+        assert!(reduction > 20.0, "echo only {reduction:.1} dB lower");
+    }
+
+    #[test]
+    fn devices_with_different_burst_sizes_still_cancel_the_echo() {
+        for (speaker, mic) in [(512, 1024), (1024, 512), (1024, 1024), (512, 480)] {
+            let reference = EchoReference::default();
+            let reduction = cancel_through_bursts(&reference, speaker, mic, ECHO_20_MS);
+            assert!(
+                reduction > 20.0,
+                "speaker {speaker}, microphone {mic}: echo only {reduction:.1} dB lower"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stalled_microphone_cannot_grow_the_reference() {
+        let reference = EchoReference::default();
+        let capacity = reference.lock().capacity();
+        for _ in 0..100 {
+            reference.record(&[0.5; 3 * CHUNK]);
+        }
+        reference.record(&[0.25; 2 * REFERENCE_LIMIT]);
+        let samples = reference.lock();
+        assert_eq!(samples.len(), REFERENCE_LIMIT);
+        assert_eq!(samples.capacity(), capacity);
+        assert!(samples.iter().all(|s| *s == 0.25));
+    }
+
+    #[test]
+    fn only_whole_chunks_go_to_the_echo_canceller() {
+        let reference = EchoReference::default();
+        reference.record(&[0.5; CHUNK + 10]);
+        let mut out = Box::new([0.0; REFERENCE_LIMIT]);
+        assert_eq!(reference.take_whole_chunks(&mut out), CHUNK);
+        assert_eq!(reference.take_whole_chunks(&mut out), 0);
+        reference.record(&[0.5; CHUNK - 10]);
+        assert_eq!(reference.take_whole_chunks(&mut out), CHUNK);
+    }
+
+    #[test]
+    fn a_new_microphone_starts_from_an_empty_reference() {
+        let reference = EchoReference::default();
+        reference.record(&[0.5; 4 * CHUNK]);
+        let _processor = CaptureProcessor::new(reference.clone());
+        assert!(reference.lock().is_empty());
     }
 
     #[test]

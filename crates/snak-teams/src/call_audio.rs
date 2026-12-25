@@ -4,7 +4,8 @@
 
 //! A call's microphone: opened on the first unmute rather than when the
 //! call connects, kept open after that, and replaced by a fallback source
-//! when the device is lost for good.
+//! when it can't be opened or is lost. A later unmute tries again, a few
+//! times per call.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,6 +24,9 @@ impl LiveSource for Microphone {
     }
 }
 
+/// How many times one call tries to open its microphone.
+const MAX_OPENS: u32 = 3;
+
 enum State<M> {
     Closed,
     Opening,
@@ -30,12 +34,20 @@ enum State<M> {
     Failed,
 }
 
+struct Slot<M> {
+    state: State<M>,
+    opens: u32,
+}
+
 /// Where the call's microphone lives once it is open. Clones share it.
-pub(crate) struct MicSlot<M = Microphone>(Arc<Mutex<State<M>>>);
+pub(crate) struct MicSlot<M = Microphone>(Arc<Mutex<Slot<M>>>);
 
 impl<M> Default for MicSlot<M> {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(State::Closed)))
+        Self(Arc::new(Mutex::new(Slot {
+            state: State::Closed,
+            opens: 0,
+        })))
     }
 }
 
@@ -46,18 +58,21 @@ impl<M> Clone for MicSlot<M> {
 }
 
 impl<M: LiveSource> MicSlot<M> {
-    /// Opens the microphone off the runtime unless it is open, opening or
-    /// failed already. Needs a tokio runtime.
-    pub(crate) fn open_when_closed(
-        &self,
-        open: impl FnOnce() -> Result<M, String> + Send + 'static,
-    ) {
+    /// Opens the microphone off the runtime unless it is open or opening,
+    /// or this call has used up its attempts. Needs a tokio runtime.
+    pub(crate) fn ensure_open(&self, open: impl FnOnce() -> Result<M, String> + Send + 'static) {
         {
-            let mut state = lock(&self.0);
-            if !matches!(*state, State::Closed) {
+            let mut slot = lock(&self.0);
+            let may_open = match slot.state {
+                State::Closed => true,
+                State::Failed => slot.opens < MAX_OPENS,
+                State::Opening | State::Open(_) => false,
+            };
+            if !may_open {
                 return;
             }
-            *state = State::Opening;
+            slot.state = State::Opening;
+            slot.opens += 1;
         }
         let slot = Arc::downgrade(&self.0);
         tokio::task::spawn_blocking(move || {
@@ -65,7 +80,7 @@ impl<M: LiveSource> MicSlot<M> {
             let Some(slot) = slot.upgrade() else {
                 return;
             };
-            *lock(&slot) = match opened {
+            lock(&slot).state = match opened {
                 Ok(microphone) => {
                     tracing::debug!("call: microphone open");
                     State::Open(microphone)
@@ -80,7 +95,12 @@ impl<M: LiveSource> MicSlot<M> {
 
     #[cfg(test)]
     fn is_open(&self) -> bool {
-        matches!(*lock(&self.0), State::Open(_))
+        matches!(lock(&self.0).state, State::Open(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(lock(&self.0).state, State::Closed)
     }
 }
 
@@ -93,17 +113,17 @@ pub(crate) struct CallSource<M = Microphone> {
 
 impl<M: LiveSource> AudioSource for CallSource<M> {
     fn next_frame(&mut self) -> Option<Vec<i16>> {
-        let mut state = lock(&self.microphone.0);
-        if let State::Open(microphone) = &*state
+        let mut slot = lock(&self.microphone.0);
+        if let State::Open(microphone) = &slot.state
             && microphone.is_lost()
         {
             tracing::warn!("call: microphone lost; sending the fallback");
-            *state = State::Failed;
+            slot.state = State::Failed;
         }
-        match &mut *state {
+        match &mut slot.state {
             State::Open(microphone) => microphone.next_frame(),
             State::Failed => {
-                drop(state);
+                drop(slot);
                 self.fallback.next_frame()
             }
             State::Closed | State::Opening => None,
@@ -161,7 +181,10 @@ mod tests {
     }
 
     async fn settle(slot: &MicSlot<FakeMic>) {
-        eventually("the open", || !matches!(*lock(&slot.0), State::Opening)).await;
+        eventually("the open", || {
+            !matches!(lock(&slot.0).state, State::Opening)
+        })
+        .await;
     }
 
     fn source(slot: &MicSlot<FakeMic>) -> CallSource<FakeMic> {
@@ -183,7 +206,7 @@ mod tests {
         let opens = Arc::new(AtomicUsize::new(0));
         for _ in 0..3 {
             let opens = opens.clone();
-            slot.open_when_closed(move || {
+            slot.ensure_open(move || {
                 opens.fetch_add(1, Ordering::SeqCst);
                 Ok(FakeMic::default())
             });
@@ -197,10 +220,35 @@ mod tests {
     #[tokio::test]
     async fn a_microphone_that_cannot_open_gives_way_to_the_fallback() {
         let slot = MicSlot::<FakeMic>::default();
-        slot.open_when_closed(|| Err("no microphone".into()));
+        slot.ensure_open(|| Err("no microphone".into()));
         settle(&slot).await;
         let frame = source(&slot).next_frame().expect("a tone frame");
         assert_ne!(frame, SPOKEN.to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_failed_open_is_retried_on_a_later_unmute_a_few_times() {
+        let slot = MicSlot::<FakeMic>::default();
+        let opens = Arc::new(AtomicUsize::new(0));
+        for _ in 0..MAX_OPENS + 2 {
+            let counter = opens.clone();
+            slot.ensure_open(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err("no microphone".into())
+            });
+            settle(&slot).await;
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), MAX_OPENS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_microphone_that_fails_once_opens_on_the_next_unmute() {
+        let slot = MicSlot::<FakeMic>::default();
+        slot.ensure_open(|| Err("busy".into()));
+        settle(&slot).await;
+        slot.ensure_open(|| Ok(FakeMic::default()));
+        settle(&slot).await;
+        assert!(slot.is_open());
     }
 
     #[tokio::test]
@@ -208,7 +256,7 @@ mod tests {
         let slot = MicSlot::default();
         let mic = FakeMic::default();
         let (lost, dropped) = (mic.lost.clone(), mic.dropped.clone());
-        slot.open_when_closed(move || Ok(mic));
+        slot.ensure_open(move || Ok(mic));
         settle(&slot).await;
         let mut source = source(&slot);
         assert_eq!(source.next_frame(), Some(SPOKEN.to_vec()));
@@ -224,7 +272,7 @@ mod tests {
         let mic = FakeMic::default();
         let dropped = mic.dropped.clone();
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        slot.open_when_closed(move || {
+        slot.ensure_open(move || {
             let _ = wait.recv();
             Ok(mic)
         });

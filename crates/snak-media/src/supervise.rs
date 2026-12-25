@@ -2,6 +2,7 @@
 //! when it fails (a headset unplugged, say). Knows nothing about cpal, so
 //! its tests run without a sound card.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -10,13 +11,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
-/// How long to wait before each attempt to reopen a failed device. After
-/// the last one fails the device counts as lost.
-pub(crate) const REOPEN_BACKOFF: [Duration; 3] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-];
+/// When to stop reopening a device and count it as lost.
+pub(crate) struct ReopenPolicy {
+    /// How long to wait before each attempt after a failure; when the last
+    /// attempt fails too, the device is lost.
+    pub(crate) backoff: &'static [Duration],
+    /// A device reopened this many times within `window` that fails again
+    /// is lost, so one that opens and dies straight away doesn't loop
+    /// forever.
+    pub(crate) max_reopens: usize,
+    pub(crate) window: Duration,
+}
+
+pub(crate) const REOPEN: ReopenPolicy = ReopenPolicy {
+    backoff: &[
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    ],
+    max_reopens: 3,
+    window: Duration::from_secs(30),
+};
 const SIGNALS: usize = 4;
 
 enum Signal {
@@ -49,7 +64,7 @@ impl DeviceThread {
     /// worked or failed. `open` runs again on that thread for each reopen.
     pub(crate) fn spawn<S: 'static>(
         what: &'static str,
-        backoff: &'static [Duration],
+        policy: &'static ReopenPolicy,
         mut open: impl FnMut(Faults) -> anyhow::Result<S> + Send + 'static,
     ) -> anyhow::Result<Self> {
         let (signals, received) = mpsc::sync_channel(SIGNALS);
@@ -74,7 +89,7 @@ impl DeviceThread {
                     what,
                     signals: &received,
                     stop: &thread_stop,
-                    backoff,
+                    policy,
                 };
                 if watch.run(stream, &mut reopen) == Outcome::Lost {
                     thread_lost.store(true, Ordering::Relaxed);
@@ -90,7 +105,7 @@ impl DeviceThread {
         })
     }
 
-    /// The device failed and every reopen did too.
+    /// The device failed and could not be reopened, or kept failing.
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
     }
@@ -119,11 +134,12 @@ struct Watch<'a> {
     what: &'static str,
     signals: &'a Receiver<Signal>,
     stop: &'a AtomicBool,
-    backoff: &'a [Duration],
+    policy: &'a ReopenPolicy,
 }
 
 impl Watch<'_> {
     fn run<S>(&self, mut stream: S, open: &mut impl FnMut() -> anyhow::Result<S>) -> Outcome {
+        let mut reopened = VecDeque::with_capacity(self.policy.max_reopens);
         loop {
             if self.stopped() {
                 return Outcome::Stopped;
@@ -133,14 +149,27 @@ impl Watch<'_> {
                 Ok(_) | Err(_) => return Outcome::Stopped,
             }
             drop(stream);
+            let now = Instant::now();
+            reopened.retain(|at: &Instant| now.duration_since(*at) < self.policy.window);
+            if reopened.len() >= self.policy.max_reopens {
+                tracing::warn!(
+                    device = self.what,
+                    reopens = reopened.len(),
+                    "audio: device keeps failing; giving up"
+                );
+                return Outcome::Lost;
+            }
             tracing::warn!(device = self.what, "audio: device failed; reopening");
             stream = match self.reopen(open) {
-                Reopen::Opened(reopened) => reopened,
+                Reopen::Opened(fresh) => {
+                    reopened.push_back(Instant::now());
+                    fresh
+                }
                 Reopen::Stopped => return Outcome::Stopped,
                 Reopen::Failed => {
                     tracing::warn!(
                         device = self.what,
-                        attempts = self.backoff.len(),
+                        attempts = self.policy.backoff.len(),
                         "audio: device lost; giving up"
                     );
                     return Outcome::Lost;
@@ -150,7 +179,7 @@ impl Watch<'_> {
     }
 
     fn reopen<S>(&self, open: &mut impl FnMut() -> anyhow::Result<S>) -> Reopen<S> {
-        for (attempt, delay) in self.backoff.iter().enumerate() {
+        for (attempt, delay) in self.policy.backoff.iter().enumerate() {
             if self.sleep(*delay) {
                 return Reopen::Stopped;
             }
@@ -204,7 +233,11 @@ mod tests {
 
     use super::*;
 
-    const FAST: [Duration; 3] = [Duration::from_millis(5); 3];
+    const FAST: ReopenPolicy = ReopenPolicy {
+        backoff: &[Duration::from_millis(5); 3],
+        max_reopens: 3,
+        window: Duration::from_secs(30),
+    };
 
     struct Stream {
         alive: Arc<AtomicUsize>,
@@ -301,7 +334,22 @@ mod tests {
         let device = fake.spawn().expect("opens");
         fake.fail();
         eventually("lost", || device.is_lost());
-        assert_eq!(fake.opens(), 1 + FAST.len());
+        assert_eq!(fake.opens(), 1 + FAST.backoff.len());
+        assert_eq!(fake.alive(), 0);
+    }
+
+    #[test]
+    fn a_device_that_keeps_dying_right_after_reopening_is_lost() {
+        let fake = Fake::new(usize::MAX);
+        let device = fake.spawn().expect("opens");
+        for reopen in 1..=FAST.max_reopens {
+            fake.fail();
+            eventually("the reopen", || fake.opens() == 1 + reopen);
+            assert!(!device.is_lost());
+        }
+        fake.fail();
+        eventually("lost", || device.is_lost());
+        assert_eq!(fake.opens(), 1 + FAST.max_reopens);
         assert_eq!(fake.alive(), 0);
     }
 
@@ -320,7 +368,7 @@ mod tests {
         let device = fake.spawn().expect("opens");
         fake.fail();
         drop(device);
-        thread::sleep(FAST[0] * 4 * FAST.len() as u32);
+        thread::sleep(FAST.backoff[0] * 4 * FAST.backoff.len() as u32);
         assert!(fake.opens() <= 2, "{} opens", fake.opens());
     }
 }

@@ -9,14 +9,16 @@
 //! the reroute sends them to loopback, so nothing leaves the machine.
 //!
 //! Nobody can reach the far end of a recorded call, so each recorded offer
-//! keeps its structure but carries a live far end's audio transport. What
-//! the offer looked like as sent is reported separately.
+//! keeps its structure but carries a live far end's audio transport, keyed
+//! the way the recorded offers are: SDES, or DTLS only. What the offer
+//! looked like as sent is reported separately.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use serde_json::Value;
+use snak_calls::dtls::{DtlsIdentity, Fingerprint};
 use snak_calls::sdp;
 use snak_chat::Event;
 
@@ -24,20 +26,28 @@ use super::capture::{
     CAPTURE_ENV, Capture, Kind, differences, fixture_dir, push_payload, sdp_differences, sdp_shape,
 };
 use super::fake_teams::{FakeTeams, Request, Service};
-use super::far_end::{FarCall, FarEnd};
+use super::far_end::{FarCall, FarEnd, Keys};
 use super::{Setup, Snak, WAIT, our_participant_ids, snak};
 use crate::trouter::call_body_for_tests;
 
 /// How long an offer may go unanswered before it counts as unanswered.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
-const TRANSPORT: [&str; 4] = ["a=ice-ufrag:", "a=ice-pwd:", "a=candidate:", "a=crypto:"];
+const TRANSPORT: [&str; 6] = [
+    "a=ice-ufrag:",
+    "a=ice-pwd:",
+    "a=candidate:",
+    "a=crypto:",
+    "a=fingerprint:",
+    "a=setup:",
+];
 
 /// What happened when Snak lived through a capture.
 pub(crate) struct Outcome {
     /// Snak's call-control requests, in order.
     pub(crate) order: Vec<Kind>,
     pub(crate) requests: Vec<Request>,
-    /// The recorded offers as sent: each parses, and has an SDES key.
+    /// The recorded offers as sent: each parses, has an SDES key, and a
+    /// DTLS fingerprint.
     pub(crate) offers: Vec<OfferFacts>,
     /// Snak's answer to each offer it answered, with the offer it answered.
     pub(crate) answers: Vec<(String, String)>,
@@ -56,10 +66,12 @@ pub(crate) struct Outcome {
 pub(crate) struct OfferFacts {
     pub(crate) parses: bool,
     pub(crate) sdes: bool,
+    pub(crate) dtls: bool,
 }
 
 /// `offer` with its first audio m-line on `live`'s audio transport: port,
-/// ICE credentials, candidates and SDES key.
+/// ICE credentials, candidates and keys (SDES, or DTLS fingerprint and
+/// setup).
 pub(crate) fn splice_transport(offer: &str, live: &str) -> String {
     let mut live_port = None;
     let mut live_transport = Vec::new();
@@ -173,10 +185,34 @@ async fn connects(snak: &mut Snak) -> bool {
 }
 
 fn offer_facts(offer: &str) -> OfferFacts {
-    let parsed = sdp::parse_sdp_offer(offer);
+    let parsed = sdp::parse_sdp_offer(offer).ok();
     OfferFacts {
-        parses: parsed.is_ok(),
-        sdes: parsed.is_ok_and(|info| sdp::select_crypto(&info.crypto_lines).is_some()),
+        parses: parsed.is_some(),
+        sdes: parsed
+            .as_ref()
+            .is_some_and(|info| sdp::select_crypto(&info.crypto_lines).is_some()),
+        dtls: parsed.is_some_and(|info| {
+            info.fingerprint
+                .as_deref()
+                .is_some_and(|f| Fingerprint::parse(f).is_ok())
+        }),
+    }
+}
+
+fn recorded_offers(capture: &Capture) -> impl Iterator<Item = &str> {
+    capture
+        .callbacks
+        .iter()
+        .filter_map(|c| text_at(&c.body, "/mediaNegotiation/mediaContent/blob"))
+}
+
+/// SDES when every recorded offer carries a key, else DTLS only, as Teams'
+/// offers to the web client are.
+fn keys_like(capture: &Capture) -> Keys {
+    if recorded_offers(capture).all(|offer| offer_facts(offer).sdes) {
+        Keys::Sdes
+    } else {
+        Keys::DtlsOnly
     }
 }
 
@@ -213,7 +249,7 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
         snak.deliver(call_body_for_tests(&snak.session, push)).await;
     }
 
-    let mut far = FarEnd::new(false).await;
+    let mut far = FarEnd::keyed(false, keys_like(capture)).await;
     let live = far.offer();
     let mut far_call: Option<FarCall> = None;
     let mut connected = false;
@@ -477,19 +513,68 @@ async fn snak_differs_from_the_web_client_only_where_it_is_known_to() {
 #[test]
 fn every_recorded_offer_parses_and_the_committed_ones_carry_an_sdes_key() {
     let capture = fixture();
-    let offers: Vec<OfferFacts> = capture
-        .callbacks
-        .iter()
-        .filter_map(|c| text_at(&c.body, "/mediaNegotiation/mediaContent/blob"))
-        .map(offer_facts)
-        .collect();
+    let offers: Vec<OfferFacts> = recorded_offers(&capture).map(offer_facts).collect();
     assert!(!offers.is_empty());
     assert!(offers.iter().all(|o| o.parses && o.sdes));
+}
+
+/// `offer` keyed as Teams keys its offers to the web client: no SDES key,
+/// and `fingerprint` with `a=setup:passive` on every m-line.
+fn as_dtls_only(offer: &str, fingerprint: &Fingerprint) -> String {
+    let mut out = String::new();
+    for line in offer.lines().map(str::trim_end) {
+        if line.starts_with("a=crypto:") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+        if line.starts_with("m=") {
+            out.push_str(&format!("a=fingerprint:{}\r\n", fingerprint.sdp_value()));
+            out.push_str("a=setup:passive\r\n");
+        }
+    }
+    out
+}
+
+/// The committed capture with its offers keyed DTLS only, under the
+/// fingerprint of a certificate made for the test.
+fn dtls_only_fixture() -> Capture {
+    let mut capture = fixture();
+    let placeholder = DtlsIdentity::generate().expect("a DTLS certificate");
+    for callback in &mut capture.callbacks {
+        if let Some(blob) = callback
+            .body
+            .pointer_mut("/mediaNegotiation/mediaContent/blob")
+            && let Some(offer) = blob.as_str()
+        {
+            *blob = Value::String(as_dtls_only(offer, placeholder.fingerprint()));
+        }
+    }
+    capture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_recorded_call_with_dtls_only_offers_connects_and_answers_every_offer_with_dtls() {
+    let capture = dtls_only_fixture();
+    assert_eq!(keys_like(&capture), Keys::DtlsOnly);
+    let outcome = replay(&capture).await;
+    assert!(outcome.offers.len() > 1, "the capture renegotiates");
+    assert!(outcome.offers.iter().all(|o| o.parses && o.dtls && !o.sdes));
+    assert_eq!(outcome.unanswered, 0);
+    assert!(outcome.connected, "media connected over DTLS-SRTP");
+    assert!(outcome.ended, "the caller's hang-up ended the call");
+    for (offer, answer) in &outcome.answers {
+        let audio = answer.split("m=video").next().unwrap_or_default();
+        assert!(audio.contains("a=fingerprint:sha-256 ") && audio.contains("a=setup:active"));
+        assert!(!audio.contains("a=crypto:"));
+        assert_eq!(medias(answer), medias(offer), "an answer skips an m-line");
+    }
 }
 
 #[test]
 fn a_spliced_offer_keeps_its_m_lines_and_takes_the_live_audio_transport() {
     let offer = "v=0\r\nc=IN IP4 192.0.2.1\r\nm=audio 5000 RTP/SAVP 0\r\na=ice-ufrag:old\r\n\
+        a=fingerprint:sha-256 0A\r\na=setup:passive\r\n\
         a=candidate:1 1 UDP 1 192.0.2.1 5000 typ host\r\nm=video 0 RTP/SAVP 107\r\na=ice-ufrag:v\r\n";
     let live = "v=0\r\nm=audio 4000 RTP/SAVP 0\r\na=ice-ufrag:new\r\n\
         a=candidate:1 1 UDP 1 127.0.0.1 4000 typ host\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:k\r\n";
@@ -502,6 +587,10 @@ fn a_spliced_offer_keeps_its_m_lines_and_takes_the_live_audio_transport() {
         "video keeps its own transport"
     );
     assert!(spliced.contains("a=crypto:1") && !spliced.contains("192.0.2.1"));
+    assert!(
+        !spliced.contains("a=fingerprint:") && !spliced.contains("a=setup:"),
+        "the recorded keys go with the recorded transport"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -523,10 +612,12 @@ async fn a_real_capture_replays_and_lists_where_snak_differs() {
         capture.ended().len()
     );
     println!(
-        "offers: {}, parse {}, carry an SDES key {}",
+        "offers: {}, parse {}, carry an SDES key {}, carry a DTLS fingerprint {}; far end keyed {:?}",
         outcome.offers.len(),
         count(|o| o.parses),
-        count(|o| o.sdes)
+        count(|o| o.sdes),
+        count(|o| o.dtls),
+        keys_like(&capture)
     );
     let ending = if capture.callbacks.iter().any(|c| c.name == "call/end") {
         format!("ended by the far end {}", outcome.ended)
@@ -560,6 +651,7 @@ async fn a_real_capture_replays_and_lists_where_snak_differs() {
         "an offer doesn't parse"
     );
     assert_eq!(outcome.unanswered, 0, "an offer went unanswered");
+    assert!(outcome.connected, "media never connected");
     if capture.callbacks.iter().any(|c| c.name == "call/end") {
         assert!(outcome.ended, "the far end's hang-up didn't end the call");
     }

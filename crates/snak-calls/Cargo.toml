@@ -10,17 +10,15 @@ license = "GPL-3.0-or-later"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+dimpl = { version = "=0.10.0", default-features = false, features = ["rust-crypto", "rcgen"] }
 getrandom = "0.3"
 snak-ice = { path = "../snak-ice" }
 snak-media = { path = "../snak-media" }
 snak-rtp = { path = "../snak-rtp" }
-tokio = { version = "1", features = ["net", "time", "rt", "sync"] }
+tokio = { version = "1", features = ["net", "time", "rt", "sync", "macros"] }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tokio = { version = "1", features = ["net", "time", "rt", "sync", "macros"] }
 
 [features]
 devices = ["snak-media/devices"]

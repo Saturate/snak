@@ -16,6 +16,11 @@
 //! A renegotiation can move the far end while the session runs: [`FarEnd`]
 //! restarts ICE against new candidates and switches to a new peer key
 //! without stopping the sources, sinks or SSRCs.
+//!
+//! Keys come from the SDP ([`Keying::Sdes`]) or from a DTLS handshake on
+//! each stream's path ([`Keying::Dtls`]). DTLS records share the socket
+//! too, told apart by their first byte; nothing is sent on a stream until
+//! its keys are agreed.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,10 +29,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
 
+use crate::dtls::{Association, DtlsParams, ExportedKeys};
 use crate::ice::{self, IceAgent, IceCandidate};
 use crate::rtcp::{self, RtpRecvStats, RtpSendStats};
 use crate::rtp;
@@ -48,6 +54,46 @@ const RTP_PAYLOAD_TYPE_MASK: u8 = 0x7F;
 /// STUN replies an ICE restart can have waiting; more are dropped, as a
 /// lost reply is retried anyway.
 const TAP_CAPACITY: usize = 64;
+/// DTLS records waiting for the handshake; more are dropped, as DTLS
+/// retransmits.
+const DTLS_INBOX_CAPACITY: usize = 64;
+/// How long the DTLS driver sleeps when its handshake asks for no timer.
+const DTLS_IDLE: Duration = Duration::from_secs(3600);
+
+/// How a stream's SRTP keys are agreed.
+#[derive(Clone)]
+pub enum Keying {
+    /// Both keys came in the SDP, in `a=crypto` lines.
+    Sdes {
+        /// Ours, the one in our SDP.
+        local: SrtpKeyingMaterial,
+        /// The peer's, from its SDP.
+        remote: SrtpKeyingMaterial,
+    },
+    /// A DTLS handshake on the stream's path agrees them.
+    Dtls(DtlsParams),
+}
+
+impl std::fmt::Debug for Keying {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sdes { .. } => f.write_str("Sdes"),
+            Self::Dtls(params) => f.debug_tuple("Dtls").field(&params.role).finish(),
+        }
+    }
+}
+
+/// Where a stream's keys are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Security {
+    /// A DTLS handshake is running; with an earlier one done, media goes on
+    /// under its keys meanwhile.
+    Handshaking,
+    /// Keys are in use.
+    Secured,
+    /// The handshake failed, for the reason given.
+    Failed(String),
+}
 
 /// A socket of its own for video, when its m-line has its own ICE and port.
 pub struct VideoTransport {
@@ -70,10 +116,9 @@ pub struct VideoConfig {
     pub wrapping: Wrapping,
     /// Largest RTP payload; [`video::DEFAULT_MTU`] suits most paths.
     pub mtu: usize,
-    /// Our SDES key from the video m-line.
-    pub local_key: SrtpKeyingMaterial,
-    /// The peer's SDES key from its video m-line.
-    pub remote_key: SrtpKeyingMaterial,
+    /// From the video m-line. On the audio socket it must key the way audio
+    /// does, and a DTLS video takes the keys of audio's handshake.
+    pub keying: Keying,
     pub source: Box<dyn VideoSource>,
     pub sink: Box<dyn VideoSink>,
     /// `None` shares the audio socket. Teams gives video its own ICE
@@ -124,10 +169,7 @@ pub struct SessionConfig {
     /// The socket ICE ran on; the session keeps using it.
     pub socket: Arc<UdpSocket>,
     pub remote_addr: SocketAddr,
-    /// Our SDES key, the one in our SDP.
-    pub local_key: SrtpKeyingMaterial,
-    /// The peer's SDES key, from its SDP.
-    pub remote_key: SrtpKeyingMaterial,
+    pub keying: Keying,
     /// Answers the peer's ICE checks during the call. `None` ignores them.
     pub ice: Option<IceAgent>,
     /// `None` makes an audio-only session.
@@ -145,8 +187,65 @@ impl std::fmt::Debug for SessionConfig {
     }
 }
 
+/// One stream's SRTP context, empty until its keys are agreed.
+#[derive(Default)]
+struct StreamKeys(Mutex<Option<SrtpContext>>);
+
+impl StreamKeys {
+    fn new(keying: &Keying) -> Self {
+        match keying {
+            Keying::Sdes { local, remote } => {
+                Self(Mutex::new(Some(srtp::create_context(local, remote))))
+            }
+            Keying::Dtls(_) => Self::default(),
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut SrtpContext) -> Result<T>) -> Result<T> {
+        let mut ctx = lock(&self.0);
+        f(ctx.as_mut().context("no SRTP keys yet")?)
+    }
+
+    fn protect(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::protect(ctx, packet))
+    }
+
+    fn protect_rtcp(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::protect_rtcp(ctx, packet))
+    }
+
+    fn unprotect(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::unprotect(ctx, packet))
+    }
+
+    fn unprotect_rtcp(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.with(|ctx| srtp::unprotect_rtcp(ctx, packet))
+    }
+
+    fn rekey_remote(&self, remote: &SrtpKeyingMaterial) -> Result<()> {
+        self.with(|ctx| {
+            srtp::rekey_remote(ctx, remote);
+            Ok(())
+        })
+    }
+
+    /// Keys a finished handshake gave: the first set starts the context;
+    /// a later one replaces ours, and the peer's goes in next to its last
+    /// proven key until it proves itself.
+    fn install(&self, keys: &ExportedKeys) {
+        let mut ctx = lock(&self.0);
+        match ctx.as_mut() {
+            Some(ctx) => {
+                srtp::rekey_local(ctx, &keys.local);
+                srtp::rekey_remote(ctx, &keys.remote);
+            }
+            None => *ctx = Some(srtp::create_context(&keys.local, &keys.remote)),
+        }
+    }
+}
+
 struct Shared {
-    srtp: Mutex<SrtpContext>,
+    srtp: Arc<StreamKeys>,
     stats: Mutex<MediaStats>,
     send: Mutex<RtpSendStats>,
     recv: Mutex<RecvState>,
@@ -154,7 +253,7 @@ struct Shared {
 }
 
 struct VideoShared {
-    srtp: Mutex<SrtpContext>,
+    srtp: Arc<StreamKeys>,
     ssrc: u32,
     payload_type: u8,
     remote_ssrc: Mutex<Option<u32>>,
@@ -183,7 +282,7 @@ struct VideoRx {
 
 impl VideoRx {
     async fn receive(&mut self, path: &Path, shared: &Shared, data: &[u8]) {
-        let plain = srtp::unprotect(&mut lock(&self.shared.srtp), data);
+        let plain = self.shared.srtp.unprotect(data);
         let Some(plain) = plain.ok().filter(|p| p.len() >= rtp::RTP_HEADER_SIZE) else {
             lock(&shared.stats).rejected += 1;
             return;
@@ -220,7 +319,7 @@ impl VideoRx {
             return;
         };
         let pli = rtcp::build_pli(self.shared.ssrc, media);
-        let protected = srtp::protect_rtcp(&mut lock(&self.shared.srtp), &pli);
+        let protected = self.shared.srtp.protect_rtcp(&pli);
         if let Ok(protected) = protected
             && path.send(&protected).await
         {
@@ -242,6 +341,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type TapSender = mpsc::Sender<(Vec<u8>, SocketAddr)>;
 
+/// What a path's DTLS driver is asked to do.
+struct DtlsLink {
+    /// Records from the far end, from the receive loop.
+    records: mpsc::Sender<Vec<u8>>,
+    /// New associations a renegotiation asks for.
+    restarts: mpsc::UnboundedSender<DtlsParams>,
+    state: watch::Sender<Security>,
+}
+
 /// One socket's far end: where media goes, who answers the peer's checks,
 /// and, while ICE restarts, where STUN replies are handed over.
 struct Path {
@@ -250,6 +358,8 @@ struct Path {
     ice: Mutex<Option<Arc<IceAgent>>>,
     restart: Mutex<Option<Restart>>,
     restarts: std::sync::atomic::AtomicU64,
+    /// `None` when the path's keys came in the SDP.
+    dtls: Option<DtlsLink>,
 }
 
 /// The ICE restart running on a path; a newer one replaces it.
@@ -262,14 +372,56 @@ struct Restart {
 }
 
 impl Path {
-    fn new(socket: Arc<UdpSocket>, remote: SocketAddr, ice: Option<IceAgent>) -> Arc<Self> {
+    fn new(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        ice: Option<IceAgent>,
+        dtls: Option<DtlsLink>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             socket,
             remote: Mutex::new(remote),
             ice: Mutex::new(ice.map(Arc::new)),
             restart: Mutex::new(None),
             restarts: std::sync::atomic::AtomicU64::new(0),
+            dtls,
         })
+    }
+
+    /// A path for `keying`, with its DTLS driver started (into `tasks`)
+    /// when the keys come from a handshake. The driver keys `keys`.
+    fn start(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        ice: Option<IceAgent>,
+        keying: &Keying,
+        keys: Vec<Arc<StreamKeys>>,
+        tasks: &mut Vec<JoinHandle<()>>,
+    ) -> Arc<Self> {
+        let Keying::Dtls(params) = keying else {
+            return Self::new(socket, remote, ice, None);
+        };
+        let (records, inbox) = mpsc::channel(DTLS_INBOX_CAPACITY);
+        let (restarts, restart_inbox) = mpsc::unbounded_channel();
+        restarts.send(params.clone()).ok();
+        let (state, _) = watch::channel(Security::Handshaking);
+        let path = Self::new(
+            socket,
+            remote,
+            ice,
+            Some(DtlsLink {
+                records,
+                restarts,
+                state,
+            }),
+        );
+        tasks.push(tokio::spawn(dtls_loop(
+            path.clone(),
+            inbox,
+            restart_inbox,
+            keys,
+        )));
+        path
     }
 
     /// Whether media from `from` belongs to this path.
@@ -407,17 +559,69 @@ impl FarEnd {
         }
     }
 
-    /// Decrypts what the peer sends on `stream` with `remote_key` from now
-    /// on; packets under the old key are rejected.
-    pub fn rekey(&self, stream: Stream, remote_key: &SrtpKeyingMaterial) -> Result<()> {
+    /// The path `stream` runs on, shared with audio or not.
+    fn carrier(&self, stream: Stream) -> Result<&Arc<Path>> {
         match (stream, &self.video) {
-            (Stream::Audio, _) => srtp::rekey_remote(&mut lock(&self.shared.srtp), remote_key),
-            (Stream::Video, Some((_, video))) => {
-                srtp::rekey_remote(&mut lock(&video.srtp), remote_key);
-            }
+            (Stream::Audio, _) => Ok(&self.audio),
+            (Stream::Video, Some((path, _))) => Ok(path),
             (Stream::Video, None) => bail!("the session has no video"),
         }
-        Ok(())
+    }
+
+    /// Decrypts what the peer sends on `stream` with `remote_key` from now
+    /// on; packets under the old key are rejected. Only for SDES keys.
+    pub fn rekey(&self, stream: Stream, remote_key: &SrtpKeyingMaterial) -> Result<()> {
+        if self.carrier(stream)?.dtls.is_some() {
+            bail!("this stream's keys come from DTLS, not the SDP");
+        }
+        match (stream, &self.video) {
+            (Stream::Audio, _) => self.shared.srtp.rekey_remote(remote_key),
+            (Stream::Video, Some((_, video))) => video.srtp.rekey_remote(remote_key),
+            (Stream::Video, None) => bail!("the session has no video"),
+        }
+    }
+
+    /// Starts a new DTLS association on `stream`'s path, as a renegotiation
+    /// with a new fingerprint or role asks. Media goes on under the current
+    /// keys until the new handshake gives new ones; [`Self::secured`] tells
+    /// how it went.
+    pub fn rehandshake(&self, stream: Stream, params: DtlsParams) -> Result<()> {
+        let link = self
+            .carrier(stream)?
+            .dtls
+            .as_ref()
+            .context("this stream's keys came in the SDP, not from DTLS")?;
+        link.state.send_replace(Security::Handshaking);
+        link.restarts
+            .send(params)
+            .map_err(|_| anyhow::anyhow!("the session has stopped"))
+    }
+
+    /// Where `stream`'s keys are now.
+    pub fn security(&self, stream: Stream) -> Result<Security> {
+        Ok(match &self.carrier(stream)?.dtls {
+            Some(link) => link.state.borrow().clone(),
+            None => Security::Secured,
+        })
+    }
+
+    /// Waits until `stream`'s keys are agreed: at once for SDES keys, once
+    /// the handshake is done for DTLS. Fails when the handshake does, as
+    /// when the far end's certificate doesn't match its fingerprint.
+    pub async fn secured(&self, stream: Stream) -> Result<()> {
+        let Some(link) = &self.carrier(stream)?.dtls else {
+            return Ok(());
+        };
+        let mut state = link.state.subscribe();
+        let settled = state
+            .wait_for(|s| *s != Security::Handshaking)
+            .await
+            .map_err(|_| anyhow::anyhow!("the session has stopped"))?
+            .clone();
+        match settled {
+            Security::Failed(reason) => bail!("{reason}"),
+            Security::Secured | Security::Handshaking => Ok(()),
+        }
     }
 }
 
@@ -450,8 +654,9 @@ impl MediaSession {
             .local_addr()
             .context("media socket has no local address")?;
         let ssrc = config.ssrc.map_or_else(random_ssrc, Ok)?;
+        let audio_keys = Arc::new(StreamKeys::new(&config.keying));
         let shared = Arc::new(Shared {
-            srtp: Mutex::new(srtp::create_context(&config.local_key, &config.remote_key)),
+            srtp: audio_keys.clone(),
             stats: Mutex::new(MediaStats::default()),
             send: Mutex::new(RtpSendStats {
                 ssrc,
@@ -460,25 +665,52 @@ impl MediaSession {
             recv: Mutex::new(RecvState::default()),
             muted: AtomicBool::new(false),
         });
-        let audio_path = Path::new(config.socket, config.remote_addr, config.ice);
-        let mut tasks = vec![
-            tokio::spawn(send_loop(audio_path.clone(), shared.clone(), ssrc, source)),
-            tokio::spawn(rtcp_loop(audio_path.clone(), shared.clone())),
-        ];
-        let mut video_on_audio_socket = None;
-        let mut far_video = None;
+        let mut tasks = Vec::new();
+        let mut audio_carries = vec![audio_keys];
+        let mut video_parts = None;
         if let Some(video) = config.video {
             if video.payload_type == rtp::PT_PCMU {
                 anyhow::bail!("video can't use the audio payload type");
+            }
+            let same_keying = matches!(
+                (&config.keying, &video.keying),
+                (Keying::Sdes { .. }, Keying::Sdes { .. }) | (Keying::Dtls(_), Keying::Dtls(_))
+            );
+            if video.transport.is_none() && !same_keying {
+                anyhow::bail!("video on the audio socket has to key the way audio does");
             }
             let packetizer = Packetizer::new(
                 video.ssrc.map_or_else(random_ssrc, Ok)?,
                 video.payload_type,
                 video.mtu,
-                video.wrapping,
+                video.wrapping.clone(),
             )?;
+            let video_keys = Arc::new(StreamKeys::new(&video.keying));
+            if video.transport.is_none() {
+                audio_carries.push(video_keys.clone());
+            }
+            video_parts = Some((video, packetizer, video_keys));
+        }
+        let audio_path = Path::start(
+            config.socket,
+            config.remote_addr,
+            config.ice,
+            &config.keying,
+            audio_carries,
+            &mut tasks,
+        );
+        tasks.push(tokio::spawn(send_loop(
+            audio_path.clone(),
+            shared.clone(),
+            ssrc,
+            source,
+        )));
+        tasks.push(tokio::spawn(rtcp_loop(audio_path.clone(), shared.clone())));
+        let mut video_on_audio_socket = None;
+        let mut far_video = None;
+        if let Some((video, packetizer, video_keys)) = video_parts {
             let video_shared = Arc::new(VideoShared {
-                srtp: Mutex::new(srtp::create_context(&video.local_key, &video.remote_key)),
+                srtp: video_keys.clone(),
                 ssrc: packetizer.ssrc(),
                 payload_type: video.payload_type,
                 remote_ssrc: Mutex::new(None),
@@ -492,7 +724,14 @@ impl MediaSession {
             };
             let path = match video.transport {
                 Some(transport) => {
-                    let path = Path::new(transport.socket, transport.remote_addr, transport.ice);
+                    let path = Path::start(
+                        transport.socket,
+                        transport.remote_addr,
+                        transport.ice,
+                        &video.keying,
+                        vec![video_keys],
+                        &mut tasks,
+                    );
                     tasks.push(tokio::spawn(recv_loop(
                         path.clone(),
                         shared.clone(),
@@ -583,6 +822,7 @@ fn random_ssrc() -> Result<u32> {
 #[derive(Debug, PartialEq, Eq)]
 enum Datagram {
     Stun,
+    Dtls,
     Rtp,
     Rtcp,
     Other,
@@ -592,6 +832,7 @@ enum Datagram {
 fn classify(data: &[u8]) -> Datagram {
     match data {
         [0..=3, ..] => Datagram::Stun,
+        [20..=63, ..] => Datagram::Dtls,
         [128..=191, second, ..] if (192..=223).contains(second) => Datagram::Rtcp,
         [128..=191, _, ..] => Datagram::Rtp,
         _ => Datagram::Other,
@@ -626,7 +867,7 @@ async fn send_loop(
             encode_frame(frame)
         };
         let packet = rtp::encode(rtp::PT_PCMU, seq, timestamp, ssrc, &payload);
-        let protected = srtp::protect(&mut lock(&shared.srtp), &packet);
+        let protected = shared.srtp.protect(&packet);
         if let Ok(protected) = protected
             && path.send(&protected).await
         {
@@ -661,7 +902,7 @@ async fn video_send_loop(
         };
         let nals = video::split_annex_b(&frame.annex_b);
         for packet in packetizer.packetize(&nals, frame.timestamp) {
-            let protected = srtp::protect(&mut lock(&video.srtp), &packet);
+            let protected = video.srtp.protect(&packet);
             if let Ok(protected) = protected
                 && path.send(&protected).await
             {
@@ -682,7 +923,7 @@ async fn rtcp_loop(path: Arc<Path>, shared: Arc<Shared>) {
             let recv = lock(&shared.recv);
             rtcp::build_sender_report(&send, &recv.stats, recv.remote_ssrc, RTCP_CNAME)
         };
-        let protected = srtp::protect_rtcp(&mut lock(&shared.srtp), &report);
+        let protected = shared.srtp.protect_rtcp(&report);
         if let Ok(protected) = protected
             && path.send(&protected).await
         {
@@ -719,6 +960,15 @@ async fn recv_loop(
                     stats.ignored += 1;
                 }
             }
+            Datagram::Dtls if path.is_peer(from) => {
+                let queued = path
+                    .dtls
+                    .as_ref()
+                    .is_some_and(|link| link.records.try_send(data.to_vec()).is_ok());
+                if !queued {
+                    lock(&shared.stats).ignored += 1;
+                }
+            }
             Datagram::Rtp if path.is_peer(from) => {
                 let payload_type = data[1] & RTP_PAYLOAD_TYPE_MASK;
                 match (&mut video, &mut audio) {
@@ -732,11 +982,8 @@ async fn recv_loop(
             Datagram::Rtcp if path.is_peer(from) => {
                 let report = audio
                     .as_ref()
-                    .and_then(|_| srtp::unprotect_rtcp(&mut lock(&shared.srtp), data).ok())
-                    .or_else(|| {
-                        let video = video.as_ref()?;
-                        srtp::unprotect_rtcp(&mut lock(&video.shared.srtp), data).ok()
-                    });
+                    .and_then(|_| shared.srtp.unprotect_rtcp(data).ok())
+                    .or_else(|| video.as_ref()?.shared.srtp.unprotect_rtcp(data).ok());
                 match report {
                     Some(report) => {
                         let blocks = rtcp::parse_rtcp(&report);
@@ -753,8 +1000,74 @@ async fn recv_loop(
     }
 }
 
+/// Drives one path's DTLS: records from the far end, retransmit timers,
+/// and the associations asked for, the first at start and later ones by a
+/// renegotiation. Keys go to every stream on the path once the far end's
+/// certificate checked out. A failed association leaves the keys in use as
+/// they were and says so in the path's state.
+async fn dtls_loop(
+    path: Arc<Path>,
+    mut records: mpsc::Receiver<Vec<u8>>,
+    mut restarts: mpsc::UnboundedReceiver<DtlsParams>,
+    keys: Vec<Arc<StreamKeys>>,
+) {
+    let Some(link) = path.dtls.as_ref() else {
+        return;
+    };
+    let mut association: Option<Association> = None;
+    let mut wake_at: Option<std::time::Instant> = None;
+    loop {
+        let idle = time::Instant::now() + DTLS_IDLE;
+        let deadline = wake_at.map_or(idle, time::Instant::from_std);
+        let progress = tokio::select! {
+            params = restarts.recv() => {
+                let Some(params) = params else { return };
+                let now = std::time::Instant::now();
+                Association::new(&params, now).and_then(|mut fresh| {
+                    let started = fresh.start(now);
+                    association = Some(fresh);
+                    started
+                })
+            }
+            record = records.recv() => {
+                let Some(record) = record else { return };
+                match association.as_mut() {
+                    Some(running) => running.handle_packet(&record, std::time::Instant::now()),
+                    None => continue,
+                }
+            }
+            () = time::sleep_until(deadline) => match association.as_mut() {
+                Some(running) => running.handle_timeout(std::time::Instant::now()),
+                None => {
+                    wake_at = None;
+                    continue;
+                }
+            },
+        };
+        match progress {
+            Ok(progress) => {
+                for record in &progress.send {
+                    path.send(record).await;
+                }
+                wake_at = progress.wake_at;
+                if let Some(exported) = &progress.keys {
+                    for stream in &keys {
+                        stream.install(exported);
+                    }
+                    link.state.send_replace(Security::Secured);
+                }
+            }
+            Err(error) => {
+                association = None;
+                wake_at = None;
+                link.state.send_replace(Security::Failed(error.to_string()));
+            }
+        }
+    }
+}
+
 fn receive_audio(shared: &Shared, sink: &mut dyn AudioSink, data: &[u8]) {
-    let plain = srtp::unprotect(&mut lock(&shared.srtp), data);
+    let plain = shared.srtp.unprotect(data);
     let packet = plain.and_then(|p| rtp::decode(&p));
     let Ok(packet) = packet else {
         lock(&shared.stats).rejected += 1;
@@ -784,6 +1097,7 @@ fn receive_audio(shared: &Shared, sink: &mut dyn AudioSink, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtls::{DtlsIdentity, DtlsRole};
     use crate::ice::{CandidateType, IceCandidate, IceCredentials, Transport};
     use crate::video::AccessUnit;
     use tokio::sync::mpsc::Receiver;
@@ -794,6 +1108,10 @@ mod tests {
             master_salt: [fill.wrapping_add(1); 14],
             tag: 1,
         }
+    }
+
+    fn sdes(local: SrtpKeyingMaterial, remote: SrtpKeyingMaterial) -> Keying {
+        Keying::Sdes { local, remote }
     }
 
     fn creds(ufrag: &str, pwd: &str) -> IceCredentials {
@@ -829,8 +1147,7 @@ mod tests {
             SessionConfig {
                 socket: sock,
                 remote_addr: peer.local_addr().expect("peer address"),
-                local_key: key(0x11),
-                remote_key: key(0x22),
+                keying: sdes(key(0x11), key(0x22)),
                 ice: None,
                 video: None,
                 ssrc: Some(ADVERTISED),
@@ -914,8 +1231,7 @@ mod tests {
             SessionConfig {
                 socket: sock_a,
                 remote_addr: found_a.remote_addr,
-                local_key: key_a.clone(),
-                remote_key: key_b.clone(),
+                keying: sdes(key_a.clone(), key_b.clone()),
                 ice: Some(agent_a),
                 video: None,
                 ssrc: None,
@@ -929,8 +1245,7 @@ mod tests {
             SessionConfig {
                 socket: sock_b,
                 remote_addr: found_b.remote_addr,
-                local_key: key_b,
-                remote_key: key_a,
+                keying: sdes(key_b, key_a),
                 ice: Some(agent_b),
                 video: None,
                 ssrc: None,
@@ -1031,8 +1346,7 @@ mod tests {
             SessionConfig {
                 socket: sock_b,
                 remote_addr: peer_addr,
-                local_key: key_b.clone(),
-                remote_key: key_peer.clone(),
+                keying: sdes(key_b.clone(), key_peer.clone()),
                 ice: None,
                 video: None,
                 ssrc: None,
@@ -1129,8 +1443,7 @@ mod tests {
             SessionConfig {
                 socket: moved,
                 remote_addr: us.addr,
-                local_key: key(0x55),
-                remote_key: us.key.clone(),
+                keying: sdes(key(0x55), us.key.clone()),
                 ice: None,
                 video: None,
                 ssrc: None,
@@ -1291,8 +1604,7 @@ mod tests {
             SessionConfig {
                 socket,
                 remote_addr: remote,
-                local_key: key.clone(),
-                remote_key,
+                keying: sdes(key.clone(), remote_key),
                 ice: Some(agent),
                 video: None,
                 ssrc: Some(0x5EED_CAFE),
@@ -1324,8 +1636,7 @@ mod tests {
             SessionConfig {
                 socket,
                 remote_addr: remote,
-                local_key,
-                remote_key,
+                keying: sdes(local_key, remote_key),
                 ice: Some(agent),
                 video: None,
                 ssrc: None,
@@ -1453,6 +1764,147 @@ mod tests {
         us.session.stop().await;
     }
 
+    /// Generous: debug builds on a slow CI runner sign and verify slowly,
+    /// and a lost first flight waits a second for its retransmit.
+    const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
+
+    fn identity() -> Arc<DtlsIdentity> {
+        Arc::new(DtlsIdentity::generate().expect("certificate"))
+    }
+
+    fn dtls(ours: &Arc<DtlsIdentity>, theirs: &DtlsIdentity, role: DtlsRole) -> Keying {
+        Keying::Dtls(DtlsParams {
+            identity: ours.clone(),
+            remote_fingerprint: theirs.fingerprint().clone(),
+            role,
+        })
+    }
+
+    struct DtlsEnd {
+        session: MediaSession,
+        heard: Receiver<Vec<i16>>,
+    }
+
+    /// One end of a call on `socket` sending to `remote` with a tone of
+    /// `pitch`, keyed by `keying`.
+    fn dtls_end(socket: Arc<UdpSocket>, remote: SocketAddr, keying: Keying, pitch: f64) -> DtlsEnd {
+        let (sink, heard) = ChannelSink::new(256);
+        let session = MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: remote,
+                keying,
+                ice: None,
+                video: None,
+                ssrc: None,
+            },
+            Box::new(ToneSource::new(pitch)),
+            Box::new(sink),
+        )
+        .expect("starts");
+        DtlsEnd { session, heard }
+    }
+
+    async fn secured(end: &DtlsEnd) -> Result<()> {
+        time::timeout(HANDSHAKE_WAIT, end.session.far_end().secured(Stream::Audio))
+            .await
+            .context("the handshake neither finished nor failed in time")?
+    }
+
+    async fn dtls_pair(
+        (a_id, b_id): (&Arc<DtlsIdentity>, &Arc<DtlsIdentity>),
+        a_role: DtlsRole,
+    ) -> (DtlsEnd, DtlsEnd) {
+        let b_role = match a_role {
+            DtlsRole::Client => DtlsRole::Server,
+            DtlsRole::Server => DtlsRole::Client,
+        };
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let b = dtls_end(sock_b, addr_a, dtls(b_id, a_id, b_role), 660.0);
+        let a = dtls_end(sock_a, addr_b, dtls(a_id, b_id, a_role), 440.0);
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn audio_flows_both_ways_once_a_dtls_handshake_agrees_the_keys_in_either_role() {
+        let (one, two) = (identity(), identity());
+        for a_role in [DtlsRole::Client, DtlsRole::Server] {
+            let (mut a, mut b) = dtls_pair((&one, &two), a_role).await;
+            secured(&a).await.expect("a's handshake");
+            secured(&b).await.expect("b's handshake");
+            hears_tone(&mut a.heard).await;
+            hears_tone(&mut b.heard).await;
+            assert_eq!(
+                a.session.far_end().security(Stream::Audio).expect("audio"),
+                Security::Secured
+            );
+            assert!(
+                a.session.far_end().rekey(Stream::Audio, &key(1)).is_err(),
+                "DTLS keys aren't replaced from the SDP"
+            );
+            a.session.stop().await;
+            b.session.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_does_not_match_the_fingerprint_fails_and_nothing_is_sent() {
+        let (one, two, stranger) = (identity(), identity(), identity());
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let mut b = dtls_end(sock_b, addr_a, dtls(&two, &one, DtlsRole::Server), 660.0);
+        let a = dtls_end(
+            sock_a,
+            addr_b,
+            dtls(&one, &stranger, DtlsRole::Client),
+            440.0,
+        );
+        let error = secured(&a).await.expect_err("mismatch").to_string();
+        assert!(error.contains("fingerprint"), "{error}");
+        time::sleep(FRAME_INTERVAL * 10).await;
+        let at_a = a.session.stop().await;
+        assert_eq!(at_a.packets_sent, 0, "no media without agreed keys");
+        assert_eq!(at_a.rtcp_sent, 0);
+        assert!(b.heard.try_recv().is_err());
+        assert_eq!(b.session.stop().await.packets_sent, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_fingerprint_runs_a_new_handshake_while_the_call_goes_on() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (mut a, mut b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        hears_tone(&mut a.heard).await;
+        let Keying::Dtls(b_params) = dtls(&renewed, &one, DtlsRole::Server) else {
+            unreachable!("dtls() makes DTLS keying");
+        };
+        b.session
+            .far_end()
+            .rehandshake(Stream::Audio, b_params)
+            .expect("b starts over");
+        let Keying::Dtls(a_params) = dtls(&one, &renewed, DtlsRole::Client) else {
+            unreachable!("dtls() makes DTLS keying");
+        };
+        a.session
+            .far_end()
+            .rehandshake(Stream::Audio, a_params)
+            .expect("a starts over");
+        secured(&a).await.expect("a's second handshake");
+        secured(&b).await.expect("b's second handshake");
+        hears_tone(&mut a.heard).await;
+        hears_tone(&mut b.heard).await;
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
     const VIDEO_PT: u8 = 96;
     const TICKS_PER_FRAME: u32 = 3000;
 
@@ -1536,8 +1988,7 @@ mod tests {
             payload_type: VIDEO_PT,
             wrapping: Wrapping::Plain,
             mtu: video::DEFAULT_MTU,
-            local_key: key(local),
-            remote_key: key(remote),
+            keying: sdes(key(local), key(remote)),
             source,
             sink,
             transport,
@@ -1566,8 +2017,7 @@ mod tests {
             SessionConfig {
                 socket: sockets.0,
                 remote_addr: remotes.0,
-                local_key: key(0x11),
-                remote_key: key(0x22),
+                keying: sdes(key(0x11), key(0x22)),
                 ice: None,
                 video: Some(video_config(
                     0x55,
@@ -1587,8 +2037,7 @@ mod tests {
             SessionConfig {
                 socket: sockets.1,
                 remote_addr: remotes.1,
-                local_key: key(0x22),
-                remote_key: key(0x11),
+                keying: sdes(key(0x22), key(0x11)),
                 ice: None,
                 video: Some(video_config(
                     0x66,
@@ -1745,8 +2194,7 @@ mod tests {
                 SessionConfig {
                     socket: bind().await,
                     remote_addr: "127.0.0.1:9".parse().expect("addr"),
-                    local_key: key(1),
-                    remote_key: key(2),
+                    keying: sdes(key(1), key(2)),
                     ice: None,
                     video: Some(config),
                     ssrc: None,
@@ -1771,7 +2219,8 @@ mod tests {
         assert_eq!(classify(&[0x80, 0x80, 0, 0]), Datagram::Rtp);
         assert_eq!(classify(&[0x80, 200, 0, 6]), Datagram::Rtcp);
         assert_eq!(classify(&[0x81, 201, 0, 6]), Datagram::Rtcp);
-        assert_eq!(classify(&[0x16, 0xfe, 0xfd]), Datagram::Other);
+        assert_eq!(classify(&[0x16, 0xfe, 0xfd]), Datagram::Dtls);
+        assert_eq!(classify(&[0x40, 0, 0]), Datagram::Other);
         assert_eq!(classify(&[]), Datagram::Other);
     }
 

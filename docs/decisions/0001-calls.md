@@ -28,6 +28,16 @@ A capture of today's web client (#28, 2026-12-04) matches ost's signalling endpo
 
 `scripts/check.sh` enforces 1 and 2: only `snak-teams` depends on `snak-calls`, `snak-calls` depends only on `snak-rtp`, `snak-ice` and `snak-media`, `snak-media` only on `snak-rtp`, and `snak-app` on none of them.
 
+## DTLS-SRTP (2026-12-25)
+
+A capture of the web client (2026-12-04) shows Teams keying calls with DTLS-SRTP only: every offer carries `a=fingerprint:sha-256` and `a=setup:passive`, and none an `a=crypto` line. SDES alone would leave real calls without media.
+
+- **`dimpl` 0.10 runs the handshake**, in `snak-calls` (the `dtls` module), the lowest crate that has both the SDP and the media path. It is sans-IO, `forbid(unsafe_code)`, MIT OR Apache-2.0, and built with its pure-Rust `rust-crypto` provider and `rcgen`, so no C toolchain is needed. The cost is about 60 more crates in a `calls` build, all pure Rust.
+- **Each call makes its own ECDSA P-256 certificate.** `dimpl` signs and verifies only ECDSA (P-256, P-384); a far end with an RSA certificate fails the handshake. Teams' certificate type isn't known yet.
+- **The media session demultiplexes by first byte** (RFC 7983): DTLS records go to a per-path driver, which feeds `dimpl`'s timers and retransmits, checks the far end's certificate against its SDP fingerprint, and installs `SRTP_AES128_CM_HMAC_SHA1_80` keys, the only profile `snak-rtp` speaks. Nothing is sent on a stream before its keys are agreed.
+- **SDES stays.** Our offers carry both an `a=crypto` line and a fingerprint; answers take SDES when both sides have a key and DTLS otherwise. Acceptances say `setup:active`, as the web client's do; placed calls say `actpass`.
+- **Renegotiation keeps the association** when the fingerprint and our role are unchanged, and runs a new handshake on the same path, under the old keys until it finishes, when they change.
+
 ## Consequences
 
 - Media code can be tested without an account: SDP, SRTP and RTP tests run on fixed vectors, and a loopback call between two media sessions needs no Teams at all.

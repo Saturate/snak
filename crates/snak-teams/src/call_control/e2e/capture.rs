@@ -130,13 +130,19 @@ impl Capture {
     /// Reads the first `*.har` in `dir` and `dir/pushes/*.json`. Errors
     /// name what is missing, never a value.
     pub(crate) fn load(dir: &Path) -> Result<Self, String> {
-        let har = std::fs::read_dir(dir)
+        let hars: Vec<PathBuf> = std::fs::read_dir(dir)
             .map_err(|e| format!("cannot list the capture: {}", e.kind()))?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "har"))
-            .ok_or("no .har in the capture")?;
-        let har: Value = read_json(&har).ok_or("the .har is not JSON")?;
+            .filter(|path| path.extension().is_some_and(|ext| ext == "har"))
+            .collect();
+        let [har] = hars.as_slice() else {
+            return Err(format!(
+                "expected one .har in the capture, found {}",
+                hars.len()
+            ));
+        };
+        let har: Value = read_json(har).ok_or("the .har is not JSON")?;
         let entries = har
             .pointer("/log/entries")
             .and_then(Value::as_array)
@@ -178,6 +184,7 @@ impl Capture {
                 path: step.path.clone(),
                 status: step.status,
                 body: step.response.clone(),
+                stall: std::time::Duration::ZERO,
             })
             .collect()
     }
@@ -354,7 +361,14 @@ fn callbacks(entries: &[Value]) -> Vec<Callback> {
 }
 
 fn masked_key(key: &str) -> String {
+    let token_like = key.len() >= 16
+        && key.bytes().any(|b| b.is_ascii_digit())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_=+/".contains(&b));
     let id_like = key.contains(':')
+        || key.contains('@')
+        || token_like
         || (key.len() >= 16 && key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
         || (!key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()));
     if id_like {
@@ -449,9 +463,9 @@ fn walk_sdps(value: &Value, prefix: &str, found: &mut Vec<(String, String)>) {
         Value::Object(map) => {
             for (key, child) in map {
                 let path = if prefix.is_empty() {
-                    key.clone()
+                    masked_key(key)
                 } else {
-                    format!("{prefix}.{key}")
+                    format!("{prefix}.{}", masked_key(key))
                 };
                 walk_sdps(child, &path, found);
             }

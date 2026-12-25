@@ -47,6 +47,8 @@ pub(crate) struct Outcome {
     /// Requests that spoke as a participant other than the one the ring
     /// named; empty when the ring named none.
     pub(crate) other_participants: usize,
+    /// Requests that spoke as the participant the ring named.
+    pub(crate) named_requests: usize,
     /// The ring named the participant this user answers as.
     pub(crate) participant_named: bool,
 }
@@ -104,6 +106,16 @@ pub(crate) fn splice_transport(offer: &str, live: &str) -> String {
 
 fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
+}
+
+/// Our `conversationEnd` callback, from the attach body's `join` action.
+fn joined_conversation_end(attach: &Value) -> Option<&str> {
+    attach
+        .get("additionalActions")?
+        .as_array()?
+        .iter()
+        .find(|action| action.get("name").and_then(Value::as_str) == Some("join"))
+        .and_then(|join| text_at(join, "/input/conversationRequest/links/conversationEnd"))
 }
 
 fn path_of(link: &str) -> Option<String> {
@@ -192,7 +204,9 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
     });
     snak.deliver(call_body_for_tests(&snak.session, ring)).await;
     wait_kind(&teams, Kind::Progress).await;
-    snak.answer(&call_id).await.expect("Snak answers the ring");
+    if snak.answer(&call_id).await.is_err() {
+        panic!("Snak didn't answer the ring");
+    }
     let attach = wait_kind(&teams, Kind::Attach).await;
     let accept = wait_kind(&teams, Kind::Accept).await;
     for push in capture.answered_elsewhere() {
@@ -215,10 +229,7 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
             }
             "call/mediaAcknowledgement" => acknowledge.as_deref(),
             "call/end" => text_at(&attach.body, "/attach/links/end"),
-            "conversation/conversationEnd" => text_at(
-                &attach.body,
-                "/additionalActions/0/input/conversationRequest/links/conversationEnd",
-            ),
+            "conversation/conversationEnd" => joined_conversation_end(&attach.body),
             _ => None,
         };
         let Some(link) = link.map(str::to_string) else {
@@ -268,14 +279,21 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
     if let Some(far_call) = far_call {
         far_call.media.stop().await;
     }
-    teams.assert_tokens_stayed_put();
+    teams.assert_tokens_stayed_put_naming(|request| format!("{:?}", Kind::of_request(request)));
     let requests = teams.requests();
-    let other_participants = named.as_deref().map_or(0, |named| {
-        requests
-            .iter()
-            .filter(|r| our_participant_ids(&r.body).iter().any(|id| id != named))
-            .count()
-    });
+    let speaking = |as_named: bool| {
+        named.as_deref().map_or(0, |named| {
+            requests
+                .iter()
+                .filter(|r| {
+                    our_participant_ids(&r.body)
+                        .iter()
+                        .any(|id| (id == named) == as_named)
+                })
+                .count()
+        })
+    };
+    let (named_requests, other_participants) = (speaking(true), speaking(false));
     Outcome {
         order: requests
             .iter()
@@ -289,6 +307,7 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
         connected,
         ended,
         other_participants,
+        named_requests,
         participant_named: named.is_some(),
     }
 }
@@ -443,6 +462,7 @@ async fn the_recorded_call_is_answered_step_for_step_and_every_offer_gets_an_ans
 async fn every_request_speaks_as_the_participant_the_ring_named() {
     let outcome = replay(&fixture()).await;
     assert!(outcome.participant_named);
+    assert!(outcome.named_requests > 0, "no request named a participant");
     assert_eq!(outcome.other_participants, 0);
 }
 
@@ -488,7 +508,7 @@ fn a_spliced_offer_keeps_its_m_lines_and_takes_the_live_audio_transport() {
 #[ignore = "replays a real capture named by SNAK_CALL_CAPTURE"]
 async fn a_real_capture_replays_and_lists_where_snak_differs() {
     let Some(dir) = std::env::var_os(CAPTURE_ENV) else {
-        println!("{CAPTURE_ENV} is not set; nothing to replay");
+        println!("skipped: {CAPTURE_ENV} unset");
         return;
     };
     let capture = Capture::load(std::path::Path::new(&dir)).unwrap_or_else(|e| panic!("{e}"));
@@ -508,16 +528,20 @@ async fn a_real_capture_replays_and_lists_where_snak_differs() {
         count(|o| o.parses),
         count(|o| o.sdes)
     );
+    let ending = if capture.callbacks.iter().any(|c| c.name == "call/end") {
+        format!("ended by the far end {}", outcome.ended)
+    } else {
+        "capture has no call/end".to_string()
+    };
     println!(
-        "answered {} of {} (on a live audio transport); connected {}; ended by the far end {}",
+        "answered {} of {} (on a live audio transport); connected {}; {ending}",
         outcome.answers.len(),
         outcome.offers.len(),
-        outcome.connected,
-        outcome.ended
+        outcome.connected
     );
     println!(
-        "participant named by the ring {}; requests speaking as another {}",
-        outcome.participant_named, outcome.other_participants
+        "participant named by the ring {}; requests speaking as it {}, as another {}",
+        outcome.participant_named, outcome.named_requests, outcome.other_participants
     );
     let found = report(&capture, &outcome);
     for line in &found {
@@ -536,6 +560,8 @@ async fn a_real_capture_replays_and_lists_where_snak_differs() {
         "an offer doesn't parse"
     );
     assert_eq!(outcome.unanswered, 0, "an offer went unanswered");
-    assert!(outcome.ended, "the far end's hang-up didn't end the call");
+    if capture.callbacks.iter().any(|c| c.name == "call/end") {
+        assert!(outcome.ended, "the far end's hang-up didn't end the call");
+    }
     assert_eq!(outcome.other_participants, 0);
 }

@@ -35,6 +35,12 @@ pub(crate) fn controller(path: &str) -> String {
     format!("https://{CONTROLLER_HOST}{path}")
 }
 
+/// Where the conversation joined while attaching to `call` takes our mute
+/// state.
+pub(crate) fn endpoint_state_path(call: &str) -> String {
+    format!("/conv/{call}/updateEndpointState")
+}
+
 /// The tenant's service map, pointing `epconv` at FlightProxy.
 pub(crate) fn region_gtms() -> Value {
     json!({ "calling_conversationServiceUrl": flightproxy(EPCONV_PATH) })
@@ -92,6 +98,8 @@ pub(crate) struct Scripted {
     pub(crate) status: u16,
     /// `Null` answers with an empty body.
     pub(crate) body: Value,
+    /// How long the service sits on the request before answering.
+    pub(crate) stall: Duration,
 }
 
 /// How the service answers where Teams' answers differ between calls.
@@ -173,22 +181,25 @@ impl FakeTeams {
     /// Every request carried a token, and the bearer token only ever went
     /// to FlightProxy.
     pub(crate) fn assert_tokens_stayed_put(&self) {
+        self.assert_tokens_stayed_put_naming(|request| request.path.clone());
+    }
+
+    /// [`Self::assert_tokens_stayed_put`], naming a request in a failure
+    /// only by what `name` makes of it, so a recorded path or host never
+    /// reaches the test output.
+    pub(crate) fn assert_tokens_stayed_put_naming(&self, name: impl Fn(&Request) -> String) {
         for request in self.requests() {
-            assert_eq!(request.method, "POST", "{}", request.path);
-            assert_ne!(request.token, Token::None, "{} had no token", request.path);
-            assert_ne!(
-                request.token,
-                Token::Unexpected,
-                "{} carried a token the test client doesn't hold",
-                request.path
+            let label = name(&request);
+            assert!(request.method == "POST", "{label} was not a POST");
+            assert!(request.token != Token::None, "{label} had no token");
+            assert!(
+                request.token != Token::Unexpected,
+                "{label} carried a token the test client doesn't hold"
             );
-            if request.token == Token::Bearer {
-                assert_eq!(
-                    request.host, FLIGHTPROXY_HOST,
-                    "the bearer token went to {} for {}",
-                    request.host, request.path
-                );
-            }
+            assert!(
+                request.token != Token::Bearer || request.host == FLIGHTPROXY_HOST,
+                "the bearer token left FlightProxy for {label}"
+            );
         }
     }
 }
@@ -202,6 +213,8 @@ fn respond(method: &str, path: &str, service: &Service) -> (u16, Value) {
         .position(|s| s.method == method && s.path == path)
     {
         let scripted = script.remove(index);
+        drop(script);
+        std::thread::sleep(scripted.stall);
         return (scripted.status, scripted.body);
     }
     drop(script);
@@ -237,6 +250,12 @@ fn built_in(path: &str, service: &Service) -> (u16, Value) {
                     },
                     "mediaContent": null,
                 },
+                "additionalActionResponses": [{
+                    "name": "join",
+                    "output": { "links": {
+                        "updateEndpointState": flightproxy(&endpoint_state_path(call)),
+                    } },
+                }],
             }),
         );
     }

@@ -665,7 +665,7 @@ impl Offers {
 
     /// Us as the participant of ringing call `call_id`: the one made for
     /// its first request, or a new one from `make` kept for the next. It
-    /// takes the participant id the ring named, when it named one.
+    /// takes the participant id the latest ring named, when it named one.
     pub(crate) fn caller(
         &mut self,
         call_id: &str,
@@ -677,16 +677,11 @@ impl Offers {
             return make();
         };
         let named = entry.offer.as_ref().and_then(|o| o.participant_id.clone());
-        entry
-            .caller
-            .get_or_insert_with(|| {
-                let mut caller = make();
-                if let Some(id) = named {
-                    caller.participant_id = id;
-                }
-                caller
-            })
-            .clone()
+        let caller = entry.caller.get_or_insert_with(make);
+        if let Some(id) = named {
+            caller.participant_id = id;
+        }
+        caller.clone()
     }
 
     pub(crate) fn take(&mut self, call_id: &str, now: Instant) -> Option<IncomingOffer> {
@@ -1754,12 +1749,11 @@ impl CallControl {
             .as_ref()
             .filter(|a| &a.id == id)
             .is_some_and(|a| a.muted);
-        match calls
-            .update_endpoint_state(caller, session, url, muted)
-            .await
-        {
-            Ok(()) => tracing::debug!("call: mute state reported"),
-            Err(e) => tracing::debug!(error = %kind(&e), "call: mute state not reported"),
+        let report = calls.update_endpoint_state(caller, session, url, muted);
+        match tokio::time::timeout(MUTE_REPORT_TIMEOUT, report).await {
+            Ok(Ok(())) => tracing::debug!("call: mute state reported"),
+            Ok(Err(e)) => tracing::debug!(error = %kind(&e), "call: mute state not reported"),
+            Err(_) => tracing::debug!("call: mute state report timed out; accepting anyway"),
         }
     }
 
@@ -2837,6 +2831,10 @@ fn prepare_stream(
 
 /// How long one answer to the far end's media may take; later answers
 /// wait behind it.
+/// How long the mute report may hold up accepting, while the caller hears
+/// ringing.
+const MUTE_REPORT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 const ANSWER_POST_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(300)
 } else {
@@ -3737,6 +3735,21 @@ m=x-data 3480 RTP/SAVP 127\r\n"
             offers.caller("c1", now, make).participant_id,
             "given-by-teams"
         );
+    }
+
+    #[test]
+    fn a_ring_delivered_again_with_another_participant_id_moves_the_caller_to_it() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        let make = || Caller::new("8:orgid:a".into(), String::new());
+        offers.keep(offer("c1"), now);
+        let unnamed = offers.caller("c1", now, make);
+        let mut named = offer("c1");
+        named.participant_id = Some("given-later".into());
+        offers.keep(named, now);
+        let moved = offers.caller("c1", now, make);
+        assert_eq!(moved.participant_id, "given-later");
+        assert_eq!(moved.mri, unnamed.mri);
     }
 
     #[tokio::test]

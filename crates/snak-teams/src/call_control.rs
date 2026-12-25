@@ -184,6 +184,13 @@ struct Active {
     controlling: bool,
     /// The periodic keep-alive to Teams, stopped when the call ends.
     keep_alive: Option<tokio::task::AbortHandle>,
+    /// Watches audio's keys for good from connect to the end of the call,
+    /// whatever renegotiation started the handshake that fails.
+    audio_watch: Option<tokio::task::AbortHandle>,
+    /// The same for video.
+    video_watch: Option<tokio::task::AbortHandle>,
+    /// Video lost its keys for good: answers refuse it from then on.
+    video_dropped: bool,
 }
 
 impl Active {
@@ -203,6 +210,21 @@ impl Active {
         }
         self.media = Some(media);
         self.stage = Stage::Connected;
+    }
+
+    /// Gives video up for the rest of the call: no keys, no driver, no
+    /// running far end to follow, and answers refuse it. Audio goes on.
+    fn drop_video(&mut self, kind: &'static str) {
+        tracing::warn!(kind, "call: video goes dark; audio goes on");
+        if let Some(media) = &self.media {
+            media.far_end().drop_keys(Stream::Video).ok();
+        }
+        if let Some(watch) = self.video_watch.take() {
+            watch.abort();
+        }
+        self.remote_video = None;
+        self.video_up = false;
+        self.video_dropped = true;
     }
 }
 
@@ -568,23 +590,27 @@ impl Active {
     fn answer_to(&self, offer: &str) -> Result<String, String> {
         let fingerprint = self.dtls.fingerprint();
         let local_dtls = |running: Option<&RemoteSummary>| {
-            (running.map(RemoteSummary::mode) != Some(KeyMode::Sdes)).then(|| sdp::LocalDtls {
+            (running.map(RemoteSummary::mode) != Some(sdp::KeyKind::Sdes)).then(|| sdp::LocalDtls {
                 fingerprint,
                 role: running.and_then(RemoteSummary::dtls_role),
             })
         };
         let local_sdes = |running: Option<&RemoteSummary>, line| {
-            (running.map(RemoteSummary::mode) != Some(KeyMode::Dtls)).then_some(line)
+            (running.map(RemoteSummary::mode) != Some(sdp::KeyKind::Dtls)).then_some(line)
         };
-        let video = self.video.as_ref().map(|v| sdp::LocalMedia {
-            port: v.port,
-            ufrag: &v.ice.ufrag,
-            pwd: &v.ice.pwd,
-            crypto_line: local_sdes(self.remote_video.as_ref(), v.crypto_line.as_str()),
-            dtls: local_dtls(self.remote_video.as_ref()),
-            candidates: &v.candidates,
-            ssrc: Some(v.ssrc),
-        });
+        let video = self
+            .video
+            .as_ref()
+            .filter(|_| !self.video_dropped)
+            .map(|v| sdp::LocalMedia {
+                port: v.port,
+                ufrag: &v.ice.ufrag,
+                pwd: &v.ice.pwd,
+                crypto_line: local_sdes(self.remote_video.as_ref(), v.crypto_line.as_str()),
+                dtls: local_dtls(self.remote_video.as_ref()),
+                candidates: &v.candidates,
+                ssrc: Some(v.ssrc),
+            });
         sdp::generate_sdp_answer_to(
             offer,
             &sdp::AnswerParams {
@@ -990,6 +1016,9 @@ impl Gathered {
             remote_video: None,
             controlling: direction == Direction::Placed,
             keep_alive: None,
+            audio_watch: None,
+            video_watch: None,
+            video_dropped: false,
         })
     }
 }
@@ -1952,7 +1981,7 @@ impl CallControl {
                 return Some(e);
             }
             let side = FarSdp::Offer { current: None };
-            if let Err(e) = self.connect(id, offer, side).await {
+            if let Err(e) = self.connect(client, id, offer, side).await {
                 return Some(e);
             }
             self.apply_pending(client, id);
@@ -2029,7 +2058,6 @@ impl CallControl {
         let mut restarts = Restarts {
             far,
             jobs: Vec::new(),
-            handshakes: Vec::new(),
             end: None,
         };
         let Ok(newer) = RemoteMedia::from_sdp(offer, side, running_mode) else {
@@ -2053,6 +2081,7 @@ impl CallControl {
             prepare_stream(&mut restarts, Stream::Audio, running, target, &local);
         }
         let has_video = restarts.far.has_video();
+        let mut video_switched = false;
         if let (Some(running), Some(local), true) = (
             active.remote_video.as_mut(),
             active.video.as_ref(),
@@ -2060,13 +2089,10 @@ impl CallControl {
         ) {
             let current = running.dtls_role();
             let side = FarSdp::Offer { current };
-            let switched = RemoteVideo::from_sdp(offer, side, Some(running.mode())).is_none()
+            video_switched = RemoteVideo::from_sdp(offer, side, Some(running.mode())).is_none()
                 && RemoteVideo::from_sdp(offer, side, None).is_some();
-            if switched {
-                tracing::warn!(kind = KEYS_SWITCHED, "call: video goes dark; audio goes on");
-                restarts.far.drop_keys(Stream::Video).ok();
-            }
             match RemoteVideo::from_sdp(offer, side, Some(running.mode())) {
+                _ if video_switched => {}
                 Some(video) => {
                     let summary = RemoteSummary::new(&video.ice, &video.keys, &video.candidates);
                     let target = Target {
@@ -2086,14 +2112,18 @@ impl CallControl {
                 None => tracing::debug!("call: renegotiation has no usable video; video stays put"),
             }
         }
+        if video_switched {
+            active.drop_video(KEYS_SWITCHED);
+        }
         (!restarts.is_empty()).then_some(restarts)
     }
 
-    /// Runs renegotiation `generation`'s ICE restarts in the background,
-    /// then waits for its new DTLS handshakes. A newer offer or the end of
-    /// the call aborts them. When audio's restart fails and the far end no
-    /// longer lists the address we send to, or audio's new handshake fails,
-    /// the call ends (telling Teams when there is a `client`).
+    /// Runs renegotiation `generation`'s ICE restarts in the background. A
+    /// newer offer or the end of the call aborts them. When audio's restart
+    /// fails and the far end no longer lists the address we send to, the
+    /// call ends (telling Teams when there is a `client`). New DTLS
+    /// handshakes are watched by the call itself (see
+    /// [`Self::watch_keys`]), as a newer offer stops this task.
     fn start_restarts(
         self: &Arc<Self>,
         client: Option<Arc<TeamsClient>>,
@@ -2165,32 +2195,6 @@ impl CallControl {
                     tracing::warn!("call: the far end moved out of reach; ending the call");
                     control.end_lost_call(client.as_ref(), &call).await;
                     return;
-                }
-            }
-            for stream in restarts.handshakes {
-                let settled =
-                    tokio::time::timeout(DTLS_TIMEOUT, restarts.far.secured(stream)).await;
-                match settled {
-                    Ok(Ok(())) => tracing::info!(?stream, "call: new DTLS handshake done"),
-                    Ok(Err(error)) if stream == Stream::Audio => {
-                        tracing::warn!(%error, "call: new DTLS handshake failed; ending the call");
-                        let ours = lock(&control.active)
-                            .as_mut()
-                            .filter(|a| a.id == call && a.generation == generation)
-                            .and_then(|a| a.restart.take());
-                        if ours.is_some() {
-                            control.end_lost_call(client.as_ref(), &call).await;
-                        }
-                        return;
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            ?stream,
-                            %error,
-                            "call: new DTLS handshake failed; the stream has no keys and goes dark"
-                        );
-                    }
-                    Err(_) => tracing::warn!(?stream, "call: new DTLS handshake still running"),
                 }
             }
         });
@@ -2278,7 +2282,7 @@ impl CallControl {
         remote_sdp: String,
         side: FarSdp,
     ) {
-        match self.connect(id, &remote_sdp, side).await {
+        match self.connect(Some(client), id, &remote_sdp, side).await {
             Ok(()) => self.apply_pending(Some(client), id),
             Err(e) => {
                 tracing::warn!(error = %e, "call: connecting failed");
@@ -2290,7 +2294,13 @@ impl CallControl {
     /// Runs ICE against the far end's `remote_sdp`, starts media, and
     /// calls the call connected once audio's keys are agreed, which for
     /// DTLS means its handshake is done.
-    async fn connect(&self, id: &CallId, remote_sdp: &str, side: FarSdp) -> Result<(), String> {
+    async fn connect(
+        self: &Arc<Self>,
+        client: Option<&Arc<TeamsClient>>,
+        id: &CallId,
+        remote_sdp: &str,
+        side: FarSdp,
+    ) -> Result<(), String> {
         let remote = RemoteMedia::from_sdp(remote_sdp, side, None)?;
         let (socket, local_ice, local_key, direction, dtls) = {
             let mut active = lock(&self.active);
@@ -2411,15 +2421,6 @@ impl CallControl {
             .await
             .map_err(|_| "the DTLS handshake took too long".to_string())?
             .map_err(|e| format!("the DTLS handshake failed: {e}"))?;
-        if video_up {
-            tokio::spawn(async move {
-                match tokio::time::timeout(DTLS_TIMEOUT, far.secured(Stream::Video)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::warn!(%error, "call: video keys failed"),
-                    Err(_) => tracing::warn!("call: video keys took too long"),
-                }
-            });
-        }
 
         let with = {
             let mut active = lock(&self.active);
@@ -2435,10 +2436,50 @@ impl CallControl {
                 &self.chosen,
                 self.trouble(&id),
             );
+            active.audio_watch = Some(self.watch_keys(client.cloned(), &id, &far, Stream::Audio));
+            if video_up {
+                active.video_watch =
+                    Some(self.watch_keys(client.cloned(), &id, &far, Stream::Video));
+            }
             active.with.clone()
         };
         self.emit(Event::CallConnected { call: id, with }).await;
         Ok(())
+    }
+
+    /// Watches `stream`'s keys for the rest of the call. When they are
+    /// lost for good (a handshake failed, whichever renegotiation asked for
+    /// it, or ran out of time), audio ends the call (telling Teams when
+    /// there is a `client`) and video goes dark.
+    fn watch_keys(
+        self: &Arc<Self>,
+        client: Option<Arc<TeamsClient>>,
+        id: &CallId,
+        far: &FarEnd,
+        stream: Stream,
+    ) -> tokio::task::AbortHandle {
+        let (control, call, far) = (self.clone(), id.clone(), far.clone());
+        tokio::spawn(async move {
+            let reason = far.lost(stream).await;
+            let watch = {
+                let mut active = lock(&control.active);
+                let Some(active) = active.as_mut().filter(|a| a.id == call) else {
+                    return;
+                };
+                match stream {
+                    Stream::Audio => active.audio_watch.take(),
+                    Stream::Video => {
+                        active.video_watch.take();
+                        active.drop_video(DTLS_FAILED);
+                        return;
+                    }
+                }
+            };
+            drop(watch);
+            tracing::warn!(kind = DTLS_FAILED, error = %reason, "call: audio lost its keys; ending the call");
+            control.end_lost_call(client.as_ref(), &call).await;
+        })
+        .abort_handle()
     }
 
     /// Stops media, logs how the call went, and tells the app it's over.
@@ -2453,6 +2494,12 @@ impl CallControl {
         };
         if let Some(keep_alive) = &active.keep_alive {
             keep_alive.abort();
+        }
+        for watch in [&active.audio_watch, &active.video_watch]
+            .into_iter()
+            .flatten()
+        {
+            watch.abort();
         }
         if let Some(restart) = &active.restart {
             restart.abort();
@@ -2821,13 +2868,6 @@ enum FarSdp {
     Answer,
 }
 
-/// How a stream's keys are agreed; a running stream keeps its kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeyMode {
-    Sdes,
-    Dtls,
-}
-
 /// The far end's keys for one stream, as its SDP gives them.
 #[derive(Debug, Clone)]
 enum RemoteKeys {
@@ -2845,8 +2885,8 @@ impl RemoteKeys {
     /// fingerprint Snak can check and a role follows. The same reading
     /// [`sdp::generate_sdp_answer_to`] makes, so media keys as the answer
     /// said.
-    fn read(offered: &sdp::OfferedKeys, side: FarSdp, mode: Option<KeyMode>) -> Option<Self> {
-        if mode != Some(KeyMode::Dtls)
+    fn read(offered: &sdp::OfferedKeys, side: FarSdp, mode: Option<sdp::KeyKind>) -> Option<Self> {
+        if mode != Some(sdp::KeyKind::Dtls)
             && let Some(key) = offered
                 .crypto
                 .as_deref()
@@ -2854,7 +2894,7 @@ impl RemoteKeys {
         {
             return Some(Self::Sdes(key));
         }
-        if mode == Some(KeyMode::Sdes) {
+        if mode == Some(sdp::KeyKind::Sdes) {
             return None;
         }
         let fingerprint = offered.fingerprint.clone()?;
@@ -2919,10 +2959,10 @@ impl RemoteSummary {
         Self::new(&remote.ice, &remote.keys, &remote.candidates)
     }
 
-    fn mode(&self) -> KeyMode {
+    fn mode(&self) -> sdp::KeyKind {
         match self.key {
-            KeySummary::Sdes(_) => KeyMode::Sdes,
-            KeySummary::Dtls(..) => KeyMode::Dtls,
+            KeySummary::Sdes(_) => sdp::KeyKind::Sdes,
+            KeySummary::Dtls(..) => sdp::KeyKind::Dtls,
         }
     }
 
@@ -3017,26 +3057,25 @@ struct RestartJob {
     newer: RemoteSummary,
 }
 
-/// A renegotiation's ICE restarts and new DTLS handshakes, on the session
-/// they move.
+/// A renegotiation's ICE restarts, on the session they move.
 struct Restarts {
     far: FarEnd,
     jobs: Vec<RestartJob>,
-    /// Streams running a new DTLS handshake, to watch until it settles.
-    handshakes: Vec<Stream>,
     /// Why the call can't follow this renegotiation and ends.
     end: Option<&'static str>,
 }
 
 impl Restarts {
     fn is_empty(&self) -> bool {
-        self.jobs.is_empty() && self.handshakes.is_empty() && self.end.is_none()
+        self.jobs.is_empty() && self.end.is_none()
     }
 }
 
 /// A renegotiation asked a running stream to switch between SDES and DTLS
 /// keys. The media path keys one way for the whole call.
 const KEYS_SWITCHED: &str = "keys-switched";
+/// A stream's DTLS handshake failed for good.
+const DTLS_FAILED: &str = "dtls-failed";
 
 /// Does the part of what [`plan`] asks on `stream` that can't wait: new
 /// keys go in at once, as the far end may use them as soon as our answer
@@ -3060,9 +3099,7 @@ fn prepare_stream(
     if rekey {
         let renewed = match target.keys.keying(local.key, local.dtls) {
             Keying::Sdes { remote, .. } => restarts.far.rekey(stream, &remote),
-            Keying::Dtls(params) => restarts.far.rehandshake(stream, params).map(|()| {
-                restarts.handshakes.push(stream);
-            }),
+            Keying::Dtls(params) => restarts.far.rehandshake(stream, params),
         };
         match renewed {
             Ok(()) => {
@@ -3129,9 +3166,9 @@ fn keep_alive_goes_on(result: &Result<(), CoreError>) -> bool {
 
 impl RemoteMedia {
     /// The far end's audio, keyed in `mode` when a running stream fixes it.
-    fn from_sdp(answer: &str, side: FarSdp, mode: Option<KeyMode>) -> Result<Self, String> {
+    fn from_sdp(answer: &str, side: FarSdp, mode: Option<sdp::KeyKind>) -> Result<Self, String> {
         let info = sdp::parse_sdp_offer(answer).map_err(|e| format!("bad SDP: {e}"))?;
-        let keys = sdp::offered_keys(answer, "audio")
+        let keys = sdp::offered_keys(answer, "audio", mode)
             .and_then(|offered| RemoteKeys::read(&offered, side, mode))
             .ok_or("the far end's audio has neither a usable SDES key nor a DTLS fingerprint")?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "audio");
@@ -3195,13 +3232,13 @@ struct RemoteVideo {
 impl RemoteVideo {
     /// `None` when the SDP refuses video (port 0) or leaves out something
     /// it needs.
-    fn from_sdp(answer: &str, side: FarSdp, mode: Option<KeyMode>) -> Option<Self> {
+    fn from_sdp(answer: &str, side: FarSdp, mode: Option<sdp::KeyKind>) -> Option<Self> {
         let info = sdp::parse_sdp_offer(answer).ok()?.video?;
         if info.port == 0 {
             return None;
         }
         let format = info.h264?;
-        let keys = RemoteKeys::read(&sdp::offered_keys(answer, "video")?, side, mode)?;
+        let keys = RemoteKeys::read(&sdp::offered_keys(answer, "video", mode)?, side, mode)?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "video");
         if candidates.is_empty() {
             return None;

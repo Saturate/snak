@@ -1402,3 +1402,39 @@ async fn two_quick_renegotiations_whose_second_certificate_is_wrong_end_the_call
     assert!(!snak.has_call());
     moved_call.media.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_certificate_that_fails_after_a_same_fingerprint_follow_up_offer_still_ends_the_call()
+{
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m4").await;
+    hear_each_other(&snak, &call.far).await;
+    call.far.media.stop().await;
+
+    let mut moved = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let impostor = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let lying = moved.offer().replace(
+        &moved.identity().fingerprint().sdp_value(),
+        &impostor.identity().fingerprint().sdp_value(),
+    );
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&lying, "/cc/v1/negotiations/2/answer"),
+    )
+    .await;
+    let answered = teams.wait_for("/cc/v1/negotiations/2/answer").await;
+    snak.signal(
+        &call.renegotiation,
+        negotiation(&lying, "/cc/v1/negotiations/3/answer"),
+    )
+    .await;
+    teams.wait_for("/cc/v1/negotiations/3/answer").await;
+    let moved_call = moved
+        .connect(&answered.sdp("/mediaAnswer/mediaContent/blob"), true)
+        .await;
+    ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
+    assert!(!snak.has_call());
+    moved_call.media.stop().await;
+}

@@ -185,7 +185,7 @@ async fn connects(snak: &mut Snak) -> bool {
 }
 
 fn offer_facts(offer: &str) -> OfferFacts {
-    let keys = sdp::offered_keys(offer, "audio");
+    let keys = sdp::offered_keys(offer, "audio", None);
     OfferFacts {
         parses: sdp::parse_sdp_offer(offer).is_ok(),
         sdes: keys.as_ref().is_some_and(|k| k.crypto.is_some()),

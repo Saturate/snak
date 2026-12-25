@@ -14,7 +14,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use dimpl::{Config, Dtls, DtlsCertificate, Output, SrtpProfile};
@@ -29,6 +29,10 @@ const EXPORTED_LEN: usize = 2 * (MASTER_KEY_LEN + MASTER_SALT_LEN);
 /// SDES tags mean nothing for DTLS-exported keys.
 const NO_SDES_TAG: u32 = 0;
 const POLL_BUFFER_LEN: usize = 2048;
+/// How long one association may take to finish its handshake. Below the
+/// time a call waits for its keys, so a stalled handshake fails while the
+/// call still listens.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A certificate's SHA-256 hash, as `a=fingerprint:sha-256` carries it.
 #[derive(Clone, PartialEq, Eq)]
@@ -279,18 +283,29 @@ pub(crate) enum Failure {
     /// plaintext alert from the far end's address, is enough, so this is
     /// worth one more try.
     Protocol(String),
+    /// The handshake ran out of [`HANDSHAKE_TIMEOUT`] or of retransmits.
+    TimedOut(String),
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Verification(reason) | Self::Protocol(reason) => f.write_str(reason),
+            Self::Verification(reason) | Self::Protocol(reason) | Self::TimedOut(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
 
 fn protocol(error: impl fmt::Display) -> Failure {
     Failure::Protocol(format!("DTLS failed: {error}"))
+}
+
+fn dimpl_failure(error: dimpl::Error) -> Failure {
+    match error {
+        dimpl::Error::Timeout(_) => Failure::TimedOut(format!("DTLS timed out: {error}")),
+        other => protocol(other),
+    }
 }
 
 fn verification(reason: impl Into<String>) -> Failure {
@@ -309,6 +324,7 @@ impl Association {
     pub(crate) fn new(params: &DtlsParams, now: Instant) -> Result<Self> {
         let config = Config::builder()
             .srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80])
+            .handshake_timeout(HANDSHAKE_TIMEOUT)
             .build()
             .map_err(|e| anyhow!("DTLS config refused: {e}"))?;
         let certificate = params.identity.certificate.clone();
@@ -330,7 +346,7 @@ impl Association {
 
     /// Starts the handshake: a client's first flight goes out.
     pub(crate) fn start(&mut self, now: Instant) -> Result<Progress, Failure> {
-        self.dtls.handle_timeout(now).map_err(protocol)?;
+        self.dtls.handle_timeout(now).map_err(dimpl_failure)?;
         self.drain()
     }
 
@@ -342,12 +358,12 @@ impl Association {
         self.dtls
             .handle_timeout(now)
             .and_then(|()| self.dtls.handle_packet(packet))
-            .map_err(protocol)?;
+            .map_err(dimpl_failure)?;
         self.drain()
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<Progress, Failure> {
-        self.dtls.handle_timeout(now).map_err(protocol)?;
+        self.dtls.handle_timeout(now).map_err(dimpl_failure)?;
         self.drain()
     }
 
@@ -403,7 +419,6 @@ pub(crate) const FORGED_ALERT: [u8; 15] = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn params(ours: &Arc<DtlsIdentity>, theirs: &DtlsIdentity, role: DtlsRole) -> DtlsParams {
         DtlsParams {
@@ -489,6 +504,24 @@ mod tests {
         assert_ne!(Some(random), client_hello_random(&again));
         assert_eq!(client_hello_random(&FORGED_ALERT), None);
         assert_eq!(client_hello_random(&first[..20]), None);
+    }
+
+    #[test]
+    fn an_unanswered_handshake_times_out_within_the_handshake_timeout() {
+        let (one, two) = (identity(), identity());
+        let now = Instant::now();
+        let mut a = Association::new(&params(&one, &two, DtlsRole::Client), now).expect("a");
+        a.start(now).expect("starts");
+        let mut at = now;
+        let failure = loop {
+            at += Duration::from_millis(500);
+            if let Err(failure) = a.handle_timeout(at) {
+                break failure;
+            }
+            assert!(at - now <= HANDSHAKE_TIMEOUT * 2, "never timed out");
+        };
+        assert!(matches!(failure, Failure::TimedOut(_)), "{failure:?}");
+        assert!(at - now <= HANDSHAKE_TIMEOUT + Duration::from_secs(1));
     }
 
     #[test]

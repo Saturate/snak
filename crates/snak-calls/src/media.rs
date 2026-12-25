@@ -363,6 +363,8 @@ enum DtlsControl {
     /// The path moved: send the running handshake's last flight again now
     /// instead of waiting out the retransmit timer.
     Resend,
+    /// The stream is given up: drop the running association.
+    Stop,
 }
 
 /// Where association `generation` of a path is.
@@ -403,12 +405,25 @@ impl DtlsLink {
     }
 
     fn report(&self, generation: u64, security: Security) {
-        if generation == self.newest() {
+        let newest = lock(&self.generation);
+        if generation == *newest {
             self.state.send_replace(DtlsState {
                 generation,
                 security,
             });
         }
+    }
+
+    /// Gives the stream up: no association runs and none reports, until a
+    /// new one is asked for.
+    fn stop(&self) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
+        self.state.send_replace(DtlsState {
+            generation: *generation,
+            security: Security::Failed("the stream was given up".into()),
+        });
+        self.control.send(DtlsControl::Stop).ok();
     }
 }
 
@@ -651,9 +666,13 @@ impl FarEnd {
         }
     }
 
-    /// Drops `stream`'s keys, so nothing goes out or comes in on it, as
+    /// Drops `stream`'s keys and stops its DTLS, so nothing goes out or
+    /// comes in on it and no handshake still running brings keys back, as
     /// when a renegotiation asks for keys the stream can't switch to.
     pub fn drop_keys(&self, stream: Stream) -> Result<()> {
+        if let Some(link) = &self.carrier(stream)?.dtls {
+            link.stop();
+        }
         match (stream, &self.video) {
             (Stream::Audio, _) => self.shared.srtp.clear(),
             (Stream::Video, Some((_, video))) => video.srtp.clear(),
@@ -680,6 +699,31 @@ impl FarEnd {
             Some(link) => link.state.borrow().security.clone(),
             None => Security::Secured,
         })
+    }
+
+    /// Waits until `stream`'s keys are lost for good: the newest handshake
+    /// asked for failed, whenever it was asked for, so a call can watch one
+    /// place for the life of the stream. Returns why; never returns for
+    /// SDES keys, nor once the session stopped.
+    pub async fn lost(&self, stream: Stream) -> String {
+        let Some(link) = self
+            .carrier(stream)
+            .ok()
+            .and_then(|path| path.dtls.as_ref())
+        else {
+            return std::future::pending().await;
+        };
+        let mut state = link.state.subscribe();
+        let failed = state
+            .wait_for(|s| {
+                matches!(s.security, Security::Failed(_)) && s.generation == link.newest()
+            })
+            .await
+            .map(|s| s.security.clone());
+        match failed {
+            Ok(Security::Failed(reason)) => reason,
+            _ => std::future::pending().await,
+        }
     }
 
     /// Waits until the newest handshake asked for on `stream` settles: at
@@ -1167,7 +1211,7 @@ impl Running {
 /// dropped. A protocol failure before keys, which one forged record can
 /// cause, starts the association over once. As server, a ClientHello with
 /// a new random before keys means the client started over, so the server
-/// does too. A failure that stands drops
+/// does too, which uses up the same one retry. A timeout isn't retried. A failure that stands drops
 /// the path's keys, so nothing goes out under keys a superseded or failed
 /// handshake left. Once keyed, a broken association leaves its keys in use.
 async fn dtls_loop(
@@ -1202,6 +1246,10 @@ async fn dtls_loop(
                     running = Some(fresh);
                     started
                 }
+                Some(DtlsControl::Stop) => {
+                    running = None;
+                    continue;
+                }
                 Some(DtlsControl::Resend) => {
                     if let Some(current) = running.as_ref().filter(|r| r.handshaking()) {
                         for record in &current.last_flight {
@@ -1231,7 +1279,9 @@ async fn dtls_loop(
                     .filter(|_| current.params.role == crate::dtls::DtlsRole::Server)
                 {
                     let restarted = current.client_random.is_some_and(|seen| seen != random);
-                    if restarted && current.handshaking() {
+                    if restarted && current.handshaking() && !current.retried {
+                        current.retried = true;
+                        lock(&shared.stats).dtls_retries += 1;
                         let started = current.fresh();
                         driver.settle(link, current, started).await;
                     }
@@ -2237,6 +2287,130 @@ mod tests {
         secured(&b).await.expect("b's handshake");
         hears_tone(&mut a.heard).await;
         hears_tone(&mut b.heard).await;
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    /// Forwards between `a` and `b`, and once `target` has had `after`
+    /// datagrams from the other side, sends it a forged alert from the
+    /// relay's address, which is the one it talks to.
+    async fn forging_relay(
+        socket: Arc<UdpSocket>,
+        (a, b): (SocketAddr, SocketAddr),
+        target: SocketAddr,
+        after: usize,
+    ) {
+        let mut buf = [0u8; RECV_BUFFER_LEN];
+        let mut to_target = 0;
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                continue;
+            };
+            let to = if from == a { b } else { a };
+            let _ = socket.send_to(&buf[..len], to).await;
+            if to == target && classify(&buf[..len]) == Datagram::Dtls {
+                to_target += 1;
+                if to_target == after {
+                    let _ = socket.send_to(&crate::dtls::FORGED_ALERT, target).await;
+                }
+            }
+        }
+    }
+
+    /// A client and a server behind a relay that forges an alert to
+    /// `target` once it has had `after` DTLS datagrams.
+    async fn forged_mid_handshake(
+        target_is_client: bool,
+        after: usize,
+    ) -> (DtlsEnd, DtlsEnd, JoinHandle<()>) {
+        let (one, two) = (identity(), identity());
+        let (sock_a, sock_b, relay) = (bind().await, bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let relay_addr = relay.local_addr().expect("relay");
+        let target = if target_is_client { addr_a } else { addr_b };
+        let relay = tokio::spawn(forging_relay(relay, (addr_a, addr_b), target, after));
+        let b = dtls_end(
+            sock_b,
+            relay_addr,
+            dtls(&two, &one, DtlsRole::Server),
+            660.0,
+        );
+        let a = dtls_end(
+            sock_a,
+            relay_addr,
+            dtls(&one, &two, DtlsRole::Client),
+            440.0,
+        );
+        (a, b, relay)
+    }
+
+    #[tokio::test]
+    async fn a_forged_alert_after_the_cookie_reaches_the_client_and_the_call_recovers() {
+        let (mut a, mut b, relay) = forged_mid_handshake(true, 1).await;
+        secured(&a).await.expect("a's second try");
+        secured(&b).await.expect("b met the new hello");
+        hears_tone(&mut a.heard).await;
+        hears_tone(&mut b.heard).await;
+        assert_eq!(
+            a.session.stats().dtls_retries,
+            1,
+            "the client started over once"
+        );
+        relay.abort();
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_forged_alert_after_the_cookie_flight_reaches_the_server_and_the_server_starts_over()
+    {
+        let (a, b, relay) = forged_mid_handshake(false, 2).await;
+        let deadline = time::Instant::now() + HANDSHAKE_WAIT;
+        while b.session.stats().dtls_retries == 0 && time::Instant::now() < deadline {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            b.session.stats().dtls_retries,
+            1,
+            "the alert broke the server's first try"
+        );
+        time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            a.session.far_end().security(Stream::Audio).expect("audio"),
+            Security::Handshaking,
+            "a client already past its cookie flight doesn't start over, so the \
+             restarted server never hears a ClientHello it can answer"
+        );
+        relay.abort();
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_streams_keys_stops_its_running_handshake() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        let (far_a, far_b) = (a.session.far_end(), b.session.far_end());
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        far_a
+            .rehandshake(Stream::Audio, dtls_params(&one, &renewed, DtlsRole::Client))
+            .expect("a starts over");
+        far_a.drop_keys(Stream::Audio).expect("dropped");
+        time::sleep(DTLS_RESTART_QUIET * 4).await;
+        assert!(matches!(
+            far_a.security(Stream::Audio).expect("audio"),
+            Security::Failed(_)
+        ));
+        let sent = a.session.stats().packets_sent;
+        time::sleep(FRAME_INTERVAL * 10).await;
+        assert_eq!(a.session.stats().packets_sent, sent, "no keys came back");
         a.session.stop().await;
         b.session.stop().await;
     }

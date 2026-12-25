@@ -6,35 +6,39 @@
 //! the offer or answer, drives [`TeamsCalls`], runs ICE once both sides
 //! know each other's media, and starts the media session. Keeps ringing
 //! calls answerable until they stop ringing. Turns call signals into
-//! [`Event::CallConnected`] and [`Event::CallEnded`].
+//! [`Event::CallConnected`] and [`Event::CallEnded`]. Keeps an active call
+//! alive with Teams, and follows the far end when a renegotiation moves its
+//! media.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
-use snak_calls::camera::CameraSource;
+use snak_calls::camera::{CameraSource, camera_in_use, camera_names};
 use snak_calls::decode::{DecodingSink, LatestPicture, Picture};
-use snak_calls::devices::{EchoReference, Microphone, Speaker};
+use snak_calls::devices::{EchoReference, Microphone, Speaker, microphone_names, speaker_names};
 use snak_calls::encode::EncoderSettings;
 use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
 use snak_calls::media::{
-    AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, SwitchedSource, ToneSource,
-    VideoConfig, VideoSink, VideoSwitch, VideoTransport,
+    AudioSink, AudioSource, FarEnd, MediaSession, SessionConfig, SilenceSource, Stream,
+    SwitchedSource, ToneSource, VideoConfig, VideoSink, VideoSwitch, VideoTransport,
 };
 use snak_calls::sdp;
 use snak_calls::srtp::{self, SrtpKeyingMaterial};
 use snak_calls::turn::{RelayConfig, TurnTransport, gather_relay_candidate};
 use snak_calls::video::{self, AccessUnit, SvcConfig, VideoClock, Wrapping};
-use snak_chat::{CallId, ChatError, Event};
+use snak_chat::{CallDevices, CallId, ChatError, DeviceKind, Event};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use crate::call_audio::{CallSource, MicSlot};
+use crate::call_audio::{AnyMicrophone, CallSource, LiveSink, MicSlot};
 use crate::calls::{
-    Acceptance, AttachedCall, CallSignal, Callee, IncomingOffer, Negotiation, TeamsCalls,
+    Acceptance, AttachedCall, CallSignal, Callbacks, Callee, Caller, IncomingOffer, KeepAlive,
+    Leave, Negotiation, TeamsCalls,
 };
 use crate::client::TeamsClient;
 use crate::error::CoreError;
@@ -56,7 +60,7 @@ const HEARD_LEVEL: i16 = 1_000;
 const SOUND_TEST: &str = "Sound test";
 /// Offering video to Teams is unproven against a live call, so it stays
 /// off unless `SNAK_CALL_VIDEO=1` asks for it.
-pub(crate) fn offer_video() -> bool {
+fn offer_video() -> bool {
     std::env::var_os("SNAK_CALL_VIDEO").is_some_and(|v| v == "1")
 }
 
@@ -66,6 +70,9 @@ pub(crate) enum Stage {
     /// Waiting for the far end: to pick up a placed call, or to send its
     /// media for one we accepted with our own offer.
     Ringing,
+    /// Our answer to an inline offer is on its way and Teams hasn't taken
+    /// it yet, so the microphone stays closed as while ringing.
+    Answering,
     /// Accepted; ICE and media are starting.
     Connecting,
     Connected,
@@ -123,12 +130,34 @@ struct Active {
     end: Option<Url>,
     /// Where to turn the leg down when there is no `end` link to hang up.
     reject: Option<Url>,
+    /// How to leave the call's conversation, the web client's way to end
+    /// a call.
+    leave: Option<Leave>,
+    /// Us as this call's participant: one participant id for every
+    /// request about the call.
+    caller: Option<Caller>,
+    /// Answered from an inline offer: no participant of ours joined its
+    /// conversation, so the leg's `end` goes first.
+    end_first: bool,
+    /// Held while one of our answers to the far end's media is posted, so
+    /// they go out in order.
+    answers: Arc<tokio::sync::Mutex<()>>,
+    /// Counts the far end's offers; only the newest is applied.
+    generation: u64,
+    /// The newest offer that came before media ran, with its generation,
+    /// applied once media runs unless a newer one came meanwhile.
+    pending_offer: Option<(String, u64)>,
+    /// The ICE restart a renegotiation started; a newer offer or the end of
+    /// the call stops it.
+    restart: Option<tokio::task::AbortHandle>,
     /// What the far end's media looked like when the session started.
     remote: Option<RemoteSummary>,
     media: Option<MediaSession>,
     muted: bool,
     /// Opened on the first unmute once the call is answered, then kept.
     microphone: MicSlot,
+    /// Opened as media starts; replaced when another speaker is chosen.
+    speaker: SpeakerSlot,
     /// What the speaker played, for the microphone's echo canceller.
     echo: EchoReference,
     heard: Arc<AtomicU64>,
@@ -138,16 +167,28 @@ struct Active {
     video_up: bool,
     /// The audio SSRC our offer advertised, if it advertised one.
     audio_ssrc: Option<u32>,
+    /// What the far end's video looked like when its ICE connected.
+    remote_video: Option<RemoteSummary>,
+    /// Our ICE role once the first checks settled it; restarts keep it.
+    controlling: bool,
+    /// The periodic keep-alive to Teams, stopped when the call ends.
+    keep_alive: Option<tokio::task::AbortHandle>,
 }
 
 impl Active {
     /// Keeps the started media and applies the mute state as it is now:
     /// it may have changed while media was starting, when there was no
     /// session yet to tell.
-    fn install_media(&mut self, media: MediaSession) {
+    fn install_media(
+        &mut self,
+        media: MediaSession,
+        open: &MicrophoneOpener,
+        chosen: &Arc<Mutex<DeviceChoice>>,
+        trouble: DeviceTrouble,
+    ) {
         media.set_muted(self.muted);
         if wants_microphone(Stage::Connected, self.muted) {
-            open_microphone(&self.microphone, &self.echo);
+            open_microphone(open, &self.microphone, &self.echo, chosen, trouble);
         }
         self.media = Some(media);
         self.stage = Stage::Connected;
@@ -175,7 +216,14 @@ struct LocalVideo {
     /// Grows with every on or off, so a slow open that finishes after the
     /// user changed their mind is thrown away.
     camera_generation: u64,
+    /// `camera_generation`, readable without the call's lock, so a camera
+    /// open retrying on its own thread can tell it is no longer wanted. It
+    /// also moves when the call ends.
+    camera_ticket: Arc<AtomicU64>,
     camera_wanted: bool,
+    /// Which camera runs, as [`CameraResolver`] named it, so choosing
+    /// another name for the same device keeps it running.
+    camera_in_use: Option<String>,
 }
 
 #[derive(Default)]
@@ -233,41 +281,275 @@ impl AudioSink for LevelSink {
     }
 }
 
+/// Where a call's speaker lives, so one chosen mid-call can take over
+/// from the one the session started with. Clones share it.
+struct SpeakerSlot<S = Box<dyn LiveSink>>(Arc<Mutex<SpeakerState<S>>>);
+
+impl<S> Clone for SpeakerSlot<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S> Default for SpeakerSlot<S> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(SpeakerState {
+            speaker: None,
+            generation: 0,
+        })))
+    }
+}
+
+struct SpeakerState<S> {
+    speaker: Option<S>,
+    /// Grows with every open; zero until the first. An open that finishes
+    /// after a newer one started is thrown away.
+    generation: u64,
+}
+
+impl<S: Send + 'static> SpeakerSlot<S> {
+    /// Starts an open and returns its number for [`SpeakerSlot::install`].
+    fn begin(&self) -> u64 {
+        let mut state = lock(&self.0);
+        state.generation += 1;
+        state.generation
+    }
+
+    fn started(&self) -> bool {
+        lock(&self.0).generation > 0
+    }
+
+    /// Puts the speaker from open `generation` in place unless a newer open
+    /// started since, and forgets what the old one played so the echo
+    /// canceller only hears the new one. Returns what is left over, the
+    /// old speaker or the stale new one, for the caller to drop outside
+    /// the lock.
+    fn install(&self, generation: u64, speaker: S, echo: &EchoReference) -> Option<S> {
+        let mut state = lock(&self.0);
+        if state.generation != generation {
+            return Some(speaker);
+        }
+        let old = state.speaker.replace(speaker);
+        echo.clear();
+        old
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        lock(&self.0).generation == generation
+    }
+}
+
+/// Opens the chosen speaker, or the default, off the runtime, and installs
+/// it in `slot` unless a newer open overtook it. The choice is read once
+/// the open is under way, so one made meanwhile is never lost. When the
+/// new speaker can't open the old one keeps playing and the error comes
+/// back; an overtaken open counts as done.
+async fn open_speaker(
+    open: &SpeakerOpener,
+    slot: &SpeakerSlot,
+    echo: &EchoReference,
+    chosen: &Arc<Mutex<DeviceChoice>>,
+) -> Result<(), String> {
+    let open = open.clone();
+    open_speaker_with(slot, echo, chosen, move |echo, name| open(echo, name)).await
+}
+
+/// [`open_speaker`] for any kind of speaker.
+async fn open_speaker_with<S: Send + 'static>(
+    slot: &SpeakerSlot<S>,
+    echo: &EchoReference,
+    devices: &Arc<Mutex<DeviceChoice>>,
+    open: impl FnOnce(EchoReference, Option<String>) -> Result<S, String> + Send + 'static,
+) -> Result<(), String> {
+    let generation = slot.begin();
+    let name = lock(devices).get(DeviceKind::Speaker);
+    let recorder = echo.clone();
+    let opened = tokio::task::spawn_blocking(move || open(recorder, name))
+        .await
+        .map_err(|_| "speaker thread failed".to_string())
+        .and_then(|opened| opened);
+    let speaker = match opened {
+        Ok(speaker) => speaker,
+        Err(error) => {
+            tracing::debug!(%error, "call: no speaker");
+            return if slot.is_current(generation) {
+                Err(error)
+            } else {
+                Ok(())
+            };
+        }
+    };
+    let leftover = slot.install(generation, speaker, echo);
+    if leftover.is_some() {
+        tokio::task::spawn_blocking(move || drop(leftover));
+    }
+    Ok(())
+}
+
 /// Plays the far end on the speaker, when there is one, and counts what
 /// was heard for the log.
 struct CallSink {
     level: LevelSink,
-    speaker: Option<Speaker>,
+    speaker: SpeakerSlot,
 }
 
 impl AudioSink for CallSink {
     fn play(&mut self, frame: Vec<i16>) {
         self.level.play(frame.clone());
-        if self.speaker.as_ref().is_some_and(Speaker::is_lost) {
+        let mut state = lock(&self.speaker.0);
+        if state.speaker.as_ref().is_some_and(|s| s.is_lost()) {
             tracing::warn!("call: speaker lost; the far end is no longer played");
-            self.speaker = None;
+            state.speaker = None;
         }
-        if let Some(speaker) = self.speaker.as_mut() {
+        if let Some(speaker) = state.speaker.as_mut() {
             speaker.play(frame);
         }
     }
 }
 
-/// Whether the microphone should be open: unmuted, and the far end has
-/// answered, so it isn't on while the call rings.
+/// The devices the user chose, by name; `None` is the system default.
+#[derive(Default, Clone)]
+struct DeviceChoice {
+    microphone: Option<String>,
+    speaker: Option<String>,
+    camera: Option<String>,
+}
+
+impl DeviceChoice {
+    fn get(&self, kind: DeviceKind) -> Option<String> {
+        match kind {
+            DeviceKind::Microphone => self.microphone.clone(),
+            DeviceKind::Speaker => self.speaker.clone(),
+            DeviceKind::Camera => self.camera.clone(),
+        }
+    }
+
+    fn set(&mut self, kind: DeviceKind, name: Option<String>) {
+        let slot = match kind {
+            DeviceKind::Microphone => &mut self.microphone,
+            DeviceKind::Speaker => &mut self.speaker,
+            DeviceKind::Camera => &mut self.camera,
+        };
+        *slot = name;
+    }
+}
+
+/// Every microphone, speaker and camera the system lists. Blocks.
+fn list_devices() -> CallDevices {
+    CallDevices {
+        microphones: microphone_names(),
+        speakers: speaker_names(),
+        cameras: camera_names(),
+    }
+}
+
+/// Whether the microphone should be open: unmuted, and the call answered
+/// on both sides, so it isn't on while the call rings or our answer is
+/// still on its way.
 fn wants_microphone(stage: Stage, muted: bool) -> bool {
-    !muted && stage != Stage::Ringing
+    !muted && matches!(stage, Stage::Connecting | Stage::Connected)
 }
 
-fn open_microphone(slot: &MicSlot, echo: &EchoReference) {
-    let echo = echo.clone();
-    slot.ensure_open(move || Microphone::open(echo).map_err(|e| e.to_string()));
+/// Opens the chosen microphone, reading the choice once the slot is marked
+/// opening, so one made meanwhile is never lost.
+/// Tells the app that a device of a call didn't open. Never blocks, so
+/// device threads can use it.
+#[derive(Clone)]
+struct DeviceTrouble {
+    events: Option<mpsc::Sender<Event>>,
+    call: CallId,
 }
 
-/// Opens a camera on a call's clock, writing the self-view as it goes.
-/// Blocks, possibly for as long as the system's permission prompt.
-type CameraOpener =
-    Arc<dyn Fn(Arc<VideoClock>, LatestPicture) -> Result<CameraSource, String> + Send + Sync>;
+impl DeviceTrouble {
+    fn report(&self, message: &str) {
+        if let Some(events) = &self.events {
+            let _ = events.try_send(Event::CallDeviceFailed {
+                call: self.call.clone(),
+                message: message.into(),
+            });
+        }
+    }
+}
+
+const MICROPHONE_FAILED: &str = "The microphone didn't open, so the other side can't hear you";
+const SPEAKER_FAILED: &str = "No speaker opened, so you can't hear the other side";
+
+/// Opens the chosen microphone, reading the choice once the slot is marked
+/// opening, so one made meanwhile is never lost. A failure goes to the app.
+fn open_microphone(
+    open: &MicrophoneOpener,
+    slot: &MicSlot,
+    echo: &EchoReference,
+    chosen: &Arc<Mutex<DeviceChoice>>,
+    trouble: DeviceTrouble,
+) {
+    let (open, echo, chosen) = (open.clone(), echo.clone(), chosen.clone());
+    slot.ensure_open(move || {
+        let name = lock(&chosen).get(DeviceKind::Microphone);
+        let opened = open(echo, name);
+        if opened.is_err() {
+            trouble.report(MICROPHONE_FAILED);
+        }
+        opened
+    });
+}
+
+/// Opens the camera with the given name (or the default) on a call's
+/// clock, writing the self-view as it goes. Blocks, possibly for as long
+/// as the system's permission prompt.
+type CameraOpener = Arc<
+    dyn Fn(Option<String>, Arc<VideoClock>, LatestPicture) -> Result<CameraSource, String>
+        + Send
+        + Sync,
+>;
+
+/// Names the camera that opening the given choice would open (the chosen
+/// one while it is there, else the default), or `None` with no camera.
+/// Blocks.
+type CameraResolver = Arc<dyn Fn(Option<&str>) -> Option<String> + Send + Sync>;
+
+/// Opens the microphone with the given name (or the default), feeding the
+/// echo canceller from `EchoReference`. Blocks.
+type MicrophoneOpener =
+    Arc<dyn Fn(EchoReference, Option<String>) -> Result<AnyMicrophone, String> + Send + Sync>;
+/// Opens the speaker with the given name (or the default), recording what
+/// it plays into `EchoReference`. Blocks.
+type SpeakerOpener =
+    Arc<dyn Fn(EchoReference, Option<String>) -> Result<Box<dyn LiveSink>, String> + Send + Sync>;
+
+/// The devices a call opens, each by the name the user chose.
+#[derive(Clone)]
+struct Devices {
+    microphone: MicrophoneOpener,
+    speaker: SpeakerOpener,
+    camera: CameraOpener,
+    resolve_camera: CameraResolver,
+}
+
+impl Devices {
+    fn system() -> Self {
+        Self {
+            microphone: Arc::new(|echo, name| {
+                Microphone::open(echo, name)
+                    .map(|m| Box::new(m) as AnyMicrophone)
+                    .map_err(|e| e.to_string())
+            }),
+            speaker: Arc::new(|echo, name| {
+                Speaker::open(echo, name)
+                    .map(|s| Box::new(s) as Box<dyn LiveSink>)
+                    .map_err(|e| e.to_string())
+            }),
+            camera: Arc::new(|name, clock, preview| {
+                CameraSource::open(name, clock, Some(preview)).map_err(|e| e.to_string())
+            }),
+            resolve_camera: Arc::new(camera_in_use),
+        }
+    }
+}
+
+/// Opens of a camera chosen mid-call, and the wait between them.
+const CAMERA_REOPEN_TRIES: u32 = 4;
+const CAMERA_REOPEN_WAIT: Duration = Duration::from_millis(250);
 
 impl Active {
     /// Our answer to the far end's `offer`, on the transports we already
@@ -314,6 +596,10 @@ struct RingingCall {
     call_id: String,
     offer: Option<IncomingOffer>,
     rang: bool,
+    /// The caller was told this endpoint rings.
+    progress_sent: bool,
+    /// Us as this call's participant, once a request about it was made.
+    caller: Option<Caller>,
     since: Instant,
 }
 
@@ -330,6 +616,8 @@ impl Offers {
                     call_id: call_id.to_string(),
                     offer: None,
                     rang: false,
+                    progress_sent: false,
+                    caller: None,
                     since: now,
                 });
                 self.entries.len() - 1
@@ -360,6 +648,34 @@ impl Offers {
             .find(|e| e.call_id == call_id)?
             .offer
             .clone()
+    }
+
+    /// The offer's `progress` link, once per call: the first ask gets it,
+    /// later ones `None`, so the caller hears "ringing" once.
+    pub(crate) fn progress_once(&mut self, call_id: &str, now: Instant) -> Option<Url> {
+        self.expire(now);
+        let entry = self.entries.iter_mut().find(|e| e.call_id == call_id)?;
+        if entry.progress_sent {
+            return None;
+        }
+        let link = entry.offer.as_ref()?.links.progress.clone()?;
+        entry.progress_sent = true;
+        Some(link)
+    }
+
+    /// Us as the participant of ringing call `call_id`: the one made for
+    /// its first request, or a new one from `make` kept for the next.
+    pub(crate) fn caller(
+        &mut self,
+        call_id: &str,
+        now: Instant,
+        make: impl FnOnce() -> Caller,
+    ) -> Caller {
+        self.expire(now);
+        match self.entries.iter_mut().find(|e| e.call_id == call_id) {
+            Some(entry) => entry.caller.get_or_insert_with(make).clone(),
+            None => make(),
+        }
     }
 
     pub(crate) fn take(&mut self, call_id: &str, now: Instant) -> Option<IncomingOffer> {
@@ -404,6 +720,48 @@ impl Offers {
 struct Farewell {
     end: Option<Url>,
     reject: Option<Url>,
+    leave: Option<Leave>,
+    /// A placed call the callee never answered.
+    cancelled: bool,
+    /// Try the leg's `end` before leaving.
+    end_first: bool,
+}
+
+/// One way to tell Teams a call is over.
+#[derive(Debug)]
+enum Goodbye {
+    /// Leave the conversation, as the web client ends calls; `true` calls
+    /// off a placed call nobody answered (487).
+    Leave(Leave, bool),
+    /// Hang up through the leg's `end` link.
+    End(Url),
+    /// Turn down the leg of a call we were answering.
+    Reject(Url),
+}
+
+impl Farewell {
+    /// The ways to try, in order, until one works: leave first (the leg's
+    /// `end` first when `end_first`), and the reject link only without an
+    /// `end`.
+    fn goodbyes(self) -> Vec<Goodbye> {
+        let mut ways = Vec::new();
+        let leave = self
+            .leave
+            .map(|leave| Goodbye::Leave(leave, self.cancelled));
+        let leg = match (self.end, self.reject) {
+            (Some(end), _) => Some(Goodbye::End(end)),
+            (None, Some(reject)) => Some(Goodbye::Reject(reject)),
+            (None, None) => None,
+        };
+        if self.end_first {
+            ways.extend(leg);
+            ways.extend(leave);
+        } else {
+            ways.extend(leave);
+            ways.extend(leg);
+        }
+        ways
+    }
 }
 
 /// An offer Teams sent before we accepted, answered with an SDP answer.
@@ -414,6 +772,7 @@ struct InlineOffer {
     video: bool,
     end: Option<Url>,
     reject: Option<Url>,
+    leave: Option<Leave>,
 }
 
 /// How a ringing call gets answered.
@@ -539,7 +898,9 @@ impl Gathered {
                     self_view: LatestPicture::default(),
                     clock,
                     camera_generation: 0,
+                    camera_ticket: Arc::default(),
                     camera_wanted: false,
+                    camera_in_use: None,
                 })
             }
             _ => None,
@@ -559,23 +920,38 @@ impl Gathered {
             direction,
             end: None,
             reject: None,
+            leave: None,
+            caller: None,
+            end_first: false,
+            answers: Arc::default(),
+            generation: 0,
+            pending_offer: None,
+            restart: None,
             remote: None,
             media: None,
             muted: false,
             microphone: MicSlot::default(),
+            speaker: SpeakerSlot::default(),
             echo: EchoReference::default(),
             heard: Arc::new(AtomicU64::new(0)),
             video,
             video_up: false,
             audio_ssrc: self.audio_ssrc,
+            remote_video: None,
+            controlling: direction == Direction::Placed,
+            keep_alive: None,
         })
     }
 }
 
 /// Opens the media sockets and finds our candidates: host, and the public
 /// address when Teams' TURN service answers STUN.
-async fn gather(calls: &TeamsCalls, with_video: bool) -> Result<Gathered, ChatError> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
+async fn gather(
+    calls: &TeamsCalls,
+    with_video: bool,
+    bind_ip: IpAddr,
+) -> Result<Gathered, ChatError> {
+    let socket = UdpSocket::bind((bind_ip, 0))
         .await
         .map_err(|e| other(format!("cannot open a media socket: {e}")))?;
     let local_addr = socket
@@ -609,7 +985,7 @@ async fn gather(calls: &TeamsCalls, with_video: bool) -> Result<Gathered, ChatEr
         .first()
         .map_or_else(sdp::get_local_ip, |c| c.address.clone());
     let video = if with_video {
-        let (socket, candidates) = open_video_socket().await?;
+        let (socket, candidates) = open_video_socket(bind_ip).await?;
         let port = socket
             .local_addr()
             .map_err(|e| other(format!("video socket has no address: {e}")))?
@@ -644,14 +1020,24 @@ pub(crate) struct CallControl {
     events: Mutex<Option<mpsc::Sender<Event>>>,
     calls: Mutex<Option<Arc<TeamsCalls>>>,
     offers: Mutex<Offers>,
-    open_camera: CameraOpener,
+    devices: Devices,
+    /// Where media sockets listen; every interface outside tests.
+    media_ip: IpAddr,
+    /// Whether calls offer and take video.
+    video: bool,
+    answer_timeout: Duration,
+    /// How often an active call's keep-alive goes, in place of what the
+    /// leg asked for; only tests set it.
+    keep_alive_every: Option<Duration>,
+    camera_opening: tokio::sync::Mutex<()>,
+    /// Shared with device opens in flight, which read it once they are
+    /// marked as opening, so a choice made meanwhile is never lost.
+    chosen: Arc<Mutex<DeviceChoice>>,
 }
 
 impl Default for CallControl {
     fn default() -> Self {
-        Self::with_camera(Arc::new(|clock, preview| {
-            CameraSource::open_default(clock, Some(preview)).map_err(|e| e.to_string())
-        }))
+        Self::with_devices(Devices::system())
     }
 }
 
@@ -662,6 +1048,14 @@ enum CameraStep {
         generation: u64,
         clock: Arc<VideoClock>,
         self_view: LatestPicture,
+    },
+    /// Another camera was chosen while one runs: which one runs, by the
+    /// name [`CameraResolver`] gave when it opened.
+    Restart {
+        generation: u64,
+        clock: Arc<VideoClock>,
+        self_view: LatestPicture,
+        running: Option<String>,
     },
 }
 
@@ -690,14 +1084,130 @@ fn other(message: impl Into<String>) -> ChatError {
 }
 
 impl CallControl {
-    fn with_camera(open_camera: CameraOpener) -> Self {
+    fn with_devices(devices: Devices) -> Self {
         Self {
             active: Mutex::default(),
             events: Mutex::default(),
             calls: Mutex::default(),
             offers: Mutex::default(),
-            open_camera,
+            devices,
+            media_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            video: offer_video(),
+            answer_timeout: ANSWER_TIMEOUT,
+            keep_alive_every: None,
+            camera_opening: tokio::sync::Mutex::default(),
+            chosen: Arc::default(),
         }
+    }
+
+    fn trouble(&self, call: &CallId) -> DeviceTrouble {
+        DeviceTrouble {
+            events: lock(&self.events).clone(),
+            call: call.clone(),
+        }
+    }
+
+    fn device(&self, kind: DeviceKind) -> Option<String> {
+        lock(&self.chosen).get(kind)
+    }
+
+    /// Every device the system lists, read on a blocking thread.
+    pub(crate) async fn list_devices(&self) -> Result<CallDevices, ChatError> {
+        tokio::task::spawn_blocking(list_devices)
+            .await
+            .map_err(|_| other("device listing failed"))
+    }
+
+    /// Uses the device called `name` (`None`: the default) for `kind` from
+    /// now on. In a running call only that device is reopened: the
+    /// microphone if it was opened, the speaker once media started, the
+    /// camera if it is on.
+    pub(crate) async fn set_device(
+        &self,
+        kind: DeviceKind,
+        name: Option<String>,
+    ) -> Result<(), ChatError> {
+        let previous = {
+            let mut devices = lock(&self.chosen);
+            let previous = devices.get(kind);
+            devices.set(kind, name.clone());
+            previous
+        };
+        tracing::debug!(
+            device = kind.label(),
+            default = name.is_none(),
+            "call: device chosen"
+        );
+        let switched = self.reopen_device(kind).await;
+        if switched.is_err() {
+            let mut devices = lock(&self.chosen);
+            if devices.get(kind) == name {
+                devices.set(kind, previous);
+            }
+        }
+        switched
+    }
+
+    /// Reopens the device of `kind` in a running call on the current
+    /// choice; see [`CallControl::set_device`].
+    async fn reopen_device(&self, kind: DeviceKind) -> Result<(), ChatError> {
+        match kind {
+            DeviceKind::Microphone => {
+                let answer = lock(&self.active).as_ref().and_then(|active| {
+                    let echo = active.echo.clone();
+                    let (open, chosen) = (self.devices.microphone.clone(), self.chosen.clone());
+                    active.microphone.reopen(move || {
+                        let name = lock(&chosen).get(DeviceKind::Microphone);
+                        open(echo, name)
+                    })
+                });
+                match answer {
+                    Some(answer) => answer
+                        .await
+                        .map_err(|_| other("microphone thread failed"))?
+                        .map_err(|e| other(format!("that microphone didn't open: {e}"))),
+                    None => Ok(()),
+                }
+            }
+            DeviceKind::Speaker => {
+                let running = lock(&self.active)
+                    .as_ref()
+                    .filter(|a| a.speaker.started())
+                    .map(|a| (a.speaker.clone(), a.echo.clone()));
+                match running {
+                    Some((slot, echo)) => {
+                        open_speaker(&self.devices.speaker, &slot, &echo, &self.chosen)
+                            .await
+                            .map_err(|e| other(format!("that speaker didn't open: {e}")))
+                    }
+                    None => Ok(()),
+                }
+            }
+            DeviceKind::Camera => {
+                let on = lock(&self.active)
+                    .as_ref()
+                    .filter(|a| a.video.as_ref().is_some_and(|v| v.camera_wanted))
+                    .map(|a| a.id.clone());
+                match on {
+                    Some(id) => self.switch_camera(&id, true, true).await,
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn with_camera(camera: CameraOpener, resolve_camera: CameraResolver) -> Self {
+        Self::with_devices(Devices {
+            camera,
+            resolve_camera,
+            ..Devices::system()
+        })
+    }
+
+    /// Whether calls offer and take video.
+    pub(crate) fn offers_video(&self) -> bool {
+        self.video
     }
 
     pub(crate) fn set_events(&self, events: mpsc::Sender<Event>) {
@@ -737,10 +1247,10 @@ impl CallControl {
         }
         let calls = self.teams_calls(client)?;
         let tone = matches!(callee, Callee::EchoBot);
-        let gathered = gather(&calls, offer_video() && !tone).await?;
+        let gathered = gather(&calls, self.video && !tone, self.media_ip).await?;
         let (offer_sdp, crypto) = gathered.offer();
         let id = CallId(random_uuid());
-        let active = gathered.into_active(
+        let mut active = gathered.into_active(
             id.clone(),
             with,
             tone,
@@ -748,20 +1258,50 @@ impl CallControl {
             Direction::Placed,
             crypto,
         )?;
-        self.install(active)?;
         let caller = calls.caller();
+        active.caller = Some(caller.clone());
+        self.install(active)?;
         tracing::debug!(
             sound_test = tone,
-            video = offer_video() && !tone,
+            video = self.video && !tone,
             "call: placing"
         );
-        if let Err(e) = calls
+        let placed = match calls
             .place_call(&caller, &session, &callee, &offer_sdp)
             .await
         {
-            tracing::warn!(error = %kind(&e), "call: placing failed");
-            self.discard(&id);
-            return Err(e.into());
+            Ok(placed) => placed,
+            Err(e) => {
+                tracing::warn!(error = %kind(&e), "call: placing failed");
+                self.discard(&id);
+                return Err(e.into());
+            }
+        };
+        let leave = placed
+            .leave
+            .clone()
+            .map(|url| Leave::new(url, &caller, &Callbacks::new(&session)));
+        if leave.is_none() {
+            tracing::debug!("call: no leave link; a hang-up before the answer stays local");
+        }
+        let hung_up_meanwhile = {
+            let mut active = lock(&self.active);
+            match active.as_mut().filter(|a| a.id == id) {
+                Some(active) => {
+                    active.leave.clone_from(&leave);
+                    false
+                }
+                None => true,
+            }
+        };
+        if hung_up_meanwhile {
+            tracing::debug!("call: hung up while placing; calling it off");
+            if let Some(leave) = &leave
+                && let Err(e) = calls.leave(leave, true).await
+            {
+                tracing::debug!(error = %kind(&e), "call: calling off failed");
+            }
+            return Err(other("the call was hung up"));
         }
         tracing::debug!("call: placed; waiting for the far end");
         self.end_if_unanswered(client, id.clone());
@@ -781,8 +1321,11 @@ impl CallControl {
     /// already knows failed.
     fn discard(&self, id: &CallId) {
         let mut active = lock(&self.active);
-        if active.as_ref().is_some_and(|a| &a.id == id) {
-            active.take();
+        if active.as_ref().is_some_and(|a| &a.id == id)
+            && let Some(gone) = active.take()
+            && let Some(keep_alive) = gone.keep_alive
+        {
+            keep_alive.abort();
         }
     }
 
@@ -805,6 +1348,115 @@ impl CallControl {
                 caller,
                 group,
             })
+    }
+
+    /// Tells the caller this endpoint rings, once per call, when its offer
+    /// carried a `progress` link and Snak can answer it: not a group call,
+    /// and no call already running. Failing only costs the caller's
+    /// "ringing" hint, so it is logged and otherwise ignored.
+    pub(crate) fn tell_caller_ringing(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        session: Option<PushSession>,
+        call_id: &str,
+    ) {
+        let Some(session) = session else {
+            tracing::debug!("call: not connected to push; ringing not reported");
+            return;
+        };
+        let Ok(calls) = self.teams_calls(client) else {
+            return;
+        };
+        let Some((link, caller)) = self.ringing_report(call_id, || calls.caller()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            match calls.ringing(&caller, &session, &link).await {
+                Ok(()) => tracing::debug!("call: told the caller it rings here"),
+                Err(e) => tracing::debug!(error = %kind(&e), "call: ringing not reported"),
+            }
+        });
+    }
+
+    /// Where and as whom to report that `call_id` rings, once, and only for
+    /// a call Snak can answer: one-on-one, with no call already running.
+    fn ringing_report(
+        &self,
+        call_id: &str,
+        make: impl FnOnce() -> Caller,
+    ) -> Option<(Url, Caller)> {
+        if lock(&self.active).is_some() {
+            tracing::debug!("call: busy; ringing not reported");
+            return None;
+        }
+        let mut offers = lock(&self.offers);
+        let now = Instant::now();
+        if offers.peek(call_id, now).is_none_or(|o| o.group) {
+            return None;
+        }
+        let link = offers.progress_once(call_id, now)?;
+        Some((link, offers.caller(call_id, now, make)))
+    }
+
+    /// Keeps the active call `id` alive with Teams until it ends.
+    fn keep_alive(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        id: &CallId,
+        keep_alive: Option<KeepAlive>,
+    ) {
+        let Some(keep_alive) = keep_alive else {
+            tracing::debug!("call: no call leg to keep alive");
+            return;
+        };
+        let Ok(calls) = self.teams_calls(client) else {
+            return;
+        };
+        let every = self.keep_alive_every.unwrap_or(keep_alive.every);
+        tracing::debug!(every_secs = every.as_secs(), "call: keep-alive scheduled");
+        self.spawn_keep_alive(id, every, move || {
+            let (calls, keep_alive) = (calls.clone(), keep_alive.clone());
+            async move { calls.keep_alive(&keep_alive).await }
+        });
+    }
+
+    /// Runs `send` every `every` while `id` is the active call, until it
+    /// ends or the leg is gone. The task's handle lives on the call, so
+    /// ending the call stops it.
+    fn spawn_keep_alive<S, F>(self: &Arc<Self>, id: &CallId, every: Duration, send: S)
+    where
+        S: Fn() -> F + Send + 'static,
+        F: Future<Output = Result<(), CoreError>> + Send,
+    {
+        let control = self.clone();
+        let call = id.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let current = lock(&control.active).as_ref().is_some_and(|a| a.id == call);
+                if !current {
+                    return;
+                }
+                let result = send().await;
+                match &result {
+                    Ok(()) => tracing::debug!("call: keep-alive sent"),
+                    Err(e) => tracing::warn!(error = %kind(e), "call: keep-alive failed"),
+                }
+                if !keep_alive_goes_on(&result) {
+                    tracing::debug!("call: the call leg is gone; keep-alive stopped");
+                    return;
+                }
+            }
+        });
+        let mut active = lock(&self.active);
+        match active.as_mut().filter(|a| &a.id == id) {
+            Some(active) => {
+                if let Some(previous) = active.keep_alive.replace(task.abort_handle()) {
+                    previous.abort();
+                }
+            }
+            None => task.abort(),
+        }
     }
 
     /// A call stopped ringing here. If it ended while Snak was answering
@@ -847,9 +1499,17 @@ impl CallControl {
             ));
         }
         let calls = self.teams_calls(client)?;
+        let caller = lock(&self.offers).caller(&call.0, Instant::now(), || calls.caller());
         let mut reject = offer.links.reject.clone();
         let result = self
-            .answer_offer(client, &session, call, &calls, &offer, &mut reject)
+            .answer_offer(
+                client,
+                &session,
+                call,
+                &calls,
+                &offer,
+                (&caller, &mut reject),
+            )
             .await;
         lock(&self.offers).forget(&call.0);
         if result.is_err() && !self.stopped_meanwhile(call) {
@@ -873,8 +1533,11 @@ impl CallControl {
         call: &CallId,
         calls: &TeamsCalls,
         offer: &IncomingOffer,
-        reject: &mut Option<Url>,
+        (caller, reject): (&Caller, &mut Option<Url>),
     ) -> Result<(), ChatError> {
+        let callbacks = Callbacks::new(session);
+        let leave_for =
+            |link: Option<&Url>| link.map(|url| Leave::new(url.clone(), caller, &callbacks));
         let route = match offer.sdp_offer.clone() {
             Some(sdp) => Route::Inline(InlineOffer {
                 sdp,
@@ -883,15 +1546,13 @@ impl CallControl {
                 video: offer.video,
                 end: offer.links.end.clone(),
                 reject: offer.links.reject.clone(),
+                leave: leave_for(None),
             }),
             None => {
-                let attached = calls
-                    .attach(&calls.caller(), session, offer)
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(error = %kind(&e), "call: attaching failed");
-                        ChatError::from(e)
-                    })?;
+                let attached = calls.attach(caller, session, offer).await.map_err(|e| {
+                    tracing::warn!(error = %kind(&e), "call: attaching failed");
+                    ChatError::from(e)
+                })?;
                 if attached.reject.is_some() {
                     reject.clone_from(&attached.reject);
                 }
@@ -903,16 +1564,28 @@ impl CallControl {
                         video: attached.video || offer.video,
                         end: None,
                         reject: reject.clone(),
+                        leave: leave_for(attached.leave.as_ref()),
                     }),
                     None => Route::Attached(attached),
                 }
             }
         };
         match route {
-            Route::Inline(inline) => self.answer_inline(client, call, calls, inline).await,
-            Route::Attached(attached) => {
-                self.accept_attached(client, session, call, calls, &attached, offer.video)
+            Route::Inline(inline) => {
+                self.answer_inline(client, call, calls, caller, inline)
                     .await
+            }
+            Route::Attached(attached) => {
+                let leave = leave_for(attached.leave.as_ref());
+                self.accept_attached(
+                    client,
+                    session,
+                    call,
+                    calls,
+                    &attached,
+                    (caller, leave, offer.video),
+                )
+                .await
             }
         }
     }
@@ -931,25 +1604,25 @@ impl CallControl {
         client: &Arc<TeamsClient>,
         id: &CallId,
         calls: &TeamsCalls,
+        caller: &Caller,
         offer: InlineOffer,
     ) -> Result<(), ChatError> {
-        let video_offered = offer.video
-            && sdp::parse_sdp_offer(&offer.sdp)
-                .ok()
-                .and_then(|info| info.video?.h264)
-                .is_some();
-        let gathered = gather(calls, offer_video() && video_offered).await?;
+        let video_offered = offers_live_video(offer.video, &offer.sdp);
+        let gathered = gather(calls, self.video && video_offered, self.media_ip).await?;
         let crypto = gathered.answer_crypto();
         let mut active = gathered.into_active(
             id.clone(),
             String::new(),
             false,
-            Stage::Connecting,
+            Stage::Answering,
             Direction::Answered,
             crypto,
         )?;
         active.end = offer.end.clone();
         active.reject = offer.reject.clone();
+        active.leave = offer.leave.clone();
+        active.caller = Some(caller.clone());
+        active.end_first = true;
         let answer = active
             .answer_to(&offer.sdp)
             .map_err(|e| other(format!("cannot answer this call: {e}")))?;
@@ -957,7 +1630,7 @@ impl CallControl {
         self.install(active)?;
         self.check_still_ringing(id)?;
         tracing::debug!(video, "call: answering an inline offer");
-        if let Err(e) = calls
+        let leg = match calls
             .answer(
                 offer.media_answer.as_ref(),
                 offer.acceptance.as_ref(),
@@ -966,10 +1639,26 @@ impl CallControl {
             )
             .await
         {
-            tracing::warn!(error = %kind(&e), "call: answering failed");
-            self.discard(id);
-            return Err(e.into());
+            Ok(leg) => {
+                tracing::info!(
+                    call_leg = leg.call_leg.is_some(),
+                    keep_alive_interval = leg.keep_alive.is_some(),
+                    "call: inline acceptance answered"
+                );
+                leg
+            }
+            Err(e) => {
+                tracing::warn!(error = %kind(&e), "call: answering failed");
+                self.discard(id);
+                return Err(e.into());
+            }
+        };
+        if let Some(active) = lock(&self.active).as_mut().filter(|a| &a.id == id)
+            && active.end.is_none()
+        {
+            active.end = leg.end_url();
         }
+        self.keep_alive(client, id, leg.keep_alive());
         self.check_still_ringing(id)?;
         let control = self.clone();
         let client = client.clone();
@@ -987,9 +1676,14 @@ impl CallControl {
         id: &CallId,
         calls: &TeamsCalls,
         attached: &AttachedCall,
-        video_offered: bool,
+        (caller, leave, video_offered): (&Caller, Option<Leave>, bool),
     ) -> Result<(), ChatError> {
-        let gathered = gather(calls, offer_video() && (attached.video || video_offered)).await?;
+        let gathered = gather(
+            calls,
+            self.video && (attached.video || video_offered),
+            self.media_ip,
+        )
+        .await?;
         let (offer_sdp, crypto) = gathered.offer();
         let mut active = gathered.into_active(
             id.clone(),
@@ -1000,18 +1694,21 @@ impl CallControl {
             crypto,
         )?;
         active.reject = attached.reject.clone();
+        active.leave = leave;
+        active.caller = Some(caller.clone());
         let video = active.video.is_some();
         self.install(active)?;
         self.check_still_ringing(id)?;
         tracing::debug!(video, "call: accepting with our offer");
         match calls
-            .accept_with_offer(&calls.caller(), session, attached, &offer_sdp, video)
+            .accept_with_offer(caller, session, attached, &offer_sdp, video)
             .await
         {
             Ok(leg) => {
                 if let Some(active) = lock(&self.active).as_mut().filter(|a| &a.id == id) {
                     active.end = leg.end_url();
                 }
+                self.keep_alive(client, id, leg.keep_alive());
             }
             Err(e) => {
                 tracing::warn!(error = %kind(&e), "call: accepting failed");
@@ -1054,8 +1751,9 @@ impl CallControl {
     fn end_if_unanswered(self: &Arc<Self>, client: &Arc<TeamsClient>, id: CallId) {
         let control = self.clone();
         let client = client.clone();
+        let timeout = self.answer_timeout;
         tokio::spawn(async move {
-            tokio::time::sleep(ANSWER_TIMEOUT).await;
+            tokio::time::sleep(timeout).await;
             let still_ringing = lock(&control.active)
                 .as_ref()
                 .is_some_and(|a| a.id == id && a.stage == Stage::Ringing);
@@ -1114,27 +1812,19 @@ impl CallControl {
                     self.hang_up(client, &id).await.ok();
                     return;
                 };
+                self.keep_alive(client, &id, acceptance.keep_alive());
                 self.connect_or_hang_up(client, &id, answer).await;
             }
             (step @ (Step::Connect | Step::Renegotiate), CallSignal::Negotiation(negotiation)) => {
                 tracing::debug!(?step, "call: the far end sent its media");
-                if step == Step::Renegotiate {
-                    self.compare_with_session(&id, &negotiation.sdp_offer);
-                }
-                let answered = self
-                    .answer_negotiation(client, session.as_ref(), &id, &negotiation)
+                let give_up = self
+                    .negotiate(Some(client), &id, step, &negotiation.sdp_offer, || {
+                        self.answer_negotiation(client, session.as_ref(), &id, &negotiation)
+                    })
                     .await;
-                match (step, answered) {
-                    (Step::Connect, Ok(())) => {
-                        self.connect_or_hang_up(client, &id, negotiation.sdp_offer)
-                            .await;
-                    }
-                    (Step::Connect, Err(e)) => {
-                        tracing::warn!(error = %e, "call: connecting failed");
-                        self.hang_up(client, &id).await.ok();
-                    }
-                    (_, Err(e)) => tracing::warn!(error = %e, "call: renegotiation not answered"),
-                    (_, Ok(())) => {}
+                if let Some(e) = give_up {
+                    tracing::warn!(error = %e, "call: lost the far end's media");
+                    self.hang_up(client, &id).await.ok();
                 }
             }
             (_, CallSignal::Rejected(end) | CallSignal::Ended(end)) => {
@@ -1149,27 +1839,242 @@ impl CallControl {
         }
     }
 
-    /// Warns when a renegotiation moves the far end's media away from what
-    /// the running session uses; the session keeps going on the old values.
-    fn compare_with_session(&self, id: &CallId, offer: &str) {
+    /// Answers the far end's media with `answer` and acts on it. A first
+    /// offer connects the call. A renegotiation puts the far end's new key
+    /// in as the answer goes out (the old one stays valid until the new one
+    /// proves itself), then restarts ICE in the background when the far end
+    /// moved. Answers go out in order, one call's at a time; only the
+    /// newest offer is applied, and its restart replaces any older one.
+    /// Returns why the call should end, if it should; the caller hangs up.
+    async fn negotiate<A, F>(
+        self: &Arc<Self>,
+        client: Option<&Arc<TeamsClient>>,
+        id: &CallId,
+        step: Step,
+        offer: &str,
+        answer: A,
+    ) -> Option<String>
+    where
+        A: FnOnce() -> F,
+        F: Future<Output = Result<(), String>>,
+    {
+        let answers = lock(&self.active)
+            .as_ref()
+            .filter(|a| &a.id == id)?
+            .answers
+            .clone();
+        let _turn = answers.lock().await;
+        let generation = self.supersede(id)?;
+        if step == Step::Connect {
+            let answered = post_in_time(answer()).await;
+            drop(_turn);
+            if let Err(e) = answered {
+                return Some(e);
+            }
+            if let Err(e) = self.connect(id, offer).await {
+                return Some(e);
+            }
+            self.apply_pending(client, id);
+            return None;
+        }
+        let restarts = self.prepare_renegotiation(id, offer, generation);
+        if let Err(e) = post_in_time(answer()).await {
+            tracing::warn!(error = %e, "call: renegotiation not answered; following it anyway");
+        }
+        drop(_turn);
+        if let Some(restarts) = restarts {
+            self.start_restarts(client.cloned(), id, generation, restarts);
+        }
+        None
+    }
+
+    /// A newer offer from the far end: counts it and stops any ICE restart
+    /// an older one started, at once, so it can't move the path anymore.
+    /// Returns the offer's generation, or `None` when the call is gone.
+    fn supersede(&self, id: &CallId) -> Option<u64> {
+        let mut active = lock(&self.active);
+        let active = active.as_mut().filter(|a| &a.id == id)?;
+        active.generation += 1;
+        if let Some(restart) = active.restart.take() {
+            restart.abort();
+        }
+        if let Some(media) = &active.media {
+            let far = media.far_end();
+            far.cancel_restart(Stream::Audio);
+            far.cancel_restart(Stream::Video);
+        }
+        Some(active.generation)
+    }
+
+    /// Applies the newest offer that came while media was starting.
+    fn apply_pending(self: &Arc<Self>, client: Option<&Arc<TeamsClient>>, id: &CallId) {
+        let pending = lock(&self.active)
+            .as_mut()
+            .filter(|a| &a.id == id)
+            .and_then(|a| a.pending_offer.take());
+        let Some((offer, generation)) = pending else {
+            return;
+        };
+        tracing::debug!("call: applying the far end's media that came while connecting");
+        if let Some(restarts) = self.prepare_renegotiation(id, &offer, generation) {
+            self.start_restarts(client.cloned(), id, generation, restarts);
+        }
+    }
+
+    /// The part of renegotiation `generation` that can't wait: the far
+    /// end's new key goes in now. Returns the ICE restarts left to do, or
+    /// `None` when there are none, the offer is stale, or media isn't
+    /// running yet (then the offer waits for it). Older restarts were
+    /// already stopped by [`Self::supersede`] when the offer came.
+    fn prepare_renegotiation(&self, id: &CallId, offer: &str, generation: u64) -> Option<Restarts> {
         let Ok(newer) = RemoteMedia::from_sdp(offer) else {
             tracing::debug!("call: renegotiation without usable audio");
-            return;
+            return None;
         };
-        let active = lock(&self.active);
-        let Some(running) = active
-            .as_ref()
-            .filter(|a| &a.id == id)
-            .and_then(|a| a.remote.as_ref())
-        else {
-            return;
+        let mut active = lock(&self.active);
+        let active = active.as_mut().filter(|a| &a.id == id)?;
+        if generation != active.generation {
+            tracing::debug!("call: a newer offer came meanwhile; this one is skipped");
+            return None;
+        }
+        let Some(far) = active.media.as_ref().map(MediaSession::far_end) else {
+            tracing::debug!("call: renegotiation before media runs; kept for then");
+            active.pending_offer = Some((offer.to_string(), generation));
+            return None;
         };
-        let changes = running.changes(&RemoteSummary::of(&newer));
-        if !changes.is_empty() {
-            tracing::warn!(
-                ?changes,
-                "call: the far end's media changed; the session keeps the old one"
-            );
+        let mut restarts = Restarts {
+            far: far.clone(),
+            jobs: Vec::new(),
+        };
+        if let Some(running) = active.remote.as_mut() {
+            let summary = RemoteSummary::of(&newer);
+            let target = Target {
+                newer: &summary,
+                ice: &newer.ice,
+                key: &newer.key,
+                candidates: &newer.candidates,
+            };
+            restarts.jobs.extend(prepare_stream(
+                &far,
+                Stream::Audio,
+                running,
+                target,
+                (&active.local_ice, active.controlling),
+            ));
+        }
+        let video_ice = active.video.as_ref().map(|v| v.ice.clone());
+        if let (Some(running), Some(local), true) =
+            (active.remote_video.as_mut(), video_ice, far.has_video())
+        {
+            match RemoteVideo::from_sdp(offer) {
+                Some(video) => {
+                    let summary = RemoteSummary::new(&video.ice, &video.key, &video.candidates);
+                    let target = Target {
+                        newer: &summary,
+                        ice: &video.ice,
+                        key: &video.key,
+                        candidates: &video.candidates,
+                    };
+                    restarts.jobs.extend(prepare_stream(
+                        &far,
+                        Stream::Video,
+                        running,
+                        target,
+                        (&local, active.controlling),
+                    ));
+                }
+                None => tracing::debug!("call: renegotiation has no usable video; video stays put"),
+            }
+        }
+        (!restarts.jobs.is_empty()).then_some(restarts)
+    }
+
+    /// Runs renegotiation `generation`'s ICE restarts in the background.
+    /// A newer offer or the end of the call aborts them. When audio's
+    /// restart fails and the far end no longer lists the address we send
+    /// to, the call ends (telling Teams when there is a `client`).
+    fn start_restarts(
+        self: &Arc<Self>,
+        client: Option<Arc<TeamsClient>>,
+        id: &CallId,
+        generation: u64,
+        restarts: Restarts,
+    ) {
+        let control = self.clone();
+        let call = id.clone();
+        let task = tokio::spawn(async move {
+            for job in restarts.jobs {
+                let stream = job.stream;
+                tracing::info!(?stream, "call: the far end moved; restarting ICE");
+                let restarted = match IceAgent::new(job.local_ice, job.remote_ice, job.controlling)
+                {
+                    Ok(agent) => restarts
+                        .far
+                        .restart_ice(stream, agent, &job.candidates)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                };
+                let lost = {
+                    let mut active = lock(&control.active);
+                    let Some(active) = active
+                        .as_mut()
+                        .filter(|a| a.id == call && a.generation == generation)
+                    else {
+                        return;
+                    };
+                    let running = match stream {
+                        Stream::Audio => active.remote.as_mut(),
+                        Stream::Video => active.remote_video.as_mut(),
+                    };
+                    if restarted {
+                        tracing::info!(?stream, "call: ICE restarted on the far end's new path");
+                        if let Some(running) = running {
+                            running.ice = job.newer.ice.clone();
+                            running.candidates = job.newer.candidates.clone();
+                        }
+                        false
+                    } else {
+                        let lost = restarts
+                            .far
+                            .remote_addr(stream)
+                            .is_ok_and(|addr| !job.newer.lists(addr));
+                        tracing::warn!(
+                            ?stream,
+                            lost,
+                            "call: ICE restart failed; keeping the current path"
+                        );
+                        if lost && stream == Stream::Audio {
+                            active.restart.take();
+                        }
+                        lost
+                    }
+                };
+                if lost && stream == Stream::Audio {
+                    tracing::warn!("call: the far end moved out of reach; ending the call");
+                    match &client {
+                        Some(client) => {
+                            control.hang_up(client, &call).await.ok();
+                        }
+                        None => {
+                            control.finish(&call).await;
+                        }
+                    }
+                    return;
+                }
+            }
+        });
+        let mut active = lock(&self.active);
+        match active
+            .as_mut()
+            .filter(|a| &a.id == id && a.generation == generation)
+        {
+            Some(active) => {
+                if let Some(previous) = active.restart.replace(task.abort_handle()) {
+                    previous.abort();
+                }
+            }
+            None => task.abort(),
         }
     }
 
@@ -1196,13 +2101,16 @@ impl CallControl {
         id: &CallId,
         negotiation: &Negotiation,
     ) -> Result<(), String> {
-        let answer = {
+        let (answer, caller) = {
             let active = lock(&self.active);
             let active = active
                 .as_ref()
                 .filter(|a| &a.id == id)
                 .ok_or("call went away")?;
-            active.answer_to(&negotiation.sdp_offer)?
+            (
+                active.answer_to(&negotiation.sdp_offer)?,
+                active.caller.clone(),
+            )
         };
         let video = sdp::accepts_video(&answer);
         let link = negotiation
@@ -1211,18 +2119,27 @@ impl CallControl {
             .ok_or("the far end's media came without a mediaAnswer link")?;
         let session = session.ok_or("not connected to Teams push")?;
         let calls = self.teams_calls(client).map_err(|e| e.to_string())?;
+        let caller = caller.unwrap_or_else(|| calls.caller());
         calls
-            .answer_negotiation(&calls.caller(), session, link, &answer, video)
+            .answer_negotiation(&caller, session, link, &answer, video)
             .await
             .map_err(|e| format!("answering the far end's media failed: {}", kind(&e)))?;
         tracing::debug!("call: answered the far end's media");
         Ok(())
     }
 
-    async fn connect_or_hang_up(&self, client: &Arc<TeamsClient>, id: &CallId, remote_sdp: String) {
-        if let Err(e) = self.connect(id, &remote_sdp).await {
-            tracing::warn!(error = %e, "call: connecting failed");
-            self.hang_up(client, id).await.ok();
+    async fn connect_or_hang_up(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        id: &CallId,
+        remote_sdp: String,
+    ) {
+        match self.connect(id, &remote_sdp).await {
+            Ok(()) => self.apply_pending(Some(client), id),
+            Err(e) => {
+                tracing::warn!(error = %e, "call: connecting failed");
+                self.hang_up(client, id).await.ok();
+            }
         }
     }
 
@@ -1263,7 +2180,7 @@ impl CallControl {
 
         let ice_for_media =
             IceAgent::new(local_ice, remote.ice, controlling).map_err(|e| e.to_string())?;
-        let (tone, heard, muted, microphone, echo, local_video, audio_ssrc) = {
+        let (tone, heard, muted, microphone, speaker, echo, local_video, audio_ssrc) = {
             let active = lock(&self.active);
             let active = active
                 .as_ref()
@@ -1283,6 +2200,7 @@ impl CallControl {
                 active.heard.clone(),
                 active.muted,
                 active.microphone.clone(),
+                active.speaker.clone(),
                 active.echo.clone(),
                 local_video,
                 active.audio_ssrc,
@@ -1293,14 +2211,23 @@ impl CallControl {
             None => None,
         };
         let video_up = video.is_some();
-        let speaker_echo = echo.clone();
-        let speaker = tokio::task::spawn_blocking(move || Speaker::open(speaker_echo))
+        let remote_video = RemoteVideo::from_sdp(remote_sdp)
+            .filter(|_| video_up)
+            .map(|v| RemoteSummary::new(&v.ice, &v.key, &v.candidates));
+        if open_speaker(&self.devices.speaker, &speaker, &echo, &self.chosen)
             .await
-            .map_err(|e| e.to_string())?
-            .inspect_err(|error| tracing::debug!(%error, "call: no speaker"))
-            .ok();
+            .is_err()
+        {
+            self.trouble(&id).report(SPEAKER_FAILED);
+        }
         if wants_microphone(Stage::Connecting, muted) {
-            open_microphone(&microphone, &echo);
+            open_microphone(
+                &self.devices.microphone,
+                &microphone,
+                &echo,
+                &self.chosen,
+                self.trouble(&id),
+            );
         }
         let fallback: Box<dyn AudioSource> = if tone {
             Box::new(ToneSource::new(SOUND_TEST_TONE_HZ))
@@ -1337,7 +2264,14 @@ impl CallControl {
                 return Err("call went away".into());
             };
             active.video_up = video_up;
-            active.install_media(media);
+            active.remote_video = remote_video;
+            active.controlling = controlling;
+            active.install_media(
+                media,
+                &self.devices.microphone,
+                &self.chosen,
+                self.trouble(&id),
+            );
             active.with.clone()
         };
         self.emit(Event::CallConnected { call: id, with }).await;
@@ -1354,6 +2288,15 @@ impl CallControl {
             }
             active.take()?
         };
+        if let Some(keep_alive) = &active.keep_alive {
+            keep_alive.abort();
+        }
+        if let Some(restart) = &active.restart {
+            restart.abort();
+        }
+        if let Some(video) = &active.video {
+            video.camera_ticket.fetch_add(1, Ordering::Relaxed);
+        }
         let heard = active.heard.load(Ordering::Relaxed);
         if let Some(media) = active.media {
             let stats = media.stop().await;
@@ -1381,8 +2324,11 @@ impl CallControl {
         }
         self.emit(Event::CallEnded(id.clone())).await;
         Some(Farewell {
+            cancelled: active.direction == Direction::Placed && active.stage == Stage::Ringing,
+            end_first: active.end_first,
             end: active.end,
             reject: active.reject,
+            leave: active.leave,
         })
     }
 
@@ -1397,21 +2343,37 @@ impl CallControl {
             return Ok(());
         };
         let calls = self.teams_calls(client)?;
-        let result = match (farewell.end, farewell.reject) {
-            (Some(end), _) => calls.hang_up(&end).await,
-            (None, Some(reject)) => {
-                tracing::debug!("call: no end link; turning the leg down instead");
-                calls.reject(&reject).await
+        let mut result = None;
+        for goodbye in farewell.goodbyes() {
+            let sent = match &goodbye {
+                Goodbye::Leave(leave, cancelled) => {
+                    tracing::debug!(cancelled, "call: leaving the conversation");
+                    calls.leave(leave, *cancelled).await
+                }
+                Goodbye::End(end) => calls.hang_up(end).await,
+                Goodbye::Reject(reject) => {
+                    tracing::debug!("call: no end link; turning the leg down instead");
+                    calls.reject(reject).await
+                }
+            };
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::debug!(error = %kind(&e), "call: that goodbye failed; trying the next");
+                    result = Some(e);
+                }
             }
-            (None, None) => {
-                tracing::warn!("call: no end or reject link; dropped here only");
-                return Ok(());
+        }
+        match result {
+            None => {
+                tracing::warn!("call: no way to tell Teams; dropped here only");
+                Ok(())
             }
-        };
-        result.map_err(|e| {
-            tracing::warn!(error = %kind(&e), "call: hang up failed");
-            ChatError::from(e)
-        })
+            Some(e) => {
+                tracing::warn!(error = %kind(&e), "call: hang up failed");
+                Err(e.into())
+            }
+        }
     }
 
     pub(crate) fn set_muted(&self, id: &CallId, muted: bool) -> Result<(), ChatError> {
@@ -1425,7 +2387,13 @@ impl CallControl {
             media.set_muted(muted);
         }
         if wants_microphone(active.stage, muted) {
-            open_microphone(&active.microphone, &active.echo);
+            open_microphone(
+                &self.devices.microphone,
+                &active.microphone,
+                &active.echo,
+                &self.chosen,
+                self.trouble(id),
+            );
         }
         Ok(())
     }
@@ -1435,6 +2403,12 @@ impl CallControl {
     /// started without would need a new offer and answer (renegotiation),
     /// which Snak doesn't do.
     pub(crate) async fn set_camera(&self, id: &CallId, on: bool) -> Result<(), ChatError> {
+        self.switch_camera(id, on, false).await
+    }
+
+    /// Turns the camera on or off; with `restart`, closes a running one
+    /// and opens the chosen camera in its place, if it is meant to be on.
+    async fn switch_camera(&self, id: &CallId, on: bool, restart: bool) -> Result<(), ChatError> {
         let step = {
             let mut active = lock(&self.active);
             let active = active
@@ -1443,7 +2417,10 @@ impl CallControl {
                 .ok_or_else(|| other("no such call"))?;
             let (video_up, stage) = (active.video_up, active.stage);
             let Some(video) = active.video.as_mut() else {
-                return Err(other(if offer_video() {
+                if restart {
+                    return Ok(());
+                }
+                return Err(other(if self.video {
                     "this call was set up without video, so the camera can't join it"
                 } else {
                     "video in calls is off: start Snak with SNAK_CALL_VIDEO=1 to use the camera in calls"
@@ -1456,14 +2433,28 @@ impl CallControl {
                     "the camera can be turned on once the call connects"
                 }));
             }
+            if restart && !video.camera_wanted {
+                return Ok(());
+            }
             video.camera_generation += 1;
+            video
+                .camera_ticket
+                .store(video.camera_generation, Ordering::Relaxed);
             video.camera_wanted = on;
             let running = video.camera.inspect(|c| !c.failed()).unwrap_or(false);
-            if on && running {
+            if on && running && !restart {
                 CameraStep::Done(None)
+            } else if on && running {
+                CameraStep::Restart {
+                    generation: video.camera_generation,
+                    clock: video.clock.clone(),
+                    self_view: video.self_view.clone(),
+                    running: video.camera_in_use.clone(),
+                }
             } else if on {
                 let gone = video.camera.replace(None);
                 video.self_view.clear();
+                video.camera_in_use = None;
                 if let Some(gone) = gone {
                     log_camera(&gone);
                 }
@@ -1475,26 +2466,109 @@ impl CallControl {
             } else {
                 let gone = video.camera.replace(None);
                 video.self_view.clear();
+                video.camera_in_use = None;
                 CameraStep::Done(gone)
             }
         };
-        let (generation, clock, self_view) = match step {
+        match step {
             CameraStep::Done(gone) => {
                 if let Some(gone) = gone {
                     log_camera(&gone);
                 }
-                return Ok(());
+                Ok(())
             }
             CameraStep::Open {
                 generation,
                 clock,
                 self_view,
-            } => (generation, clock, self_view),
+            } => {
+                self.open_camera_into(id, generation, clock, self_view, 1)
+                    .await
+            }
+            CameraStep::Restart {
+                generation,
+                clock,
+                self_view,
+                running,
+            } => {
+                let resolve = self.devices.resolve_camera.clone();
+                let name = self.device(DeviceKind::Camera);
+                let wanted = tokio::task::spawn_blocking(move || resolve(name.as_deref()))
+                    .await
+                    .map_err(|_| other("camera thread failed"))?;
+                if wanted.is_some() && wanted == running {
+                    tracing::debug!("call: chosen camera is the one running; kept");
+                    return Ok(());
+                }
+                let gone = {
+                    let mut active = lock(&self.active);
+                    match active
+                        .as_mut()
+                        .filter(|a| &a.id == id)
+                        .and_then(|a| a.video.as_mut())
+                        .filter(|v| v.camera_generation == generation)
+                    {
+                        Some(video) => {
+                            video.self_view.clear();
+                            video.camera_in_use = None;
+                            video.camera.replace(None)
+                        }
+                        None => return Ok(()),
+                    }
+                };
+                if let Some(gone) = gone {
+                    log_camera(&gone);
+                }
+                self.open_camera_into(id, generation, clock, self_view, CAMERA_REOPEN_TRIES)
+                    .await
+            }
+        }
+    }
+
+    /// Opens the chosen camera off the runtime and puts it in the call,
+    /// unless the call ended or the user changed their mind meanwhile.
+    /// Tries up to `tries` times: a camera just closed can stay busy until
+    /// its last grab returns; stops trying once it is no longer wanted.
+    /// One open at a time, so a camera turned on during a retry waits
+    /// for it rather than fighting it for the device.
+    async fn open_camera_into(
+        &self,
+        id: &CallId,
+        generation: u64,
+        clock: Arc<VideoClock>,
+        self_view: LatestPicture,
+        tries: u32,
+    ) -> Result<(), ChatError> {
+        let _one_at_a_time = self.camera_opening.lock().await;
+        let Some(ticket) = lock(&self.active)
+            .as_ref()
+            .filter(|a| &a.id == id)
+            .and_then(|a| a.video.as_ref())
+            .map(|v| v.camera_ticket.clone())
+            .filter(|t| t.load(Ordering::Relaxed) == generation)
+        else {
+            return Ok(());
         };
-        let open = self.open_camera.clone();
-        let opened = tokio::task::spawn_blocking(move || open(clock, self_view))
-            .await
-            .map_err(|_| other("camera thread failed"))?;
+        let open = self.devices.camera.clone();
+        let resolve = self.devices.resolve_camera.clone();
+        let name = self.device(DeviceKind::Camera);
+        let (in_use, opened) = tokio::task::spawn_blocking(move || {
+            let in_use = resolve(name.as_deref());
+            let mut opened = open(name.clone(), clock.clone(), self_view.clone());
+            for _ in 1..tries {
+                if opened.is_ok() {
+                    break;
+                }
+                std::thread::sleep(CAMERA_REOPEN_WAIT);
+                if ticket.load(Ordering::Relaxed) != generation {
+                    break;
+                }
+                opened = open(name.clone(), clock.clone(), self_view.clone());
+            }
+            (in_use, opened)
+        })
+        .await
+        .map_err(|_| other("camera thread failed"))?;
         let mut ended = false;
         let mut current = false;
         let leftover = {
@@ -1513,20 +2587,22 @@ impl CallControl {
                 {
                     opened.ok()
                 }
-                (Some(_), Err(e)) => {
+                (Some(video), Err(e)) => {
                     tracing::warn!("call: camera did not open");
+                    video.camera_wanted = false;
                     return Err(other(e));
                 }
                 (Some(video), Ok(camera)) => {
                     current = true;
                     video.self_view.clear();
+                    video.camera_in_use = in_use;
                     video.camera.replace(Some(camera))
                 }
             }
         };
         drop(leftover);
         if ended {
-            return Err(other("the call ended"));
+            tracing::debug!("call: camera opened after the call ended; closed");
         }
         if current {
             tracing::info!("call: camera on");
@@ -1590,32 +2666,165 @@ struct RemoteSummary {
 }
 
 impl RemoteSummary {
+    /// Whether the far end still lists `addr` among its UDP candidates.
+    fn lists(&self, addr: SocketAddr) -> bool {
+        self.candidates
+            .iter()
+            .any(|c| c.parse::<SocketAddr>().is_ok_and(|c| c == addr))
+    }
+
     fn of(remote: &RemoteMedia) -> Self {
-        let mut candidates: Vec<String> = remote
-            .candidates
+        Self::new(&remote.ice, &remote.key, &remote.candidates)
+    }
+
+    /// Only UDP candidates count: those are the ones Snak can reach.
+    fn new(ice: &IceCredentials, key: &SrtpKeyingMaterial, candidates: &[IceCandidate]) -> Self {
+        let mut candidates: Vec<String> = candidates
             .iter()
             .filter(|c| c.transport == ice::Transport::Udp)
-            .map(|c| format!("{}:{}", c.address, c.port))
+            .map(|c| match c.address.parse::<std::net::IpAddr>() {
+                Ok(ip) => SocketAddr::new(ip, c.port).to_string(),
+                Err(_) => format!("{}:{}", c.address, c.port),
+            })
             .collect();
         candidates.sort();
         Self {
-            ice: (remote.ice.ufrag.clone(), remote.ice.pwd.clone()),
-            key: [remote.key.master_key.as_slice(), &remote.key.master_salt].concat(),
+            ice: (ice.ufrag.clone(), ice.pwd.clone()),
+            key: [key.master_key.as_slice(), &key.master_salt].concat(),
             candidates,
         }
     }
+}
 
-    /// What moved, by name only, since keys and addresses stay out of logs.
-    fn changes(&self, newer: &Self) -> Vec<&'static str> {
-        [
-            (self.ice != newer.ice, "ICE credentials"),
-            (self.key != newer.key, "SRTP key"),
-            (self.candidates != newer.candidates, "candidates"),
-        ]
-        .into_iter()
-        .filter_map(|(changed, name)| changed.then_some(name))
-        .collect()
+/// What a renegotiation asks of one running stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    Stay,
+    /// Same path, new key for what the far end sends.
+    Rekey,
+    /// New candidates or ICE credentials: check them, then send there.
+    RestartIce {
+        rekey: bool,
+    },
+    /// The far end moved to candidates Snak can't reach: TCP only.
+    TcpOnly {
+        rekey: bool,
+    },
+}
+
+/// Compares the far end a stream runs against with what a renegotiation
+/// says, so only what moved is redone.
+fn plan(running: &RemoteSummary, newer: &RemoteSummary) -> Move {
+    let rekey = running.key != newer.key;
+    let moved = running.ice != newer.ice || running.candidates != newer.candidates;
+    match (moved, newer.candidates.is_empty(), rekey) {
+        (true, true, _) => Move::TcpOnly { rekey },
+        (true, false, _) => Move::RestartIce { rekey },
+        (false, _, true) => Move::Rekey,
+        (false, _, false) => Move::Stay,
     }
+}
+
+/// What a renegotiation says about one stream's far end.
+struct Target<'a> {
+    newer: &'a RemoteSummary,
+    ice: &'a IceCredentials,
+    key: &'a SrtpKeyingMaterial,
+    candidates: &'a [IceCandidate],
+}
+
+/// An ICE restart a renegotiation left to do on one stream.
+struct RestartJob {
+    stream: Stream,
+    local_ice: IceCredentials,
+    remote_ice: IceCredentials,
+    controlling: bool,
+    candidates: Vec<IceCandidate>,
+    newer: RemoteSummary,
+}
+
+/// A renegotiation's ICE restarts, on the session they move.
+struct Restarts {
+    far: FarEnd,
+    jobs: Vec<RestartJob>,
+}
+
+/// Does the part of what [`plan`] asks on `stream` that can't wait: the
+/// new key goes in at once, as the far end may use it as soon as our answer
+/// is in, and `running` takes it. Returns the ICE restart left to do. Logs
+/// say what moved, never keys or addresses.
+fn prepare_stream(
+    far: &FarEnd,
+    stream: Stream,
+    running: &mut RemoteSummary,
+    target: Target<'_>,
+    (local_ice, controlling): (&IceCredentials, bool),
+) -> Option<RestartJob> {
+    let step = plan(running, target.newer);
+    let rekey = match step {
+        Move::Stay => return None,
+        Move::Rekey => true,
+        Move::RestartIce { rekey } | Move::TcpOnly { rekey } => rekey,
+    };
+    if rekey {
+        match far.rekey(stream, target.key) {
+            Ok(()) => {
+                tracing::info!(?stream, "call: the far end's new key is in use");
+                running.key = target.newer.key.clone();
+            }
+            Err(_) => tracing::warn!(?stream, "call: the far end's new key could not be used"),
+        }
+    }
+    match step {
+        Move::RestartIce { .. } => Some(RestartJob {
+            stream,
+            local_ice: local_ice.clone(),
+            remote_ice: target.ice.clone(),
+            controlling,
+            candidates: target.candidates.to_vec(),
+            newer: target.newer.clone(),
+        }),
+        Move::TcpOnly { .. } => {
+            tracing::warn!(
+                ?stream,
+                "call: the far end now offers only TCP candidates, which Snak can't use; \
+                 keeping the current path"
+            );
+            None
+        }
+        Move::Stay | Move::Rekey => None,
+    }
+}
+
+/// How long one answer to the far end's media may take; later answers
+/// wait behind it.
+const ANSWER_POST_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(15)
+};
+
+/// `answer`, given up on after [`ANSWER_POST_TIMEOUT`].
+async fn post_in_time(answer: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    tokio::time::timeout(ANSWER_POST_TIMEOUT, answer)
+        .await
+        .unwrap_or_else(|_| Err("answering the far end's media timed out".into()))
+}
+
+/// Whether an offer brings video Snak could take: asked for, an H.264
+/// format, and an m-line that isn't refused with port 0.
+fn offers_live_video(asked: bool, offer: &str) -> bool {
+    asked
+        && sdp::parse_sdp_offer(offer)
+            .ok()
+            .and_then(|info| info.video)
+            .is_some_and(|video| video.port != 0 && video.h264.is_some())
+}
+
+/// Whether to keep sending keep-alives after `result`: only a leg Teams
+/// no longer knows (404) stops them, as in the web client.
+fn keep_alive_goes_on(result: &Result<(), CoreError>) -> bool {
+    !matches!(result, Err(CoreError::Http { status: 404, .. }))
 }
 
 impl RemoteMedia {
@@ -1659,8 +2868,8 @@ fn log_camera(camera: &CameraSource) {
 }
 
 /// A second socket for the video m-line, with its host candidates.
-async fn open_video_socket() -> Result<(UdpSocket, Vec<IceCandidate>), ChatError> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
+async fn open_video_socket(ip: IpAddr) -> Result<(UdpSocket, Vec<IceCandidate>), ChatError> {
+    let socket = UdpSocket::bind((ip, 0))
         .await
         .map_err(|e| other(format!("cannot open a video socket: {e}")))?;
     let addr = socket
@@ -1683,9 +2892,13 @@ struct RemoteVideo {
 }
 
 impl RemoteVideo {
-    /// `None` when the answer declines video or leaves out something it needs.
+    /// `None` when the SDP refuses video (port 0) or leaves out something
+    /// it needs.
     fn from_sdp(answer: &str) -> Option<Self> {
         let info = sdp::parse_sdp_offer(answer).ok()?.video?;
+        if info.port == 0 {
+            return None;
+        }
         let format = info.h264?;
         let key = sdp::select_crypto(&info.crypto_lines)
             .and_then(|line| srtp::parse_crypto_line(line).ok())?;
@@ -1826,6 +3039,9 @@ fn probe_relay(relay: RelayConfig) {
 }
 
 #[cfg(test)]
+mod e2e;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::calls::{Acceptance, CallEnd};
@@ -1836,6 +3052,7 @@ mod tests {
             acknowledgement: None,
             call_leg: None,
             end: None,
+            keep_alive: None,
         }))
     }
 
@@ -1976,8 +3193,9 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
     }
 
     #[test]
-    fn the_microphone_stays_closed_while_muted_or_ringing() {
+    fn the_microphone_stays_closed_while_muted_ringing_or_answering() {
         assert!(!wants_microphone(Stage::Ringing, false));
+        assert!(!wants_microphone(Stage::Answering, false));
         assert!(!wants_microphone(Stage::Connecting, true));
         assert!(!wants_microphone(Stage::Connected, true));
         assert!(wants_microphone(Stage::Connecting, false));
@@ -2019,7 +3237,9 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
             self_view: LatestPicture::default(),
             clock: Arc::new(VideoClock::new().expect("clock")),
             camera_generation: 0,
+            camera_ticket: Arc::default(),
             camera_wanted: false,
+            camera_in_use: None,
         }
     }
 
@@ -2052,6 +3272,8 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         entered: std::sync::mpsc::Receiver<()>,
         release: std::sync::mpsc::Sender<()>,
         opens: Arc<AtomicU64>,
+        /// The camera name each open asked for.
+        names: Arc<Mutex<Vec<Option<String>>>>,
     }
 
     fn gated_control() -> (Arc<CallControl>, Gate) {
@@ -2060,21 +3282,40 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         let release_rx = Arc::new(Mutex::new(release_rx));
         let opens = Arc::new(AtomicU64::new(0));
         let counted = opens.clone();
-        let control = CallControl::with_camera(Arc::new(move |clock, preview| {
-            counted.fetch_add(1, Ordering::Relaxed);
-            entered_tx.send(()).ok();
-            lock(&release_rx).recv().ok();
-            CameraSource::start(|| Ok(Grey), TEST_CAMERA, clock, Some(preview))
-                .map_err(|e| e.to_string())
-        }));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let asked = names.clone();
+        let control = CallControl::with_camera(
+            Arc::new(move |name, clock, preview| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                lock(&asked).push(name);
+                entered_tx.send(()).ok();
+                lock(&release_rx).recv().ok();
+                CameraSource::start(|| Ok(Grey), TEST_CAMERA, clock, Some(preview))
+                    .map_err(|e| e.to_string())
+            }),
+            test_resolver(),
+        );
         (
             Arc::new(control),
             Gate {
                 entered,
                 release,
                 opens,
+                names,
             },
         )
+    }
+
+    /// The test system's cameras: the default and a desk camera.
+    const DEFAULT_CAMERA: &str = "Default camera";
+
+    fn test_resolver() -> CameraResolver {
+        Arc::new(|name| {
+            Some(match name {
+                Some(name) if name != "Gone" => name.to_string(),
+                _ => DEFAULT_CAMERA.to_string(),
+            })
+        })
     }
 
     fn camera_is_on(control: &CallControl) -> bool {
@@ -2290,23 +3531,60 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         )
     }
 
+    fn summary(offer: &str) -> RemoteSummary {
+        RemoteSummary::of(&RemoteMedia::from_sdp(offer).expect("media"))
+    }
+
     #[test]
-    fn a_renegotiation_names_what_moved_in_the_far_ends_media() {
-        let summary =
-            |offer: &str| RemoteSummary::of(&RemoteMedia::from_sdp(offer).expect("media"));
+    fn a_renegotiation_redoes_only_what_moved_in_the_far_ends_media() {
         let running = summary(&remote_offer("ru", "rp", 1, "10.0.0.1 3480"));
-        assert!(running.changes(&running.clone()).is_empty());
+        assert_eq!(plan(&running, &running.clone()), Move::Stay);
         assert_eq!(
-            running.changes(&summary(&remote_offer("rx", "rp", 1, "10.0.0.1 3480"))),
-            ["ICE credentials"]
+            plan(
+                &running,
+                &summary(&remote_offer("ru", "rp", 2, "10.0.0.1 3480"))
+            ),
+            Move::Rekey
         );
         assert_eq!(
-            running.changes(&summary(&remote_offer("ru", "rp", 2, "10.0.0.1 3480"))),
-            ["SRTP key"]
+            plan(
+                &running,
+                &summary(&remote_offer("rx", "rp", 1, "10.0.0.1 3480"))
+            ),
+            Move::RestartIce { rekey: false }
         );
         assert_eq!(
-            running.changes(&summary(&remote_offer("ru", "rp", 1, "10.0.0.2 3480"))),
-            ["candidates"]
+            plan(
+                &running,
+                &summary(&remote_offer("ru", "rp", 1, "10.0.0.2 3480"))
+            ),
+            Move::RestartIce { rekey: false }
+        );
+        assert_eq!(
+            plan(
+                &running,
+                &summary(&remote_offer("rx", "ry", 3, "10.0.0.2 50000"))
+            ),
+            Move::RestartIce { rekey: true }
+        );
+    }
+
+    #[test]
+    fn tcp_only_candidates_keep_the_current_path() {
+        let running = summary(&remote_offer("ru", "rp", 1, "10.0.0.1 3480"));
+        let tcp = |key| {
+            remote_offer("rx", "rp", key, "10.0.0.1 3480").replace(
+                " 1 UDP 2130706431 10.0.0.1 3480 typ host",
+                " 1 TCP-ACT 2130706431 10.0.0.9 443 typ host",
+            )
+        };
+        assert_eq!(
+            plan(&running, &summary(&tcp(1))),
+            Move::TcpOnly { rekey: false }
+        );
+        assert_eq!(
+            plan(&running, &summary(&tcp(2))),
+            Move::TcpOnly { rekey: true }
         );
     }
 
@@ -2316,6 +3594,103 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         assert!(!RemoteMedia::from_sdp(&offer).expect("media").ice_lite);
         let lite = offer.replacen("m=audio", "a=ice-lite\r\nm=audio", 1);
         assert!(RemoteMedia::from_sdp(&lite).expect("media").ice_lite);
+    }
+
+    fn test_leave() -> Leave {
+        let caller = Caller::new("8:orgid:a".into(), String::new());
+        let session = crate::trouter::PushSession::for_tests(
+            "endpoint-1",
+            "https://pub.trouter.teams.microsoft.com:3443/v4/f/session/",
+        );
+        let url =
+            Url::parse("https://api.flightproxy.teams.microsoft.com/conv/1/leave").expect("url");
+        Leave::new(url, &caller, &Callbacks::new(&session))
+    }
+
+    fn leaves(goodbyes: &[Goodbye]) -> Vec<String> {
+        goodbyes
+            .iter()
+            .map(|g| match g {
+                Goodbye::Leave(_, cancelled) => format!("leave cancelled={cancelled}"),
+                Goodbye::End(_) => "end".into(),
+                Goodbye::Reject(_) => "reject".into(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_placed_call_hung_up_while_ringing_is_called_off() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        let mut call = active(&id, Stage::Ringing).await;
+        call.direction = Direction::Placed;
+        call.leave = Some(test_leave());
+        *lock(&control.active) = Some(call);
+        let farewell = control.finish(&id).await.expect("ended");
+        assert_eq!(leaves(&farewell.goodbyes()), ["leave cancelled=true"]);
+    }
+
+    #[tokio::test]
+    async fn an_answered_call_leaves_without_a_cancel_and_falls_back_to_its_end() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        let mut call = active(&id, Stage::Ringing).await;
+        call.leave = Some(test_leave());
+        call.end = Url::parse("https://api.cc.skype.com/leg/1/end").ok();
+        *lock(&control.active) = Some(call);
+        let farewell = control.finish(&id).await.expect("ended");
+        assert_eq!(
+            leaves(&farewell.goodbyes()),
+            ["leave cancelled=false", "end"]
+        );
+    }
+
+    #[test]
+    fn goodbyes_try_leave_then_end_and_reject_only_without_an_end() {
+        let url = |path: &str| Url::parse(&format!("https://api.cc.skype.com/{path}")).ok();
+        let farewell = |leave: bool, end: bool, reject: bool| Farewell {
+            end: if end { url("end") } else { None },
+            reject: if reject { url("reject") } else { None },
+            leave: leave.then(test_leave),
+            cancelled: false,
+            end_first: false,
+        };
+        assert_eq!(
+            leaves(&farewell(true, true, true).goodbyes()),
+            ["leave cancelled=false", "end"]
+        );
+        assert_eq!(leaves(&farewell(false, true, true).goodbyes()), ["end"]);
+        assert_eq!(leaves(&farewell(false, false, true).goodbyes()), ["reject"]);
+        assert!(farewell(false, false, false).goodbyes().is_empty());
+        let inline = Farewell {
+            end_first: true,
+            ..farewell(true, true, false)
+        };
+        assert_eq!(leaves(&inline.goodbyes()), ["end", "leave cancelled=false"]);
+    }
+
+    #[test]
+    fn every_request_about_a_ringing_call_uses_one_participant() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        offers.keep(offer("c1"), now);
+        let make = || Caller::new("8:orgid:a".into(), String::new());
+        let first = offers.caller("c1", now, make);
+        let again = offers.caller("c1", now, make);
+        assert_eq!(first.participant_id, again.participant_id);
+        let unknown = offers.caller("c9", now, make);
+        assert_ne!(unknown.participant_id, first.participant_id);
+    }
+
+    #[tokio::test]
+    async fn discarding_a_call_stops_its_keep_alive() {
+        let control = Arc::new(CallControl::default());
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(active(&id, Stage::Connected).await);
+        let sent = counting_keep_alive(&control, &id, None);
+        control.discard(&id);
+        settle().await;
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -2426,7 +3801,15 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         .expect("media starts");
         media.set_muted(false);
         active.muted = true;
-        active.install_media(media);
+        active.install_media(
+            media,
+            &Devices::system().microphone,
+            &Arc::default(),
+            DeviceTrouble {
+                events: None,
+                call: CallId("c".into()),
+            },
+        );
         let media = active.media.take().expect("media kept");
         assert!(media.is_muted());
         assert!(active.microphone.is_closed());
@@ -2499,8 +3882,10 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         gate.entered.recv().expect("first open started");
         control.set_camera(&id, false).await.expect("off");
         let second = turn_on_later(&control, &id);
-        gate.entered.recv().expect("second open started");
         gate.release.send(()).expect("release");
+        gate.entered
+            .recv()
+            .expect("second open started once the first finished");
         gate.release.send(()).expect("release");
         first.await.expect("task").expect("first");
         second.await.expect("task").expect("second");
@@ -2520,11 +3905,252 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         gate.entered.recv().expect("open started");
         control.finish(&id).await;
         gate.release.send(()).expect("release");
-        assert!(on.await.expect("task").is_err());
+        on.await
+            .expect("task")
+            .expect("a hung-up call is no error to show");
         assert!(lock(&control.active).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn choosing_a_camera_mid_call_reopens_it_on_that_camera() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        gate.release.send(()).expect("release");
+        control.set_camera(&id, true).await.expect("on");
+        gate.release.send(()).expect("release");
+        control
+            .set_device(DeviceKind::Camera, Some("Desk camera".into()))
+            .await
+            .expect("chosen");
+        assert!(camera_is_on(&control));
+        assert_eq!(*lock(&gate.names), [None, Some("Desk camera".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn choosing_a_camera_while_it_is_off_opens_it_only_when_turned_on() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        control
+            .set_device(DeviceKind::Camera, Some("Desk camera".into()))
+            .await
+            .expect("chosen");
+        assert_eq!(gate.opens.load(Ordering::Relaxed), 0);
+        assert!(!camera_is_on(&control));
+        gate.release.send(()).expect("release");
+        control.set_camera(&id, true).await.expect("on");
+        assert_eq!(*lock(&gate.names), [Some("Desk camera".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn choosing_another_name_for_the_running_camera_keeps_it() {
+        let (control, gate) = gated_control();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        gate.release.send(()).expect("release");
+        control.set_camera(&id, true).await.expect("on");
+        for same in [Some(DEFAULT_CAMERA), Some("Gone"), None] {
+            control
+                .set_device(DeviceKind::Camera, same.map(str::to_string))
+                .await
+                .expect("kept");
+        }
+        assert_eq!(gate.opens.load(Ordering::Relaxed), 1);
+        assert!(camera_is_on(&control));
+    }
+
+    #[tokio::test]
+    async fn a_camera_still_busy_after_the_switch_is_tried_again() {
+        let attempts = Arc::new(AtomicU64::new(0));
+        let counted = attempts.clone();
+        let control = Arc::new(CallControl::with_camera(
+            Arc::new(move |name, clock, preview| {
+                let busy = name.is_some() && counted.fetch_add(1, Ordering::Relaxed) < 2;
+                if busy {
+                    return Err("busy".into());
+                }
+                CameraSource::start(|| Ok(Grey), TEST_CAMERA, clock, Some(preview))
+                    .map_err(|e| e.to_string())
+            }),
+            test_resolver(),
+        ));
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        control.set_camera(&id, true).await.expect("on");
+        control
+            .set_device(DeviceKind::Camera, Some("Desk camera".into()))
+            .await
+            .expect("opens on the third try");
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert!(camera_is_on(&control));
+    }
+
+    #[tokio::test]
+    async fn a_camera_that_fails_to_reopen_counts_as_off() {
+        let control = Arc::new(CallControl::with_camera(
+            Arc::new(|name, clock, preview| match name {
+                None => CameraSource::start(|| Ok(Grey), TEST_CAMERA, clock, Some(preview))
+                    .map_err(|e| e.to_string()),
+                Some(_) => Err("busy".into()),
+            }),
+            test_resolver(),
+        ));
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        control.set_camera(&id, true).await.expect("on");
+        assert!(
+            control
+                .set_device(DeviceKind::Camera, Some("Busy camera".into()))
+                .await
+                .is_err()
+        );
+        assert!(!camera_is_on(&control));
+        assert_eq!(
+            control.device(DeviceKind::Camera),
+            None,
+            "the next camera opened is the one that worked, not the busy one"
+        );
+        control
+            .set_device(DeviceKind::Camera, None)
+            .await
+            .expect("nothing to reopen");
+        assert!(!camera_is_on(&control));
+    }
+
+    #[tokio::test]
+    async fn turning_the_camera_off_stops_a_retrying_switch() {
+        let attempts = Arc::new(AtomicU64::new(0));
+        let counted = attempts.clone();
+        let control = Arc::new(CallControl::with_camera(
+            Arc::new(move |name, clock, preview| match name {
+                None => CameraSource::start(|| Ok(Grey), TEST_CAMERA, clock, Some(preview))
+                    .map_err(|e| e.to_string()),
+                Some(_) => {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    Err("busy".into())
+                }
+            }),
+            test_resolver(),
+        ));
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        control.set_camera(&id, true).await.expect("on");
+        let switching = {
+            let control = control.clone();
+            tokio::spawn(async move {
+                control
+                    .set_device(DeviceKind::Camera, Some("Desk camera".into()))
+                    .await
+            })
+        };
+        while attempts.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        control.set_camera(&id, false).await.expect("off");
+        switching
+            .await
+            .expect("task")
+            .expect("given up quietly, the camera being off");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(!camera_is_on(&control));
+    }
+
+    #[test]
+    fn device_trouble_reaches_the_app_without_device_names() {
+        let (events, mut received) = mpsc::channel(4);
+        let trouble = DeviceTrouble {
+            events: Some(events),
+            call: CallId("c1".into()),
+        };
+        trouble.report(MICROPHONE_FAILED);
+        match received.try_recv() {
+            Ok(Event::CallDeviceFailed { call, message }) => {
+                assert_eq!(call, CallId("c1".into()));
+                assert_eq!(message, MICROPHONE_FAILED);
+            }
+            other => panic!("expected a device failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_speaker_from_an_overtaken_open_is_handed_back() {
+        let slot = SpeakerSlot::<&str>::default();
+        let echo = EchoReference::default();
+        assert!(!slot.started());
+        let first = slot.begin();
+        let second = slot.begin();
+        assert!(slot.started());
+        assert_eq!(slot.install(first, "stale", &echo), Some("stale"));
+        assert_eq!(slot.install(second, "new", &echo), None);
+        assert_eq!(lock(&slot.0).speaker, Some("new"));
+    }
+
+    fn speakers(names: &[&'static str]) -> (SpeakerSlot<&'static str>, Arc<Mutex<DeviceChoice>>) {
+        let slot = SpeakerSlot::default();
+        let generation = slot.begin();
+        if let Some(first) = names.first() {
+            assert!(
+                slot.install(generation, *first, &EchoReference::default())
+                    .is_none()
+            );
+        }
+        (slot, Arc::default())
+    }
+
+    #[tokio::test]
+    async fn a_speaker_that_fails_to_open_leaves_the_old_one_playing() {
+        let (slot, devices) = speakers(&["built-in"]);
+        lock(&devices).set(DeviceKind::Speaker, Some("Headset".into()));
+        let result = open_speaker_with(&slot, &EchoReference::default(), &devices, |_, _| {
+            Err("busy".into())
+        })
+        .await;
+        assert_eq!(result, Err("busy".to_string()));
+        assert_eq!(lock(&slot.0).speaker, Some("built-in"));
+    }
+
+    #[tokio::test]
+    async fn a_new_speaker_takes_over_with_the_chosen_name() {
+        let (slot, devices) = speakers(&["built-in"]);
+        lock(&devices).set(DeviceKind::Speaker, Some("Headset".into()));
+        let asked = Arc::new(Mutex::new(None));
+        let seen = asked.clone();
+        open_speaker_with(
+            &slot,
+            &EchoReference::default(),
+            &devices,
+            move |_, name| {
+                *lock(&seen) = name;
+                Ok("headset")
+            },
+        )
+        .await
+        .expect("opens");
+        assert_eq!(lock(&asked).as_deref(), Some("Headset"));
+        assert_eq!(lock(&slot.0).speaker, Some("headset"));
+    }
+
+    #[test]
+    fn device_choices_are_kept_per_kind() {
+        let mut choice = DeviceChoice::default();
+        choice.set(DeviceKind::Speaker, Some("Headphones".into()));
+        assert_eq!(
+            choice.get(DeviceKind::Speaker).as_deref(),
+            Some("Headphones")
+        );
+        assert_eq!(choice.get(DeviceKind::Microphone), None);
+        choice.set(DeviceKind::Speaker, None);
+        assert_eq!(choice.get(DeviceKind::Speaker), None);
+    }
+
+    #[tokio::test]
     async fn an_opened_camera_shows_in_the_self_view() {
         let (control, gate) = gated_control();
         let id = CallId("c1".into());
@@ -2539,6 +4165,739 @@ m=x-data 3480 RTP/SAVP 127\r\n"
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!control.camera_stopped(&id));
+    }
+
+    #[test]
+    fn an_answer_on_its_way_takes_no_acceptance_but_follows_renegotiations() {
+        let answering = Some((Stage::Answering, Direction::Answered));
+        assert_eq!(step(answering, &accepted()), Step::Ignore);
+        assert_eq!(step(answering, &negotiation()), Step::Renegotiate);
+        assert_eq!(step(answering, &ended()), Step::End);
+    }
+
+    #[tokio::test]
+    async fn an_unmute_before_teams_took_our_answer_leaves_the_microphone_closed() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(active(&id, Stage::Answering).await);
+        control.set_muted(&id, false).expect("unmuted");
+        let active = lock(&control.active);
+        let active = active.as_ref().expect("call");
+        assert!(!active.muted);
+        assert!(active.microphone.is_closed());
+    }
+
+    fn offer_with_progress(call_id: &str) -> IncomingOffer {
+        crate::calls::parse_incoming_offer(
+            call_id,
+            &serde_json::json!({
+                "callNotification": {
+                    "links": { "progress": "https://api.flightproxy.teams.microsoft.com/cc/v1/forked/1/progress" }
+                }
+            }),
+        )
+        .expect("offer")
+    }
+
+    #[test]
+    fn the_caller_hears_ringing_once_and_only_through_a_progress_link() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        offers.keep(offer_with_progress("c1"), now);
+        assert!(
+            offers
+                .progress_once("c1", now)
+                .is_some_and(|l| l.path().ends_with("/progress"))
+        );
+        assert!(offers.progress_once("c1", now).is_none());
+        offers.keep(offer("c2"), now);
+        assert!(offers.progress_once("c2", now).is_none());
+        assert!(offers.progress_once("unknown", now).is_none());
+        assert!(offers.peek("c1", now).is_some(), "still answerable");
+    }
+
+    #[test]
+    fn only_a_gone_call_leg_stops_the_keep_alive() {
+        let http = |status| {
+            Err(CoreError::Http {
+                status,
+                url: String::new(),
+                body: String::new(),
+            })
+        };
+        assert!(keep_alive_goes_on(&Ok(())));
+        assert!(keep_alive_goes_on(&http(500)));
+        assert!(keep_alive_goes_on(&http(401)));
+        assert!(!keep_alive_goes_on(&http(404)));
+    }
+
+    const KEEP_ALIVE_TEST_PERIOD: Duration = Duration::from_millis(10);
+
+    fn counting_keep_alive(
+        control: &Arc<CallControl>,
+        id: &CallId,
+        status: Option<u16>,
+    ) -> Arc<AtomicU64> {
+        let sent = Arc::new(AtomicU64::new(0));
+        let counter = sent.clone();
+        control.spawn_keep_alive(id, KEEP_ALIVE_TEST_PERIOD, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                match status {
+                    None => Ok(()),
+                    Some(status) => Err(CoreError::Http {
+                        status,
+                        url: String::new(),
+                        body: String::new(),
+                    }),
+                }
+            }
+        });
+        sent
+    }
+
+    async fn settle() {
+        tokio::time::sleep(KEEP_ALIVE_TEST_PERIOD * 10).await;
+    }
+
+    #[tokio::test]
+    async fn keep_alives_repeat_until_the_call_ends() {
+        let control = Arc::new(CallControl::default());
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(active(&id, Stage::Connected).await);
+        let sent = counting_keep_alive(&control, &id, None);
+        settle().await;
+        assert!(sent.load(Ordering::Relaxed) >= 2, "repeats");
+        control.finish(&id).await;
+        let at_end = sent.load(Ordering::Relaxed);
+        settle().await;
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            at_end,
+            "stopped by the hang-up"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_404_stops_the_keep_alive_and_a_server_error_does_not() {
+        let control = Arc::new(CallControl::default());
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(active(&id, Stage::Connected).await);
+        let gone = counting_keep_alive(&control, &id, Some(404));
+        settle().await;
+        assert_eq!(gone.load(Ordering::Relaxed), 1);
+        let failing = counting_keep_alive(&control, &id, Some(503));
+        settle().await;
+        assert!(failing.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_keep_alive_for_a_call_that_is_gone_never_sends() {
+        let control = Arc::new(CallControl::default());
+        let sent = counting_keep_alive(&control, &CallId("gone".into()), None);
+        settle().await;
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+    }
+
+    fn av_offer(video_port: u16) -> String {
+        av_answer("H264").replace("m=video 5002", &format!("m=video {video_port}"))
+    }
+
+    #[test]
+    fn a_refused_video_m_line_gets_no_video_ice() {
+        assert!(offers_live_video(true, &av_offer(5002)));
+        assert!(!offers_live_video(true, &av_offer(0)));
+        assert!(!offers_live_video(false, &av_offer(5002)));
+        assert!(!offers_live_video(true, &av_answer("H263")));
+        assert!(RemoteVideo::from_sdp(&av_offer(5002)).is_some());
+        assert!(RemoteVideo::from_sdp(&av_offer(0)).is_none());
+    }
+
+    fn key_of(byte: u8) -> SrtpKeyingMaterial {
+        let line = format!(
+            "a=crypto:7 AES_CM_128_HMAC_SHA1_80 inline:{}|2^31",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [byte; 30])
+        );
+        srtp::parse_crypto_line(&line).expect("key")
+    }
+
+    /// A far end on `socket` that plays a tone to us.
+    fn tone_from(
+        socket: Arc<UdpSocket>,
+        us: SocketAddr,
+        ice: IceCredentials,
+        ours: &Active,
+        key: u8,
+    ) -> MediaSession {
+        let agent = IceAgent::new(ice, ours.local_ice.clone(), false).expect("agent");
+        MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: us,
+                local_key: key_of(key),
+                remote_key: ours.local_key.clone(),
+                ice: Some(agent),
+                video: None,
+                ssrc: None,
+            },
+            Box::new(ToneSource::new(SOUND_TEST_TONE_HZ)),
+            Box::new(snak_calls::media::NullSink),
+        )
+        .expect("far end starts")
+    }
+
+    fn heard(control: &CallControl) -> u64 {
+        lock(&control.active)
+            .as_ref()
+            .map_or(0, |a| a.heard.load(Ordering::Relaxed))
+    }
+
+    async fn hears_more_than(control: &CallControl, before: u64) {
+        let started = Instant::now();
+        while heard(control) <= before + 5 {
+            assert!(started.elapsed() < Duration::from_secs(5), "nothing heard");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A connected call whose media runs against a far end on loopback.
+    async fn running_call(id: &CallId) -> (Arc<CallControl>, MediaSession, Arc<UdpSocket>) {
+        let control = Arc::new(CallControl::default());
+        let mut call = active(id, Stage::Connected).await;
+        let theirs = test_socket().await;
+        let their_addr = theirs.local_addr().expect("theirs");
+        let our_addr = call.socket.local_addr().expect("ours");
+        let ice = IceCredentials {
+            ufrag: "ru".into(),
+            pwd: "rp".into(),
+        };
+        let far = tone_from(theirs.clone(), our_addr, ice, &call, 1);
+        let media = MediaSession::start(
+            SessionConfig {
+                socket: call.socket.clone(),
+                remote_addr: their_addr,
+                local_key: call.local_key.clone(),
+                remote_key: key_of(1),
+                ice: Some(
+                    IceAgent::new(
+                        call.local_ice.clone(),
+                        IceCredentials {
+                            ufrag: "ru".into(),
+                            pwd: "rp".into(),
+                        },
+                        true,
+                    )
+                    .expect("agent"),
+                ),
+                video: None,
+                ssrc: None,
+            },
+            Box::new(SilenceSource),
+            Box::new(CallSink {
+                level: LevelSink {
+                    heard: call.heard.clone(),
+                },
+                speaker: SpeakerSlot::default(),
+            }),
+        )
+        .expect("ours starts");
+        call.remote = Some(summary(&remote_offer(
+            "ru",
+            "rp",
+            1,
+            &format!("127.0.0.1 {}", their_addr.port()),
+        )));
+        call.controlling = true;
+        call.media = Some(media);
+        *lock(&control.active) = Some(call);
+        hears_more_than(&control, 0).await;
+        (control, far, theirs)
+    }
+
+    async fn renegotiate(control: &Arc<CallControl>, id: &CallId, offer: &str) {
+        let ended = control
+            .negotiate(None, id, Step::Renegotiate, offer, || async { Ok(()) })
+            .await;
+        assert!(ended.is_none());
+    }
+
+    fn restart_handle(control: &CallControl) -> Option<tokio::task::AbortHandle> {
+        lock(&control.active)
+            .as_ref()
+            .and_then(|a| a.restart.clone())
+    }
+
+    /// Waits until no ICE restart runs, or the call is gone.
+    async fn restarts_done(control: &CallControl) {
+        let started = Instant::now();
+        while restart_handle(control).is_some_and(|h| !h.is_finished()) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "restart never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn remote_of(control: &CallControl) -> Option<RemoteSummary> {
+        lock(&control.active)
+            .as_ref()
+            .and_then(|a| a.remote.clone())
+    }
+
+    fn their_ice() -> IceCredentials {
+        IceCredentials {
+            ufrag: "ru".into(),
+            pwd: "rp".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renegotiated_key_keeps_the_far_end_heard() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let their_port = theirs.local_addr().expect("theirs").port();
+        far.stop().await;
+        let offer = remote_offer("ru", "rp", 2, &format!("127.0.0.1 {their_port}"));
+        renegotiate(&control, &id, &offer).await;
+        assert!(
+            restart_handle(&control).is_none(),
+            "a key alone needs no ICE"
+        );
+        let rekeyed = {
+            let active = lock(&control.active);
+            let active = active.as_ref().expect("call");
+            assert!(active.remote == Some(summary(&offer)), "far end followed");
+            let us = active.socket.local_addr().expect("ours");
+            tone_from(theirs, us, their_ice(), active, 2)
+        };
+        hears_more_than(&control, heard(&control)).await;
+        rekeyed.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn a_far_end_that_moves_is_followed_by_an_ice_restart() {
+        let id = CallId("c1".into());
+        let (control, far, _) = running_call(&id).await;
+        far.stop().await;
+        let moved = test_socket().await;
+        let moved_addr = moved.local_addr().expect("moved");
+        let (us, local_ice) = {
+            let active = lock(&control.active);
+            let active = active.as_ref().expect("call");
+            (
+                active.socket.local_addr().expect("ours"),
+                active.local_ice.clone(),
+            )
+        };
+        let moved_ice = IceCredentials {
+            ufrag: "mu".into(),
+            pwd: "mp".into(),
+        };
+        let offer = remote_offer("mu", "mp", 3, &format!("127.0.0.1 {}", moved_addr.port()));
+        let their_agent = IceAgent::new(moved_ice.clone(), local_ice, false).expect("agent");
+        let responder = {
+            let moved = moved.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                loop {
+                    let Ok((len, from)) = moved.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    their_agent
+                        .handle_stun_request(&moved, &buf[..len], from)
+                        .await;
+                }
+            })
+        };
+        renegotiate(&control, &id, &offer).await;
+        restarts_done(&control).await;
+        responder.abort();
+        let _ = responder.await;
+        let restarted = {
+            let active = lock(&control.active);
+            let active = active.as_ref().expect("call");
+            assert!(active.remote == Some(summary(&offer)), "far end followed");
+            tone_from(moved, us, moved_ice, active, 3)
+        };
+        hears_more_than(&control, heard(&control)).await;
+        restarted.stop().await;
+        control.finish(&id).await;
+    }
+
+    /// An offer that moves the far end to a socket nobody answers on, and
+    /// optionally still lists where it was.
+    async fn offer_to_nowhere(theirs: &UdpSocket, still_listed: bool) -> (String, Arc<UdpSocket>) {
+        let silent = test_socket().await;
+        let port = silent.local_addr().expect("silent").port();
+        let their_port = theirs.local_addr().expect("theirs").port();
+        let offer = remote_offer("zu", "zp", 4, &format!("127.0.0.1 {port}"));
+        let offer = if still_listed {
+            offer.replace(
+                "m=x-data",
+                &format!(
+                    "a=candidate:2 1 UDP 2130706430 127.0.0.1 {their_port} typ host\r\nm=x-data"
+                ),
+            )
+        } else {
+            offer
+        };
+        (offer, silent)
+    }
+
+    #[tokio::test]
+    async fn a_failed_ice_restart_on_a_listed_path_keeps_it_and_takes_the_new_key() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let running = remote_of(&control).expect("running");
+        let (offer, _silent) = offer_to_nowhere(&theirs, true).await;
+        renegotiate(&control, &id, &offer).await;
+        assert_eq!(
+            remote_of(&control).expect("now").key,
+            summary(&offer).key,
+            "key in at once"
+        );
+        restarts_done(&control).await;
+        let now = remote_of(&control).expect("call kept");
+        assert_eq!(now.ice, running.ice, "path kept");
+        assert_eq!(now.candidates, running.candidates, "path kept");
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn a_far_end_that_left_for_an_unreachable_path_ends_the_call() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        control.set_events(tx);
+        let (offer, _silent) = offer_to_nowhere(&theirs, false).await;
+        renegotiate(&control, &id, &offer).await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(matches!(ended, Ok(Some(Event::CallEnded(ref c))) if *c == id));
+        assert!(lock(&control.active).is_none());
+        far.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_offer_abandons_an_older_offers_ice_restart() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let (unreachable, _silent) = offer_to_nowhere(&theirs, false).await;
+        renegotiate(&control, &id, &unreachable).await;
+        let older = restart_handle(&control).expect("restart running");
+        let back = remote_offer(
+            "ru",
+            "rp",
+            1,
+            &format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port()),
+        );
+        renegotiate(&control, &id, &back).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(older.is_finished(), "aborted");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            remote_of(&control) == Some(summary(&back)),
+            "call kept on the newest offer"
+        );
+        hears_more_than(&control, heard(&control)).await;
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn hanging_up_stops_a_running_ice_restart() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let (offer, _silent) = offer_to_nowhere(&theirs, true).await;
+        renegotiate(&control, &id, &offer).await;
+        let restart = restart_handle(&control).expect("restart running");
+        control.finish(&id).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(restart.is_finished());
+        far.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_offer_that_came_while_connecting_is_applied_once_media_runs() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let media = lock(&control.active)
+            .as_mut()
+            .and_then(|a| a.media.take())
+            .expect("media");
+        let at = format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port());
+        let offer = remote_offer("ru", "rp", 5, &at);
+        renegotiate(&control, &id, &offer).await;
+        assert!(
+            remote_of(&control) != Some(summary(&offer)),
+            "waits for media"
+        );
+        if let Some(active) = lock(&control.active).as_mut() {
+            assert!(active.pending_offer.is_some());
+            active.media = Some(media);
+        }
+        control.apply_pending(None, &id);
+        assert!(remote_of(&control) == Some(summary(&offer)), "applied");
+        far.stop().await;
+        let rekeyed = {
+            let active = lock(&control.active);
+            let active = active.as_ref().expect("call");
+            let us = active.socket.local_addr().expect("ours");
+            tone_from(theirs, us, their_ice(), active, 5)
+        };
+        hears_more_than(&control, heard(&control)).await;
+        rekeyed.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_offer_older_than_one_already_applied_is_dropped() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let media = lock(&control.active)
+            .as_mut()
+            .and_then(|a| a.media.take())
+            .expect("media");
+        let at = format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port());
+        let (older, newer) = (
+            remote_offer("ru", "rp", 6, &at),
+            remote_offer("ru", "rp", 7, &at),
+        );
+        renegotiate(&control, &id, &older).await;
+        if let Some(active) = lock(&control.active).as_mut() {
+            active.media = Some(media);
+        }
+        renegotiate(&control, &id, &newer).await;
+        assert!(remote_of(&control) == Some(summary(&newer)));
+        control.apply_pending(None, &id);
+        assert!(
+            remote_of(&control) == Some(summary(&newer)),
+            "the older queued offer lost"
+        );
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    /// A socket whose far end answers our first check only once released.
+    struct HeldResponder {
+        addr: SocketAddr,
+        checked: tokio::sync::oneshot::Receiver<()>,
+        release: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn held_responder(ice: IceCredentials, ours: IceCredentials) -> HeldResponder {
+        let socket = test_socket().await;
+        let addr = socket.local_addr().expect("held");
+        let (checked_tx, checked) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let agent = IceAgent::new(ice, ours, false).expect("agent");
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            checked_tx.send(()).ok();
+            release_rx.await.ok();
+            agent.handle_stun_request(&socket, &buf[..len], from).await;
+        });
+        HeldResponder {
+            addr,
+            checked,
+            release,
+            task,
+        }
+    }
+
+    fn sends_to(control: &CallControl) -> Option<SocketAddr> {
+        lock(&control.active)
+            .as_ref()
+            .and_then(|a| a.media.as_ref())
+            .and_then(|m| m.far_end().remote_addr(Stream::Audio).ok())
+    }
+
+    #[tokio::test]
+    async fn a_newer_offer_stops_an_older_restart_before_its_answer_is_posted() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let path = sends_to(&control).expect("path");
+        let local_ice = lock(&control.active)
+            .as_ref()
+            .map(|a| a.local_ice.clone())
+            .expect("ice");
+        let moved_ice = IceCredentials {
+            ufrag: "hu".into(),
+            pwd: "hp".into(),
+        };
+        let held = held_responder(moved_ice, local_ice).await;
+        let away = remote_offer("hu", "hp", 8, &format!("127.0.0.1 {}", held.addr.port()));
+        renegotiate(&control, &id, &away).await;
+        held.checked.await.expect("the older restart checked");
+        let back = remote_offer(
+            "ru",
+            "rp",
+            1,
+            &format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port()),
+        );
+        let release = held.release;
+        let ended = control
+            .negotiate(None, &id, Step::Renegotiate, &back, || async move {
+                release.send(()).ok();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(())
+            })
+            .await;
+        assert!(ended.is_none());
+        restarts_done(&control).await;
+        assert_eq!(
+            sends_to(&control),
+            Some(path),
+            "the older restart never moved the path"
+        );
+        assert!(remote_of(&control) == Some(summary(&back)));
+        held.task.abort();
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_answer_still_follows_the_far_end() {
+        let id = CallId("c1".into());
+        let (control, far, _) = running_call(&id).await;
+        let moved = test_socket().await;
+        let moved_addr = moved.local_addr().expect("moved");
+        let local_ice = lock(&control.active)
+            .as_ref()
+            .map(|a| a.local_ice.clone())
+            .expect("ice");
+        let agent = IceAgent::new(
+            IceCredentials {
+                ufrag: "fu".into(),
+                pwd: "fp".into(),
+            },
+            local_ice,
+            false,
+        )
+        .expect("agent");
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((len, from)) = moved.recv_from(&mut buf).await else {
+                    continue;
+                };
+                agent.handle_stun_request(&moved, &buf[..len], from).await;
+            }
+        });
+        let offer = remote_offer("fu", "fp", 9, &format!("127.0.0.1 {}", moved_addr.port()));
+        let ended = control
+            .negotiate(None, &id, Step::Renegotiate, &offer, || async {
+                Err("Teams refused the answer".to_string())
+            })
+            .await;
+        assert!(ended.is_none());
+        restarts_done(&control).await;
+        assert!(
+            remote_of(&control) == Some(summary(&offer)),
+            "key and path followed"
+        );
+        assert_eq!(sends_to(&control), Some(moved_addr));
+        responder.abort();
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn a_hung_answer_does_not_hold_up_the_next_one() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let at = format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port());
+        let hung = {
+            let (control, id, offer) = (
+                control.clone(),
+                id.clone(),
+                remote_offer("ru", "rp", 2, &at),
+            );
+            tokio::spawn(async move {
+                control
+                    .negotiate(None, &id, Step::Renegotiate, &offer, std::future::pending)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let next = remote_offer("ru", "rp", 3, &at);
+        let started = Instant::now();
+        renegotiate(&control, &id, &next).await;
+        assert!(started.elapsed() < ANSWER_POST_TIMEOUT * 3);
+        assert!(hung.await.expect("task").is_none());
+        assert!(remote_of(&control) == Some(summary(&next)));
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_renegotiations_apply_in_turn_and_the_last_key_wins() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let at = format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port());
+        let (slow_offer, quick_offer) = (
+            remote_offer("ru", "rp", 2, &at),
+            remote_offer("ru", "rp", 3, &at),
+        );
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let slow = {
+            let (control, order) = (control.clone(), order.clone());
+            let (id, offer) = (id.clone(), slow_offer.clone());
+            tokio::spawn(async move {
+                control
+                    .negotiate(None, &id, Step::Renegotiate, &offer, || async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        lock(&order).push("slow");
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let quick_order = order.clone();
+        let quick = control
+            .negotiate(None, &id, Step::Renegotiate, &quick_offer, || async move {
+                lock(&quick_order).push("quick");
+                Ok(())
+            })
+            .await;
+        assert!(quick.is_none());
+        assert!(slow.await.expect("task").is_none());
+        assert_eq!(*lock(&order), ["slow", "quick"], "answers go out in order");
+        let key = remote_of(&control).map(|r| r.key);
+        assert_eq!(key, Some(summary(&quick_offer).key));
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn ringing_is_reported_only_for_calls_snak_can_answer() {
+        let control = CallControl::default();
+        let make = || Caller::new("8:orgid:a".into(), String::new());
+        control.keep_offer(offer_with_progress("c1"));
+        assert!(control.ringing_report("c1", make).is_some());
+        assert!(control.ringing_report("c1", make).is_none(), "once");
+
+        let group = crate::calls::parse_incoming_offer(
+            "c2",
+            &serde_json::json!({
+                "callNotification": { "links": { "progress": "https://api.flightproxy.teams.microsoft.com/p" } },
+                "conversationInvitation": { "isMultiParty": true }
+            }),
+        )
+        .expect("offer");
+        control.keep_offer(group);
+        assert!(control.ringing_report("c2", make).is_none(), "group");
+
+        control.keep_offer(offer_with_progress("c3"));
+        *lock(&control.active) = Some(active(&CallId("other".into()), Stage::Connected).await);
+        assert!(control.ringing_report("c3", make).is_none(), "busy");
     }
 
     #[test]

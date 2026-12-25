@@ -12,18 +12,23 @@
 //! (told apart by payload type) or on its own, with its own SSRC and SRTP
 //! context. Loss on the inbound video sends a PLI; a PLI or FIR from the
 //! peer asks the [`VideoSource`] for a keyframe.
+//!
+//! A renegotiation can move the far end while the session runs: [`FarEnd`]
+//! restarts ICE against new candidates and switches to a new peer key
+//! without stopping the sources, sinks or SSRCs.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::ice::IceAgent;
+use crate::ice::{self, IceAgent, IceCandidate};
 use crate::rtcp::{self, RtpRecvStats, RtpSendStats};
 use crate::rtp;
 use crate::srtp::{self, SrtpContext, SrtpKeyingMaterial};
@@ -40,6 +45,9 @@ const RTCP_CNAME: &str = "snak";
 const VIDEO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MIN_PLI_INTERVAL: Duration = Duration::from_millis(250);
 const RTP_PAYLOAD_TYPE_MASK: u8 = 0x7F;
+/// STUN replies an ICE restart can have waiting; more are dropped, as a
+/// lost reply is retried anyway.
+const TAP_CAPACITY: usize = 64;
 
 /// A socket of its own for video, when its m-line has its own ICE and port.
 pub struct VideoTransport {
@@ -174,13 +182,7 @@ struct VideoRx {
 }
 
 impl VideoRx {
-    async fn receive(
-        &mut self,
-        socket: &UdpSocket,
-        remote: SocketAddr,
-        shared: &Shared,
-        data: &[u8],
-    ) {
+    async fn receive(&mut self, path: &Path, shared: &Shared, data: &[u8]) {
         let plain = srtp::unprotect(&mut lock(&self.shared.srtp), data);
         let Some(plain) = plain.ok().filter(|p| p.len() >= rtp::RTP_HEADER_SIZE) else {
             lock(&shared.stats).rejected += 1;
@@ -202,11 +204,11 @@ impl VideoRx {
             self.sink.show(frame);
         }
         if out.keyframe_needed {
-            self.send_pli(socket, remote, shared).await;
+            self.send_pli(path, shared).await;
         }
     }
 
-    async fn send_pli(&mut self, socket: &UdpSocket, remote: SocketAddr, shared: &Shared) {
+    async fn send_pli(&mut self, path: &Path, shared: &Shared) {
         let now = time::Instant::now();
         if self
             .last_pli
@@ -220,7 +222,7 @@ impl VideoRx {
         let pli = rtcp::build_pli(self.shared.ssrc, media);
         let protected = srtp::protect_rtcp(&mut lock(&self.shared.srtp), &pli);
         if let Ok(protected) = protected
-            && socket.send_to(&protected, remote).await.is_ok()
+            && path.send(&protected).await
         {
             self.last_pli = Some(now);
             lock(&shared.stats).pli_sent += 1;
@@ -238,11 +240,193 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+type TapSender = mpsc::Sender<(Vec<u8>, SocketAddr)>;
+
+/// One socket's far end: where media goes, who answers the peer's checks,
+/// and, while ICE restarts, where STUN replies are handed over.
+struct Path {
+    socket: Arc<UdpSocket>,
+    remote: Mutex<SocketAddr>,
+    ice: Mutex<Option<Arc<IceAgent>>>,
+    restart: Mutex<Option<Restart>>,
+    restarts: std::sync::atomic::AtomicU64,
+}
+
+/// The ICE restart running on a path; a newer one replaces it.
+struct Restart {
+    id: u64,
+    tap: TapSender,
+    /// The far end's new candidates, whose media is let in (SRTP still has
+    /// to authenticate it) before the switch.
+    moving_to: Vec<SocketAddr>,
+}
+
+impl Path {
+    fn new(socket: Arc<UdpSocket>, remote: SocketAddr, ice: Option<IceAgent>) -> Arc<Self> {
+        Arc::new(Self {
+            socket,
+            remote: Mutex::new(remote),
+            ice: Mutex::new(ice.map(Arc::new)),
+            restart: Mutex::new(None),
+            restarts: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Whether media from `from` belongs to this path.
+    fn is_peer(&self, from: SocketAddr) -> bool {
+        from == self.remote()
+            || lock(&self.restart)
+                .as_ref()
+                .is_some_and(|r| r.moving_to.contains(&from))
+    }
+
+    fn remote(&self) -> SocketAddr {
+        *lock(&self.remote)
+    }
+
+    async fn send(&self, data: &[u8]) -> bool {
+        self.socket.send_to(data, self.remote()).await.is_ok()
+    }
+
+    /// Hands a STUN reply to a running ICE restart; false when none runs.
+    fn tapped(&self, data: &[u8], from: SocketAddr) -> bool {
+        lock(&self.restart)
+            .as_ref()
+            .is_some_and(|r| r.tap.try_send((data.to_vec(), from)).is_ok())
+    }
+}
+
+/// Ends a path's ICE restart `1` however it ends, unless a newer one
+/// replaced it meanwhile.
+struct TapGuard<'a>(&'a Path, u64);
+
+impl Drop for TapGuard<'_> {
+    fn drop(&mut self) {
+        let mut restart = lock(&self.0.restart);
+        if restart.as_ref().is_some_and(|r| r.id == self.1) {
+            restart.take();
+        }
+    }
+}
+
+/// Which stream of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Audio,
+    Video,
+}
+
+/// Moves a running session's far end, as a renegotiation asks: new
+/// candidates and ICE credentials, or a new peer key. Sources, sinks,
+/// SSRCs and our own key stay as they are. Cheap to clone, and usable
+/// without holding the [`MediaSession`].
+#[derive(Clone)]
+pub struct FarEnd {
+    audio: Arc<Path>,
+    shared: Arc<Shared>,
+    video: Option<(Arc<Path>, Arc<VideoShared>)>,
+}
+
+impl std::fmt::Debug for FarEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FarEnd")
+            .field("video", &self.video.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FarEnd {
+    fn path(&self, stream: Stream) -> Result<&Arc<Path>> {
+        match (stream, &self.video) {
+            (Stream::Audio, _) => Ok(&self.audio),
+            (Stream::Video, Some((path, _))) if Arc::ptr_eq(path, &self.audio) => {
+                bail!("video shares the audio socket; move the audio stream instead")
+            }
+            (Stream::Video, Some((path, _))) => Ok(path),
+            (Stream::Video, None) => bail!("the session has no video"),
+        }
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video.is_some()
+    }
+
+    /// Where `stream` sends now.
+    pub fn remote_addr(&self, stream: Stream) -> Result<SocketAddr> {
+        Ok(self.path(stream)?.remote())
+    }
+
+    /// Runs `agent`'s checks against `candidates` on the stream's socket
+    /// while media keeps flowing on the old path. On success the stream
+    /// sends to the pair that answered and `agent` answers the peer's
+    /// checks from then on; on failure nothing changes. A newer restart on
+    /// the same stream replaces a running one, which then fails without
+    /// touching the path, so the newest offer's restart wins.
+    pub async fn restart_ice(
+        &self,
+        stream: Stream,
+        agent: IceAgent,
+        candidates: &[IceCandidate],
+    ) -> Result<SocketAddr> {
+        let path = self.path(stream)?;
+        let (tx, mut replies) = mpsc::channel(TAP_CAPACITY);
+        let id = path.restarts.fetch_add(1, Ordering::Relaxed);
+        let moving_to = candidates
+            .iter()
+            .filter(|c| c.transport == ice::Transport::Udp)
+            .filter_map(|c| {
+                let ip: std::net::IpAddr = c.address.parse().ok()?;
+                Some(SocketAddr::new(ip, c.port))
+            })
+            .collect();
+        *lock(&path.restart) = Some(Restart {
+            id,
+            tap: tx,
+            moving_to,
+        });
+        let _guard = TapGuard(path, id);
+        let found = agent
+            .check_connectivity_tapped(&path.socket, &mut replies, candidates)
+            .await;
+        let restart = lock(&path.restart);
+        if !restart.as_ref().is_some_and(|r| r.id == id) {
+            bail!("this ICE restart was cancelled or replaced");
+        }
+        let found = found?;
+        *lock(&path.remote) = found.remote_addr;
+        *lock(&path.ice) = Some(Arc::new(agent));
+        drop(restart);
+        Ok(found.remote_addr)
+    }
+
+    /// Stops `stream`'s running ICE restart, if any, at once: from now on
+    /// it can't touch the path, whatever it was doing.
+    pub fn cancel_restart(&self, stream: Stream) {
+        if let Ok(path) = self.path(stream) {
+            lock(&path.restart).take();
+        }
+    }
+
+    /// Decrypts what the peer sends on `stream` with `remote_key` from now
+    /// on; packets under the old key are rejected.
+    pub fn rekey(&self, stream: Stream, remote_key: &SrtpKeyingMaterial) -> Result<()> {
+        match (stream, &self.video) {
+            (Stream::Audio, _) => srtp::rekey_remote(&mut lock(&self.shared.srtp), remote_key),
+            (Stream::Video, Some((_, video))) => {
+                srtp::rekey_remote(&mut lock(&video.srtp), remote_key);
+            }
+            (Stream::Video, None) => bail!("the session has no video"),
+        }
+        Ok(())
+    }
+}
+
 /// A running audio stream. Dropping it stops the stream.
 pub struct MediaSession {
     shared: Arc<Shared>,
     local_addr: SocketAddr,
     tasks: Vec<JoinHandle<()>>,
+    far_end: FarEnd,
 }
 
 impl std::fmt::Debug for MediaSession {
@@ -276,21 +460,13 @@ impl MediaSession {
             recv: Mutex::new(RecvState::default()),
             muted: AtomicBool::new(false),
         });
+        let audio_path = Path::new(config.socket, config.remote_addr, config.ice);
         let mut tasks = vec![
-            tokio::spawn(send_loop(
-                config.socket.clone(),
-                config.remote_addr,
-                shared.clone(),
-                ssrc,
-                source,
-            )),
-            tokio::spawn(rtcp_loop(
-                config.socket.clone(),
-                config.remote_addr,
-                shared.clone(),
-            )),
+            tokio::spawn(send_loop(audio_path.clone(), shared.clone(), ssrc, source)),
+            tokio::spawn(rtcp_loop(audio_path.clone(), shared.clone())),
         ];
         let mut video_on_audio_socket = None;
+        let mut far_video = None;
         if let Some(video) = config.video {
             if video.payload_type == rtp::PT_PCMU {
                 anyhow::bail!("video can't use the audio payload type");
@@ -314,41 +490,43 @@ impl MediaSession {
                 sink: video.sink,
                 last_pli: None,
             };
-            let (socket, remote) = match video.transport {
+            let path = match video.transport {
                 Some(transport) => {
+                    let path = Path::new(transport.socket, transport.remote_addr, transport.ice);
                     tasks.push(tokio::spawn(recv_loop(
-                        transport.socket.clone(),
-                        transport.remote_addr,
+                        path.clone(),
                         shared.clone(),
-                        transport.ice,
                         None,
                         Some(rx),
                     )));
-                    (transport.socket, transport.remote_addr)
+                    path
                 }
                 None => {
                     video_on_audio_socket = Some(rx);
-                    (config.socket.clone(), config.remote_addr)
+                    audio_path.clone()
                 }
             };
             tasks.push(tokio::spawn(video_send_loop(
-                socket,
-                remote,
+                path.clone(),
                 shared.clone(),
-                video_shared,
+                video_shared.clone(),
                 packetizer,
                 video.source,
             )));
+            far_video = Some((path, video_shared));
         }
         tasks.push(tokio::spawn(recv_loop(
-            config.socket,
-            config.remote_addr,
+            audio_path.clone(),
             shared.clone(),
-            config.ice,
             Some(sink),
             video_on_audio_socket,
         )));
         Ok(Self {
+            far_end: FarEnd {
+                audio: audio_path,
+                shared: shared.clone(),
+                video: far_video,
+            },
             shared,
             local_addr,
             tasks,
@@ -357,6 +535,11 @@ impl MediaSession {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// A handle that moves this session's far end after a renegotiation.
+    pub fn far_end(&self) -> FarEnd {
+        self.far_end.clone()
     }
 
     /// Muting keeps sending, but silence: the peer keeps a steady stream and
@@ -425,8 +608,7 @@ fn encode_frame(frame: Option<Vec<i16>>) -> Vec<u8> {
 }
 
 async fn send_loop(
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
+    path: Arc<Path>,
     shared: Arc<Shared>,
     ssrc: u32,
     mut source: Box<dyn AudioSource>,
@@ -446,7 +628,7 @@ async fn send_loop(
         let packet = rtp::encode(rtp::PT_PCMU, seq, timestamp, ssrc, &payload);
         let protected = srtp::protect(&mut lock(&shared.srtp), &packet);
         if let Ok(protected) = protected
-            && socket.send_to(&protected, remote).await.is_ok()
+            && path.send(&protected).await
         {
             lock(&shared.stats).packets_sent += 1;
             let mut send = lock(&shared.send);
@@ -460,8 +642,7 @@ async fn send_loop(
 }
 
 async fn video_send_loop(
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
+    path: Arc<Path>,
     shared: Arc<Shared>,
     video: Arc<VideoShared>,
     mut packetizer: Packetizer,
@@ -482,7 +663,7 @@ async fn video_send_loop(
         for packet in packetizer.packetize(&nals, frame.timestamp) {
             let protected = srtp::protect(&mut lock(&video.srtp), &packet);
             if let Ok(protected) = protected
-                && socket.send_to(&protected, remote).await.is_ok()
+                && path.send(&protected).await
             {
                 lock(&shared.stats).video_packets_sent += 1;
             }
@@ -490,7 +671,7 @@ async fn video_send_loop(
     }
 }
 
-async fn rtcp_loop(socket: Arc<UdpSocket>, remote: SocketAddr, shared: Arc<Shared>) {
+async fn rtcp_loop(path: Arc<Path>, shared: Arc<Shared>) {
     let mut interval = time::interval(RTCP_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     interval.tick().await;
@@ -503,7 +684,7 @@ async fn rtcp_loop(socket: Arc<UdpSocket>, remote: SocketAddr, shared: Arc<Share
         };
         let protected = srtp::protect_rtcp(&mut lock(&shared.srtp), &report);
         if let Ok(protected) = protected
-            && socket.send_to(&protected, remote).await.is_ok()
+            && path.send(&protected).await
         {
             lock(&shared.stats).rtcp_sent += 1;
         }
@@ -511,24 +692,24 @@ async fn rtcp_loop(socket: Arc<UdpSocket>, remote: SocketAddr, shared: Arc<Share
 }
 
 async fn recv_loop(
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
+    path: Arc<Path>,
     shared: Arc<Shared>,
-    ice: Option<IceAgent>,
     mut audio: Option<Box<dyn AudioSink>>,
     mut video: Option<VideoRx>,
 ) {
     let mut buf = [0u8; RECV_BUFFER_LEN];
     loop {
-        let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+        let Ok((len, from)) = path.socket.recv_from(&mut buf).await else {
             time::sleep(FRAME_INTERVAL).await;
             continue;
         };
         let data = &buf[..len];
         match classify(data) {
+            Datagram::Stun if ice::is_stun_response(data) && path.tapped(data, from) => {}
             Datagram::Stun => {
-                let answered = match &ice {
-                    Some(agent) => agent.handle_stun_request(&socket, data, from).await,
+                let agent = lock(&path.ice).clone();
+                let answered = match agent {
+                    Some(agent) => agent.handle_stun_request(&path.socket, data, from).await,
                     None => None,
                 };
                 let mut stats = lock(&shared.stats);
@@ -538,17 +719,17 @@ async fn recv_loop(
                     stats.ignored += 1;
                 }
             }
-            Datagram::Rtp if from == remote => {
+            Datagram::Rtp if path.is_peer(from) => {
                 let payload_type = data[1] & RTP_PAYLOAD_TYPE_MASK;
                 match (&mut video, &mut audio) {
                     (Some(video), _) if video.shared.payload_type == payload_type => {
-                        video.receive(&socket, remote, &shared, data).await;
+                        video.receive(&path, &shared, data).await;
                     }
                     (_, Some(sink)) => receive_audio(&shared, sink.as_mut(), data),
                     _ => lock(&shared.stats).ignored += 1,
                 }
             }
-            Datagram::Rtcp if from == remote => {
+            Datagram::Rtcp if path.is_peer(from) => {
                 let report = audio
                     .as_ref()
                     .and_then(|_| srtp::unprotect_rtcp(&mut lock(&shared.srtp), data).ok())
@@ -920,6 +1101,356 @@ mod tests {
         );
         pair.a.stop().await;
         pair.b.stop().await;
+    }
+
+    /// Answers every ICE check that reaches `socket`, until aborted.
+    fn answer_checks(socket: Arc<UdpSocket>, agent: IceAgent) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buf = [0u8; RECV_BUFFER_LEN];
+            loop {
+                let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                    continue;
+                };
+                agent.handle_stun_request(&socket, &buf[..len], from).await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn media_from_the_far_ends_new_address_plays_while_ice_restarts() {
+        let (mut us, them, _, _) = connected().await;
+        let far = us.session.far_end();
+        them.stop().await;
+        let moved = bind().await;
+        let moved_addr = moved.local_addr().expect("moved");
+        far.rekey(Stream::Audio, &key(0x55)).expect("rekeys");
+        let (sink, _) = ChannelSink::new(16);
+        let mute_to_checks = MediaSession::start(
+            SessionConfig {
+                socket: moved,
+                remote_addr: us.addr,
+                local_key: key(0x55),
+                remote_key: us.key.clone(),
+                ice: None,
+                video: None,
+                ssrc: None,
+            },
+            Box::new(ToneSource::new(660.0)),
+            Box::new(sink),
+        )
+        .expect("far end starts");
+        let agent = IceAgent::new(
+            us.creds.clone(),
+            creds("eeee", "e-password-0123456789"),
+            true,
+        )
+        .expect("a");
+        let restart = {
+            let far = far.clone();
+            tokio::spawn(async move {
+                far.restart_ice(Stream::Audio, agent, &[host(moved_addr)])
+                    .await
+            })
+        };
+        hears_tone(&mut us.heard).await;
+        assert!(restart.await.expect("task").is_err(), "nobody answered");
+        mute_to_checks.stop().await;
+        us.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_newest_ice_restart_wins() {
+        let (us, them, _, _) = connected().await;
+        let far = us.session.far_end();
+        let silent = bind().await;
+        let silent_addr = silent.local_addr().expect("silent");
+        let stale = IceAgent::new(
+            us.creds.clone(),
+            creds("ffff", "f-password-0123456789"),
+            true,
+        )
+        .expect("a");
+        let older = {
+            let far = far.clone();
+            tokio::spawn(async move {
+                far.restart_ice(Stream::Audio, stale, &[host(silent_addr)])
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let moved = bind().await;
+        let moved_addr = moved.local_addr().expect("moved");
+        let moved_creds = creds("gggg", "g-password-0123456789");
+        let responder = answer_checks(
+            moved.clone(),
+            IceAgent::new(moved_creds.clone(), us.creds.clone(), false).expect("g"),
+        );
+        let newer = IceAgent::new(us.creds.clone(), moved_creds, true).expect("a");
+        let found = far
+            .restart_ice(Stream::Audio, newer, &[host(moved_addr)])
+            .await;
+        assert_eq!(found.expect("newest restart"), moved_addr);
+        assert!(older.await.expect("task").is_err(), "superseded");
+        assert_eq!(far.remote_addr(Stream::Audio).expect("audio"), moved_addr);
+        responder.abort();
+        them.stop().await;
+        us.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_restart_never_switches_the_path_even_when_its_check_succeeds() {
+        let (us, them, _, _) = connected().await;
+        let far = us.session.far_end();
+        let path = far.remote_addr(Stream::Audio).expect("audio");
+        let moved = bind().await;
+        let moved_addr = moved.local_addr().expect("moved");
+        let moved_creds = creds("hhhh", "h-password-0123456789");
+        let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let responder = {
+            let agent = IceAgent::new(moved_creds.clone(), us.creds.clone(), false).expect("h");
+            let moved = moved.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; RECV_BUFFER_LEN];
+                let (len, from) = moved.recv_from(&mut buf).await.expect("a check");
+                checked_tx.send(()).ok();
+                release_rx.await.ok();
+                agent.handle_stun_request(&moved, &buf[..len], from).await;
+            })
+        };
+        let agent = IceAgent::new(us.creds.clone(), moved_creds, true).expect("a");
+        let restart = {
+            let far = far.clone();
+            tokio::spawn(async move {
+                far.restart_ice(Stream::Audio, agent, &[host(moved_addr)])
+                    .await
+            })
+        };
+        checked_rx.await.expect("the check arrived");
+        far.cancel_restart(Stream::Audio);
+        release_tx.send(()).ok();
+        assert!(restart.await.expect("task").is_err(), "cancelled");
+        assert_eq!(far.remote_addr(Stream::Audio).expect("audio"), path);
+        responder.abort();
+        them.stop().await;
+        us.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn video_on_the_audio_socket_cannot_be_moved_on_its_own() {
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let remotes = (
+            sock_b.local_addr().expect("b"),
+            sock_a.local_addr().expect("a"),
+        );
+        let call = start_video_call((sock_a, sock_b), remotes, (None, None));
+        let far = call.a.far_end();
+        assert!(far.has_video());
+        assert!(far.remote_addr(Stream::Video).is_err());
+        far.rekey(Stream::Video, &key(0x77))
+            .expect("video keys are its own");
+        call.a.stop().await;
+        call.b.stop().await;
+    }
+
+    /// Waits for a loud frame, skipping what was queued before.
+    async fn hears_tone(rx: &mut Receiver<Vec<i16>>) {
+        while rx.try_recv().is_ok() {}
+        let deadline = time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let frame = time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("a loud frame within 3 s")
+                .expect("sink open");
+            if rms(&frame) > 10_000.0 {
+                return;
+            }
+        }
+    }
+
+    struct Ours {
+        session: MediaSession,
+        heard: Receiver<Vec<i16>>,
+        addr: SocketAddr,
+        creds: IceCredentials,
+        key: SrtpKeyingMaterial,
+    }
+
+    /// Our end of a call: a tone out, what it hears in a channel.
+    fn our_end(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        creds: IceCredentials,
+        agent: IceAgent,
+        remote_key: SrtpKeyingMaterial,
+    ) -> Ours {
+        let addr = socket.local_addr().expect("ours");
+        let (sink, heard) = ChannelSink::new(256);
+        let key = key(0x11);
+        let session = MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: remote,
+                local_key: key.clone(),
+                remote_key,
+                ice: Some(agent),
+                video: None,
+                ssrc: Some(0x5EED_CAFE),
+            },
+            Box::new(ToneSource::new(440.0)),
+            Box::new(sink),
+        )
+        .expect("ours starts");
+        Ours {
+            session,
+            heard,
+            addr,
+            creds,
+            key,
+        }
+    }
+
+    /// The far end of a call on `socket`: a tone out, what it hears in a
+    /// channel.
+    fn far_end(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        agent: IceAgent,
+        local_key: SrtpKeyingMaterial,
+        remote_key: SrtpKeyingMaterial,
+    ) -> (MediaSession, Receiver<Vec<i16>>) {
+        let (sink, heard) = ChannelSink::new(256);
+        let session = MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: remote,
+                local_key,
+                remote_key,
+                ice: Some(agent),
+                video: None,
+                ssrc: None,
+            },
+            Box::new(ToneSource::new(660.0)),
+            Box::new(sink),
+        )
+        .expect("far end starts");
+        (session, heard)
+    }
+
+    /// Us and a far end that heard each other over ICE on loopback.
+    async fn connected() -> (Ours, MediaSession, Receiver<Vec<i16>>, Arc<UdpSocket>) {
+        let (ours, theirs) = (bind().await, bind().await);
+        let (our_addr, their_addr) = (
+            ours.local_addr().expect("a"),
+            theirs.local_addr().expect("b"),
+        );
+        let (our_creds, their_creds) = (
+            creds("aaaa", "a-password-0123456789"),
+            creds("bbbb", "b-password-0123456789"),
+        );
+        let our_agent = IceAgent::new(our_creds.clone(), their_creds.clone(), true).expect("a");
+        let their_agent = IceAgent::new(their_creds, our_creds.clone(), false).expect("b");
+        let (to_them, to_us) = ([host(their_addr)], [host(our_addr)]);
+        let (found, _) = tokio::join!(
+            our_agent.check_connectivity(&ours, &to_them),
+            their_agent.check_connectivity(&theirs, &to_us),
+        );
+        assert_eq!(found.expect("our check").remote_addr, their_addr);
+        let mut us = our_end(ours, their_addr, our_creds, our_agent, key(0x22));
+        let (them, mut heard_by_them) = far_end(
+            theirs.clone(),
+            our_addr,
+            their_agent,
+            key(0x22),
+            us.key.clone(),
+        );
+        hears_tone(&mut us.heard).await;
+        hears_tone(&mut heard_by_them).await;
+        (us, them, heard_by_them, theirs)
+    }
+
+    #[tokio::test]
+    async fn media_carries_on_after_the_far_end_moves_and_rekeys() {
+        let (mut us, them, _, _) = connected().await;
+        let far = us.session.far_end();
+        let sent_before = us.session.stats().packets_sent;
+        them.stop().await;
+
+        let moved = bind().await;
+        let moved_addr = moved.local_addr().expect("moved");
+        let moved_creds = creds("cccc", "c-password-0123456789");
+        let our_agent = IceAgent::new(us.creds.clone(), moved_creds.clone(), true).expect("a");
+        let their_agent = IceAgent::new(moved_creds, us.creds.clone(), false).expect("c");
+        let responder = answer_checks(moved.clone(), their_agent);
+        let restarted = far
+            .restart_ice(Stream::Audio, our_agent, &[host(moved_addr)])
+            .await;
+        responder.abort();
+        let _ = responder.await;
+        assert_eq!(restarted.expect("ICE restarts"), moved_addr);
+        let their_agent = IceAgent::new(
+            creds("cccc", "c-password-0123456789"),
+            us.creds.clone(),
+            false,
+        )
+        .expect("c");
+        assert_eq!(far.remote_addr(Stream::Audio).expect("audio"), moved_addr);
+        far.rekey(Stream::Audio, &key(0x33)).expect("rekeys");
+
+        let (moved_session, mut heard_by_moved) =
+            far_end(moved, us.addr, their_agent, key(0x33), us.key.clone());
+        hears_tone(&mut us.heard).await;
+        hears_tone(&mut heard_by_moved).await;
+        assert!(us.session.stats().packets_sent > sent_before);
+        assert!(far.rekey(Stream::Video, &key(0x33)).is_err());
+        moved_session.stop().await;
+        us.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_peer_key_alone_keeps_the_path() {
+        let (mut us, them, _, theirs) = connected().await;
+        let far = us.session.far_end();
+        let path = far.remote_addr(Stream::Audio).expect("audio");
+        them.stop().await;
+        let agent = IceAgent::new(
+            creds("bbbb", "b-password-0123456789"),
+            us.creds.clone(),
+            false,
+        )
+        .expect("b");
+        far.rekey(Stream::Audio, &key(0x44)).expect("rekeys");
+        let (rekeyed, mut heard_by_them) =
+            far_end(theirs, us.addr, agent, key(0x44), us.key.clone());
+        hears_tone(&mut us.heard).await;
+        hears_tone(&mut heard_by_them).await;
+        assert_eq!(far.remote_addr(Stream::Audio).expect("audio"), path);
+        rekeyed.stop().await;
+        us.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_ice_restart_leaves_the_call_where_it_was() {
+        let (mut us, them, _, _) = connected().await;
+        let far = us.session.far_end();
+        let path = far.remote_addr(Stream::Audio).expect("audio");
+        let silent = bind().await;
+        let agent = IceAgent::new(
+            us.creds.clone(),
+            creds("dddd", "d-password-0123456789"),
+            true,
+        )
+        .expect("a");
+        let silent_addr = silent.local_addr().expect("silent");
+        assert!(
+            far.restart_ice(Stream::Audio, agent, &[host(silent_addr)])
+                .await
+                .is_err()
+        );
+        assert_eq!(far.remote_addr(Stream::Audio).expect("audio"), path);
+        hears_tone(&mut us.heard).await;
+        them.stop().await;
+        us.session.stop().await;
     }
 
     const VIDEO_PT: u8 = 96;

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 use crate::stun::{self, Message, MessageBuilder, TransactionId, attr, msg};
 
@@ -404,6 +405,35 @@ async fn recv_until(
     }
 }
 
+/// STUN datagrams someone else read off a socket, with who sent them.
+pub type StunTap = mpsc::Receiver<(Vec<u8>, SocketAddr)>;
+
+/// Where a connectivity check reads its replies: the socket itself, or a
+/// tap fed by whoever already reads the socket (a running media session).
+enum Inbox<'a> {
+    Socket,
+    Tap(&'a mut StunTap),
+}
+
+impl Inbox<'_> {
+    async fn recv_until(
+        &mut self,
+        socket: &UdpSocket,
+        buf: &mut [u8],
+        deadline: tokio::time::Instant,
+    ) -> Option<(usize, SocketAddr)> {
+        match self {
+            Self::Socket => recv_until(socket, buf, deadline).await,
+            Self::Tap(tap) => {
+                let (data, from) = tokio::time::timeout_at(deadline, tap.recv()).await.ok()??;
+                let len = data.len().min(buf.len());
+                buf[..len].copy_from_slice(&data[..len]);
+                Some((len, from))
+            }
+        }
+    }
+}
+
 /// The pair that passed a connectivity check.
 #[derive(Debug, Clone)]
 pub struct IceCheckResult {
@@ -470,6 +500,29 @@ impl IceAgent {
         socket: &UdpSocket,
         remote_candidates: &[IceCandidate],
     ) -> Result<IceCheckResult> {
+        self.check(socket, Inbox::Socket, remote_candidates).await
+    }
+
+    /// Like [`Self::check_connectivity`], for a socket someone else keeps
+    /// reading: checks go out on `socket`, and their replies come in on
+    /// `replies`. The reader answers the peer's own checks meanwhile. This
+    /// is how a running call restarts ICE without stopping its media.
+    pub async fn check_connectivity_tapped(
+        &self,
+        socket: &UdpSocket,
+        replies: &mut StunTap,
+        remote_candidates: &[IceCandidate],
+    ) -> Result<IceCheckResult> {
+        self.check(socket, Inbox::Tap(replies), remote_candidates)
+            .await
+    }
+
+    async fn check(
+        &self,
+        socket: &UdpSocket,
+        mut inbox: Inbox<'_>,
+        remote_candidates: &[IceCandidate],
+    ) -> Result<IceCheckResult> {
         let candidates: Vec<SocketAddr> = by_priority(remote_candidates)
             .into_iter()
             .filter_map(IceCandidate::socket_addr)
@@ -478,7 +531,7 @@ impl IceAgent {
             bail!("no UDP candidates to check");
         }
         for candidate in &candidates {
-            if let Some(result) = self.check_candidate(socket, *candidate).await? {
+            if let Some(result) = self.check_candidate(socket, &mut inbox, *candidate).await? {
                 return Ok(result);
             }
         }
@@ -488,6 +541,7 @@ impl IceAgent {
     async fn check_candidate(
         &self,
         socket: &UdpSocket,
+        inbox: &mut Inbox<'_>,
         candidate: SocketAddr,
     ) -> Result<Option<IceCheckResult>> {
         let username = format!("{}:{}", self.remote_creds.ufrag, self.local_creds.ufrag);
@@ -511,7 +565,7 @@ impl IceAgent {
                 .with_context(|| format!("ICE check send to {candidate} failed"))?;
 
             let deadline = tokio::time::Instant::now() + CHECK_TIMEOUT;
-            while let Some((len, from)) = recv_until(socket, &mut buf, deadline).await {
+            while let Some((len, from)) = inbox.recv_until(socket, &mut buf, deadline).await {
                 let data = &buf[..len];
                 if let Some(response) = self.answer(data, from)? {
                     let _ = socket.send_to(&response, from).await;
@@ -874,6 +928,41 @@ mod tests {
         assert_eq!(ra.mapped_addr, a_addr);
         assert_eq!(rb.remote_addr, a_addr);
         assert_eq!(rb.mapped_addr, b_addr);
+    }
+
+    #[tokio::test]
+    async fn a_tapped_check_reads_replies_from_whoever_reads_the_socket() {
+        let a_sock = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = b_sock.local_addr().unwrap();
+        let a = IceAgent::new(creds("aaaa", "a-pass"), creds("bbbb", "b-pass"), true).unwrap();
+        let b = IceAgent::new(creds("bbbb", "b-pass"), creds("aaaa", "a-pass"), false).unwrap();
+        let responder = async {
+            let mut buf = [0u8; 1500];
+            loop {
+                let (len, from) = b_sock.recv_from(&mut buf).await.unwrap();
+                b.handle_stun_request(&b_sock, &buf[..len], from).await;
+            }
+        };
+        let (tx, mut tap) = mpsc::channel(64);
+        let reader_sock = a_sock.clone();
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let (len, from) = reader_sock.recv_from(&mut buf).await.unwrap();
+                if is_stun_response(&buf[..len]) {
+                    tx.try_send((buf[..len].to_vec(), from)).ok();
+                }
+            }
+        });
+        let to_b = [host(b_addr, 1)];
+        tokio::select! {
+            result = a.check_connectivity_tapped(&a_sock, &mut tap, &to_b) => {
+                assert_eq!(result.unwrap().remote_addr, b_addr);
+            }
+            _ = responder => unreachable!(),
+        }
+        reader.abort();
     }
 
     #[tokio::test]

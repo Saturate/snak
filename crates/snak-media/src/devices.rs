@@ -1,7 +1,9 @@
-//! The default microphone and speaker through cpal, converted to and from
-//! the call's 8 kHz mono. Each device runs on its own thread because cpal
-//! streams can't move between threads, and is reopened on the current
-//! default device when its stream fails. The microphone runs through echo
+//! The microphone and speaker through cpal, converted to and from the
+//! call's 8 kHz mono. Each opens the device asked for by name, or the
+//! system default when none is asked for or none has that name. Each
+//! device runs on its own thread because cpal streams can't move between
+//! threads, and is reopened (again by name, else on the current default)
+//! when its stream fails. The microphone runs through echo
 //! cancellation against what the speaker played, and noise suppression.
 
 use std::collections::VecDeque;
@@ -18,7 +20,7 @@ use crate::resample::{
     take_frame, to_i16, trim,
 };
 use crate::supervise::{DeviceThread, Faults, REOPEN};
-use crate::{AudioSink, AudioSource, SAMPLE_RATE_HZ};
+use crate::{AudioSink, AudioSource, SAMPLE_RATE_HZ, find_labelled, labelled};
 
 /// Device frames the speaker fills per lock of its queue. Each yields at
 /// most one 8 kHz sample, so this also sizes the buffer that records what
@@ -26,20 +28,76 @@ use crate::{AudioSink, AudioSource, SAMPLE_RATE_HZ};
 /// growing it.
 const PLAYBACK_PIECE: usize = 512;
 
-/// The default input device, captured into 20 ms frames.
+/// Names of the input devices, for choosing one, numbered where two share
+/// a name. Names can identify a person, so show them and never log them.
+pub fn microphone_names() -> Vec<String> {
+    let host = cpal::default_host();
+    match host.input_devices() {
+        Ok(devices) => labelled(devices.map(|d| (device_name(&d), ())))
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Names of the output devices, for choosing one.
+pub fn speaker_names() -> Vec<String> {
+    let host = cpal::default_host();
+    match host.output_devices() {
+        Ok(devices) => labelled(devices.map(|d| (device_name(&d), ())))
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_string())
+}
+
+/// The input device called `wanted`, else the default one. `true` when it
+/// is the one asked for.
+fn input_device(wanted: Option<&str>) -> Option<(cpal::Device, bool)> {
+    let host = cpal::default_host();
+    let chosen = wanted.and_then(|wanted| {
+        let devices = host.input_devices().ok()?;
+        find_labelled(devices.map(|d| (device_name(&d), d)), wanted)
+    });
+    match chosen {
+        Some(device) => Some((device, true)),
+        None => host.default_input_device().map(|d| (d, false)),
+    }
+}
+
+fn output_device(wanted: Option<&str>) -> Option<(cpal::Device, bool)> {
+    let host = cpal::default_host();
+    let chosen = wanted.and_then(|wanted| {
+        let devices = host.output_devices().ok()?;
+        find_labelled(devices.map(|d| (device_name(&d), d)), wanted)
+    });
+    match chosen {
+        Some(device) => Some((device, true)),
+        None => host.default_output_device().map(|d| (d, false)),
+    }
+}
+
+/// An input device, captured into 20 ms frames.
 pub struct Microphone {
     samples: Arc<Mutex<VecDeque<i16>>>,
     device: DeviceThread,
 }
 
 impl Microphone {
-    /// Opens the default input device. `echo` should be the one given to
-    /// the call's [`Speaker`], so what it plays is cancelled.
-    pub fn open(echo: EchoReference) -> anyhow::Result<Self> {
+    /// Opens the input device called `name`, or the default one. `echo`
+    /// should be the one given to the call's [`Speaker`], so what it plays
+    /// is cancelled.
+    pub fn open(echo: EchoReference, name: Option<String>) -> anyhow::Result<Self> {
         let samples = Arc::new(Mutex::new(VecDeque::with_capacity(CAPTURE_LIMIT)));
         let shared = samples.clone();
         let device = DeviceThread::spawn("microphone", &REOPEN, move |faults| {
-            open_microphone(&shared, &echo, faults)
+            open_microphone(&shared, &echo, name.as_deref(), faults)
         })?;
         Ok(Self { samples, device })
     }
@@ -58,20 +116,21 @@ impl AudioSource for Microphone {
     }
 }
 
-/// The default output device, playing 20 ms frames as they arrive.
+/// An output device, playing 20 ms frames as they arrive.
 pub struct Speaker {
     samples: Arc<Mutex<PlayoutBuffer>>,
     device: DeviceThread,
 }
 
 impl Speaker {
-    /// Opens the default output device and records what it plays into
-    /// `echo` for the microphone's echo canceller.
-    pub fn open(echo: EchoReference) -> anyhow::Result<Self> {
+    /// Opens the output device called `name`, or the default one, and
+    /// records what it plays into `echo` for the microphone's echo
+    /// canceller.
+    pub fn open(echo: EchoReference, name: Option<String>) -> anyhow::Result<Self> {
         let samples = Arc::new(Mutex::new(PlayoutBuffer::default()));
         let shared = samples.clone();
         let device = DeviceThread::spawn("speaker", &REOPEN, move |faults| {
-            open_speaker(&shared, &echo, faults)
+            open_speaker(&shared, &echo, name.as_deref(), faults)
         })?;
         Ok(Self { samples, device })
     }
@@ -91,15 +150,14 @@ impl AudioSink for Speaker {
 fn open_microphone(
     samples: &Arc<Mutex<VecDeque<i16>>>,
     echo: &EchoReference,
+    name: Option<&str>,
     faults: Faults,
 ) -> anyhow::Result<Stream> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or_else(|| anyhow!("no microphone"))?;
+    let (device, chosen) = input_device(name).ok_or_else(|| anyhow!("no microphone"))?;
     let config = device
         .default_input_config()
         .map_err(|e| anyhow!("microphone config: {:?}", e.kind()))?;
-    log_opened("microphone", &config);
+    log_opened("microphone", &config, name.is_some(), chosen);
     let processor = CaptureProcessor::new(echo.clone());
     let samples = samples.clone();
     match config.sample_format() {
@@ -114,15 +172,14 @@ fn open_microphone(
 fn open_speaker(
     samples: &Arc<Mutex<PlayoutBuffer>>,
     echo: &EchoReference,
+    name: Option<&str>,
     faults: Faults,
 ) -> anyhow::Result<Stream> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| anyhow!("no speaker"))?;
+    let (device, chosen) = output_device(name).ok_or_else(|| anyhow!("no speaker"))?;
     let config = device
         .default_output_config()
         .map_err(|e| anyhow!("speaker config: {:?}", e.kind()))?;
-    log_opened("speaker", &config);
+    log_opened("speaker", &config, name.is_some(), chosen);
     let samples = samples.clone();
     let echo = echo.clone();
     match config.sample_format() {
@@ -135,12 +192,15 @@ fn open_speaker(
 }
 
 /// Without the device's name: Bluetooth devices are often named after
-/// their owner.
-fn log_opened(what: &str, config: &cpal::SupportedStreamConfig) {
+/// their owner. `asked` says a device was chosen by name, `found` that it
+/// was there; asked but not found means the default stood in.
+fn log_opened(what: &str, config: &cpal::SupportedStreamConfig, asked: bool, found: bool) {
     tracing::info!(
         device = what,
         rate = config.sample_rate(),
         channels = config.channels(),
+        asked,
+        found,
         "audio: opened"
     );
 }

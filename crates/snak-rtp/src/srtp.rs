@@ -95,6 +95,14 @@ impl SessionKeys {
         )
     }
 
+    /// The same keys: a "new" key that is one already in use carries its
+    /// replay state on, so it can't rewind the window.
+    fn same(&self, other: &Self) -> bool {
+        self.cipher_key == other.cipher_key
+            && self.auth_key == other.auth_key
+            && self.salt == other.salt
+    }
+
     fn apply_keystream(&self, ssrc: u32, index: u64, data: &mut [u8]) {
         let iv = counter_iv(&self.salt, ssrc, index);
         let mut cipher = Aes128Ctr::new((&self.cipher_key).into(), (&iv).into());
@@ -180,6 +188,21 @@ pub struct SrtpContext {
     local_srtcp_index: u32,
     remote_window: ReplayWindow,
     remote_srtcp_window: ReplayWindow,
+    /// The peer's last proven keys, kept from a rekey until an SRTP packet
+    /// authenticates under the new key.
+    previous: Option<Box<PreviousRemote>>,
+    /// No SRTCP packet has authenticated under the newest key yet, so its
+    /// index may have started over.
+    srtcp_unproven: bool,
+}
+
+/// The peer's proven inbound keys and replay state from before a rekey.
+#[derive(Clone)]
+struct PreviousRemote {
+    srtp: SessionKeys,
+    srtcp: SessionKeys,
+    window: ReplayWindow,
+    srtcp_window: ReplayWindow,
 }
 
 impl std::fmt::Debug for SrtpContext {
@@ -252,7 +275,99 @@ pub fn create_context(local: &SrtpKeyingMaterial, remote: &SrtpKeyingMaterial) -
         local_srtcp_index: 0,
         remote_window: ReplayWindow::default(),
         remote_srtcp_window: ReplayWindow::default(),
+        previous: None,
+        srtcp_unproven: false,
     }
+}
+
+/// Switches the inbound direction to the peer's new key, as after a
+/// renegotiation that rekeyed the far end. Until an SRTP packet
+/// authenticates under the new key, each inbound packet is tried with the
+/// new key and the rollover counter carried over (the peer kept its
+/// sequence numbers), then with a fresh counter (it started over), then
+/// with the last proven key (it was sent before the switch); old-key
+/// packets keep the carried counter moving. The first new-key success
+/// settles it and drops the old key, for SRTCP too. A second rekey before
+/// the first is proven keeps the proven key as the fallback. A key that is
+/// the one in use, or the proven one, keeps its replay window, so a reused
+/// key can't replay what it already carried. Our outbound
+/// keys, rollover counter and SRTCP index carry on, so the peer keeps
+/// decrypting what we send.
+pub fn rekey_remote(ctx: &mut SrtpContext, remote: &SrtpKeyingMaterial) {
+    let newer = SessionKeys::srtp(remote);
+    if let Some(proven) = ctx.previous.as_ref().filter(|p| p.srtp.same(&newer)) {
+        let proven = proven.as_ref().clone();
+        ctx.remote = proven.srtp;
+        ctx.remote_srtcp = proven.srtcp;
+        ctx.remote_window = proven.window;
+        ctx.remote_srtcp_window = proven.srtcp_window;
+        ctx.previous = None;
+        ctx.srtcp_unproven = false;
+        return;
+    }
+    if ctx.previous.is_none() && ctx.remote.same(&newer) {
+        return;
+    }
+    let srtp = std::mem::replace(&mut ctx.remote, newer);
+    let srtcp = std::mem::replace(&mut ctx.remote_srtcp, SessionKeys::srtcp(remote));
+    match &ctx.previous {
+        Some(proven) => {
+            ctx.remote_window = proven.window;
+            ctx.remote_srtcp_window = proven.srtcp_window;
+        }
+        None => {
+            ctx.previous = Some(Box::new(PreviousRemote {
+                srtp,
+                srtcp,
+                window: ctx.remote_window,
+                srtcp_window: ctx.remote_srtcp_window,
+            }));
+        }
+    }
+    ctx.srtcp_unproven = true;
+}
+
+/// Checks and decrypts `srtp_packet` with `keys` against `window`, without
+/// changing anything; returns the plain packet and its index.
+fn open_srtp(
+    keys: &SessionKeys,
+    window: &ReplayWindow,
+    srtp_packet: &[u8],
+) -> Result<(Vec<u8>, u64)> {
+    let (authenticated, tag) = srtp_packet.split_at(srtp_packet.len() - SRTP_AUTH_TAG_LEN);
+    let (ssrc, seq) = ssrc_and_seq(authenticated);
+    let index = estimate_index(window.highest, seq);
+    let roc = (index >> 16) as u32;
+    window.check(index).context("SRTP")?;
+    keys.verify(&[authenticated, &roc.to_be_bytes()], tag)
+        .context("SRTP")?;
+    let header_len =
+        rtp::full_header_len(authenticated).context("SRTP packet has a truncated RTP header")?;
+    let mut out = authenticated.to_vec();
+    keys.apply_keystream(ssrc, index, &mut out[header_len..]);
+    Ok((out, index))
+}
+
+/// Checks and decrypts `srtcp_packet` with `keys` against `window`,
+/// without changing anything; returns the plain packet and its index.
+fn open_srtcp(
+    keys: &SessionKeys,
+    window: &ReplayWindow,
+    srtcp_packet: &[u8],
+) -> Result<(Vec<u8>, u64)> {
+    let (authenticated, tag) = srtcp_packet.split_at(srtcp_packet.len() - SRTP_AUTH_TAG_LEN);
+    let (rtcp, e_index) = authenticated.split_at(authenticated.len() - SRTCP_INDEX_LEN);
+    let e_index = u32::from_be_bytes([e_index[0], e_index[1], e_index[2], e_index[3]]);
+    let encrypted = e_index & SRTCP_ENCRYPTED_FLAG != 0;
+    let index = u64::from(e_index & SRTCP_INDEX_MASK);
+    window.check(index).context("SRTCP")?;
+    keys.verify(&[authenticated], tag).context("SRTCP")?;
+    let mut out = rtcp.to_vec();
+    if encrypted {
+        let ssrc = rtcp_ssrc(rtcp);
+        keys.apply_keystream(ssrc, index, &mut out[RTCP_HEADER_SIZE..]);
+    }
+    Ok((out, index))
 }
 
 /// Encrypt and tag an RTP packet: header, encrypted payload, 10-byte tag.
@@ -288,22 +403,26 @@ pub fn unprotect(ctx: &mut SrtpContext, srtp_packet: &[u8]) -> Result<Vec<u8>> {
     if srtp_packet.len() < rtp::RTP_HEADER_SIZE + SRTP_AUTH_TAG_LEN {
         bail!("SRTP packet too short");
     }
-    let (authenticated, tag) = srtp_packet.split_at(srtp_packet.len() - SRTP_AUTH_TAG_LEN);
-    let (ssrc, seq) = ssrc_and_seq(authenticated);
-    let index = estimate_index(ctx.remote_window.highest, seq);
-    let roc = (index >> 16) as u32;
-
-    ctx.remote_window.check(index).context("SRTP")?;
-    ctx.remote
-        .verify(&[authenticated, &roc.to_be_bytes()], tag)
-        .context("SRTP")?;
-
-    let header_len =
-        rtp::full_header_len(authenticated).context("SRTP packet has a truncated RTP header")?;
-    let mut out = authenticated.to_vec();
-    ctx.remote
-        .apply_keystream(ssrc, index, &mut out[header_len..]);
-
+    let first = open_srtp(&ctx.remote, &ctx.remote_window, srtp_packet);
+    if ctx.previous.is_none() || first.is_ok() {
+        let (out, index) = first?;
+        ctx.remote_window.accept(index);
+        ctx.previous = None;
+        return Ok(out);
+    }
+    let fresh = ReplayWindow::default();
+    if let Ok((out, index)) = open_srtp(&ctx.remote, &fresh, srtp_packet) {
+        ctx.remote_window = fresh;
+        ctx.remote_window.accept(index);
+        ctx.previous = None;
+        return Ok(out);
+    }
+    let previous = ctx
+        .previous
+        .as_mut()
+        .context("SRTP: no previous key to fall back to")?;
+    let (out, index) = open_srtp(&previous.srtp, &previous.window, srtp_packet)?;
+    previous.window.accept(index);
     ctx.remote_window.accept(index);
     Ok(out)
 }
@@ -340,24 +459,26 @@ pub fn unprotect_rtcp(ctx: &mut SrtpContext, srtcp_packet: &[u8]) -> Result<Vec<
     if srtcp_packet.len() < RTCP_HEADER_SIZE + SRTCP_INDEX_LEN + SRTP_AUTH_TAG_LEN {
         bail!("SRTCP packet too short");
     }
-    let (authenticated, tag) = srtcp_packet.split_at(srtcp_packet.len() - SRTP_AUTH_TAG_LEN);
-    let (rtcp, e_index) = authenticated.split_at(authenticated.len() - SRTCP_INDEX_LEN);
-    let e_index = u32::from_be_bytes([e_index[0], e_index[1], e_index[2], e_index[3]]);
-    let encrypted = e_index & SRTCP_ENCRYPTED_FLAG != 0;
-    let index = u64::from(e_index & SRTCP_INDEX_MASK);
-
-    ctx.remote_srtcp_window.check(index).context("SRTCP")?;
-    ctx.remote_srtcp
-        .verify(&[authenticated], tag)
-        .context("SRTCP")?;
-
-    let mut out = rtcp.to_vec();
-    if encrypted {
-        let ssrc = rtcp_ssrc(rtcp);
-        ctx.remote_srtcp
-            .apply_keystream(ssrc, index, &mut out[RTCP_HEADER_SIZE..]);
+    let first = open_srtcp(&ctx.remote_srtcp, &ctx.remote_srtcp_window, srtcp_packet);
+    if !ctx.srtcp_unproven || first.is_ok() {
+        let (out, index) = first?;
+        ctx.remote_srtcp_window.accept(index);
+        ctx.srtcp_unproven = false;
+        return Ok(out);
     }
-
+    let fresh = ReplayWindow::default();
+    if let Ok((out, index)) = open_srtcp(&ctx.remote_srtcp, &fresh, srtcp_packet) {
+        ctx.remote_srtcp_window = fresh;
+        ctx.remote_srtcp_window.accept(index);
+        ctx.srtcp_unproven = false;
+        return Ok(out);
+    }
+    let previous = ctx
+        .previous
+        .as_mut()
+        .context("SRTCP: the old key went with the first new-key SRTP packet")?;
+    let (out, index) = open_srtcp(&previous.srtcp, &previous.srtcp_window, srtcp_packet)?;
+    previous.srtcp_window.accept(index);
     ctx.remote_srtcp_window.accept(index);
     Ok(out)
 }
@@ -652,6 +773,167 @@ mod tests {
         forged[last] ^= 1;
         assert!(unprotect(&mut rx, &forged).is_err());
         unprotect(&mut rx, &good).unwrap();
+    }
+
+    #[test]
+    fn a_rekeyed_peer_is_heard_and_still_hears_us() {
+        let ours = test_material();
+        let mut theirs = test_material();
+        theirs.master_key = [0x42; 16];
+        let mut us = create_context(&ours, &ours);
+        let mut them_before = create_context(&ours, &ours);
+        let from_them = protect(&mut them_before, &rtp::encode(0, 900, 0, 2, &[7; 20])).unwrap();
+        unprotect(&mut us, &from_them).unwrap();
+        for seq in 0..5u16 {
+            protect(&mut us, &rtp::encode(0, seq, 0, 1, &[8; 20])).unwrap();
+        }
+
+        let mut them_after = create_context(&theirs, &ours);
+        rekey_remote(&mut us, &theirs);
+        let rekeyed = protect(&mut them_after, &rtp::encode(0, 3, 0, 2, &[9; 20])).unwrap();
+        assert_eq!(
+            unprotect(&mut us, &rekeyed).unwrap()[rtp::RTP_HEADER_SIZE..],
+            [9; 20]
+        );
+        assert!(unprotect(&mut us, &from_them).is_err());
+        let ours_next = protect(&mut us, &rtp::encode(0, 5, 0, 1, &[10; 20])).unwrap();
+        unprotect(&mut them_after, &ours_next).unwrap();
+        let report = protect_rtcp(&mut them_after, &rtcp_sender_report(2)).unwrap();
+        unprotect_rtcp(&mut us, &report).unwrap();
+    }
+
+    fn other_material() -> SrtpKeyingMaterial {
+        let mut m = test_material();
+        m.master_key = [0x42; 16];
+        m
+    }
+
+    /// A peer whose sequence numbers wrapped (rollover counter 1), and us
+    /// having heard all of it.
+    fn wrapped_peer() -> (SrtpContext, SrtpContext) {
+        let m = test_material();
+        let (mut them, mut us) = (create_context(&m, &m), create_context(&m, &m));
+        for seq in [0xFFFEu16, 0xFFFF, 0, 1] {
+            let sealed = protect(&mut them, &rtp::encode(0, seq, 0, 2, &[1; 20])).unwrap();
+            unprotect(&mut us, &sealed).unwrap();
+        }
+        (them, us)
+    }
+
+    #[test]
+    fn a_rekey_after_a_wrap_follows_a_peer_that_kept_its_sequence() {
+        let (them, mut us) = wrapped_peer();
+        let mut rekeyed = them.clone();
+        rekeyed.local = SessionKeys::srtp(&other_material());
+        rekey_remote(&mut us, &other_material());
+        for seq in 2..6u16 {
+            let sealed = protect(&mut rekeyed, &rtp::encode(0, seq, 0, 2, &[2; 20])).unwrap();
+            assert_eq!(
+                unprotect(&mut us, &sealed).unwrap()[rtp::RTP_HEADER_SIZE..],
+                [2; 20]
+            );
+        }
+    }
+
+    #[test]
+    fn a_rekey_after_a_wrap_follows_a_peer_that_started_over() {
+        let (_, mut us) = wrapped_peer();
+        let mut fresh = create_context(&other_material(), &test_material());
+        rekey_remote(&mut us, &other_material());
+        for seq in 100..104u16 {
+            let sealed = protect(&mut fresh, &rtp::encode(0, seq, 0, 3, &[3; 20])).unwrap();
+            unprotect(&mut us, &sealed).unwrap();
+        }
+    }
+
+    #[test]
+    fn packets_sent_before_the_rekey_still_play_until_the_new_key_arrives() {
+        let (mut them, mut us) = wrapped_peer();
+        let late = protect(&mut them, &rtp::encode(0, 2, 0, 2, &[4; 20])).unwrap();
+        let later = protect(&mut them, &rtp::encode(0, 3, 0, 2, &[4; 20])).unwrap();
+        rekey_remote(&mut us, &other_material());
+        unprotect(&mut us, &late).unwrap();
+        let mut rekeyed = create_context(&other_material(), &test_material());
+        let new = protect(&mut rekeyed, &rtp::encode(0, 9, 0, 4, &[5; 20])).unwrap();
+        unprotect(&mut us, &new).unwrap();
+        assert!(
+            unprotect(&mut us, &later).is_err(),
+            "old key gone once settled"
+        );
+        assert!(us.previous.is_none());
+        let old_report = protect_rtcp(&mut them, &rtcp_sender_report(2)).unwrap();
+        assert!(
+            unprotect_rtcp(&mut us, &old_report).is_err(),
+            "old SRTCP key gone with the old SRTP key"
+        );
+        let new_report = protect_rtcp(&mut rekeyed, &rtcp_sender_report(4)).unwrap();
+        unprotect_rtcp(&mut us, &new_report).unwrap();
+    }
+
+    #[test]
+    fn a_second_rekey_before_the_first_is_proven_falls_back_to_the_proven_key() {
+        let (mut them, mut us) = wrapped_peer();
+        let mut unused = other_material();
+        unused.master_key = [0x17; 16];
+        rekey_remote(&mut us, &unused);
+        let still_old = protect(&mut them, &rtp::encode(0, 2, 0, 2, &[6; 20])).unwrap();
+        unprotect(&mut us, &still_old).unwrap();
+        rekey_remote(&mut us, &other_material());
+        let late_old = protect(&mut them, &rtp::encode(0, 3, 0, 2, &[6; 20])).unwrap();
+        unprotect(&mut us, &late_old).unwrap();
+        let mut rekeyed = them.clone();
+        rekeyed.local = SessionKeys::srtp(&other_material());
+        let continued = protect(&mut rekeyed, &rtp::encode(0, 4, 0, 2, &[7; 20])).unwrap();
+        assert_eq!(
+            unprotect(&mut us, &continued).unwrap()[rtp::RTP_HEADER_SIZE..],
+            [7; 20],
+            "the carried counter followed the old-key packets"
+        );
+    }
+
+    #[test]
+    fn a_reused_key_cannot_rewind_the_replay_window() {
+        let m = test_material();
+        let (mut them, mut us) = (create_context(&m, &m), create_context(&m, &m));
+        let sealed: Vec<_> = (100u16..200)
+            .map(|seq| protect(&mut them, &rtp::encode(0, seq, 0, 2, &[1; 20])).unwrap())
+            .collect();
+        for packet in &sealed {
+            unprotect(&mut us, packet).unwrap();
+        }
+        rekey_remote(&mut us, &m);
+        assert!(unprotect(&mut us, &sealed[99]).is_err(), "replayed");
+        assert!(unprotect(&mut us, &sealed[10]).is_err(), "too old");
+        let report = protect_rtcp(&mut them, &rtcp_sender_report(2)).unwrap();
+        unprotect_rtcp(&mut us, &report).unwrap();
+        let mut fresh_them = create_context(&m, &m);
+        rekey_remote(&mut us, &m);
+        let replayed_report = protect_rtcp(&mut fresh_them, &rtcp_sender_report(2)).unwrap();
+        assert!(
+            unprotect_rtcp(&mut us, &replayed_report).is_err(),
+            "SRTCP index 0 again"
+        );
+        rekey_remote(&mut us, &other_material());
+        rekey_remote(&mut us, &m);
+        assert!(us.previous.is_none(), "back on the proven key");
+        assert!(unprotect(&mut us, &sealed[99]).is_err(), "still replayed");
+    }
+
+    #[test]
+    fn old_key_packets_keep_the_carried_counter_moving_across_a_wrap() {
+        let m = test_material();
+        let (mut them, mut us) = (create_context(&m, &m), create_context(&m, &m));
+        let first = protect(&mut them, &rtp::encode(0, 0xFFFE, 0, 2, &[1; 20])).unwrap();
+        unprotect(&mut us, &first).unwrap();
+        rekey_remote(&mut us, &other_material());
+        for seq in [0xFFFFu16, 0, 1] {
+            let old = protect(&mut them, &rtp::encode(0, seq, 0, 2, &[1; 20])).unwrap();
+            unprotect(&mut us, &old).unwrap();
+        }
+        let mut rekeyed = them.clone();
+        rekeyed.local = SessionKeys::srtp(&other_material());
+        let new = protect(&mut rekeyed, &rtp::encode(0, 2, 0, 2, &[2; 20])).unwrap();
+        unprotect(&mut us, &new).unwrap();
     }
 
     #[test]

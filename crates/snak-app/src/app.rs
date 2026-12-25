@@ -28,10 +28,12 @@ use gpui_kit::*;
 
 use crate::code_blocks;
 use snak_chat::{
-    Body, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
-    ConversationKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message, MessageId,
-    MessagesPage, Profile, QuickReaction, UNREAD_COUNT_LIMIT, VideoFrame,
+    Body, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
+    ConversationKind, DeviceKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message,
+    MessageId, MessagesPage, Profile, QuickReaction, UNREAD_COUNT_LIMIT, VideoFrame,
 };
+
+use crate::call_devices::{self, DeviceOption};
 
 use crate::prefs::{Placement, Prefs, group_key, team_key};
 use crate::settings::{Appearance, Settings};
@@ -241,16 +243,36 @@ struct ActiveCall {
     self_view: Option<(u64, Arc<RenderImage>)>,
     _tick: Option<Task<()>>,
     _video_tick: Option<Task<()>>,
+    _devices_tick: Option<Task<()>>,
 }
 
 /// About 15 frames a second: smooth enough for a face, light on redraws.
 const VIDEO_POLL: Duration = Duration::from_millis(66);
 const CALL_VIDEO_HEIGHT: f32 = 240.;
 const SELF_VIEW_HEIGHT: f32 = 72.;
+/// How often a call looks for plugged-in and unplugged devices.
+const DEVICES_POLL: Duration = Duration::from_secs(5);
+/// How long one device switch may take before the queue gives up on it
+/// and moves on. Past the 60 s a camera waits for the system's permission
+/// prompt.
+const DEVICE_SWITCH_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Which way a picture is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Facing {
+    /// As the camera sent it: the far end.
+    AsSent,
+    /// Flipped left to right, like a mirror: the user's own self-view.
+    /// Only the preview flips; the far end gets the camera as it is.
+    Mirrored,
+}
 
 /// A GPUI image of a BGRA frame; `None` when the buffer doesn't match its size.
-fn video_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
-    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
+fn video_image(frame: &VideoFrame, facing: Facing) -> Option<Arc<RenderImage>> {
+    let mut buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
+    if facing == Facing::Mirrored {
+        image::imageops::flip_horizontal_in_place(&mut buffer);
+    }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
@@ -259,12 +281,13 @@ fn video_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
 fn swap_frame(
     slot: &mut Option<(u64, Arc<RenderImage>)>,
     frame: Option<VideoFrame>,
+    facing: Facing,
     cx: &mut Context<Snak>,
 ) -> bool {
     let shown = slot.as_ref().map(|(sequence, _)| *sequence);
     let replaced = match frame {
         Some(frame) if Some(frame.sequence) != shown => {
-            let Some(image) = video_image(&frame) else {
+            let Some(image) = video_image(&frame, facing) else {
                 return false;
             };
             slot.replace((frame.sequence, image))
@@ -293,6 +316,7 @@ impl ActiveCall {
             self_view: None,
             _tick: None,
             _video_tick: None,
+            _devices_tick: None,
         }
     }
 
@@ -329,6 +353,27 @@ pub struct Snak {
     resync_pending: bool,
     ended_calls: VecDeque<CallId>,
     active_call: Option<ActiveCall>,
+    /// The microphones, speakers and cameras the backend last listed, for
+    /// the device menu. Names are shown, never logged.
+    devices: CallDevices,
+    devices_task: Option<Task<()>>,
+    devices_listing: bool,
+    /// The choices the backend last took without an error, to go back to
+    /// when a switch fails.
+    devices_working: crate::prefs::CallDeviceChoice,
+    /// Grows when the device list or the choice changes, so the settings
+    /// window redraws only then.
+    devices_revision: u64,
+    /// Kinds whose choice the backend hasn't been told yet. One worker
+    /// tells it in order, reading the choice as it goes, so the newest
+    /// choice is always the last one sent.
+    devices_unsent: Vec<DeviceKind>,
+    devices_sending: bool,
+    /// Kinds whose last switch failed, so picking the same device again
+    /// tries again.
+    devices_failed: HashSet<DeviceKind>,
+    /// The open command palette's lists, to swap in fresh device rows.
+    pub(crate) palette_lists: std::rc::Weak<RefCell<crate::palette::PaletteLists>>,
     /// Bumped whenever a session ends. Detached requests (send, mark read)
     /// outlive `end_session`, so they check it before reporting back: an old
     /// session's "expired" must not sign the next one out.
@@ -532,6 +577,15 @@ impl Snak {
             resync_pending: false,
             ended_calls: VecDeque::new(),
             active_call: None,
+            devices: CallDevices::default(),
+            devices_task: None,
+            devices_listing: false,
+            devices_working: Default::default(),
+            devices_revision: 0,
+            devices_unsent: Vec::new(),
+            devices_sending: false,
+            devices_failed: HashSet::new(),
+            palette_lists: std::rc::Weak::new(),
             session: 0,
             drafts_cleared: 0,
             conversations: Vec::new(),
@@ -686,8 +740,16 @@ impl Snak {
         self.screen = Screen::Main;
         self.error = None;
         self.load_conversations(cx);
-        self.listen(backend, cx);
+        self.listen(backend.clone(), cx);
         self.start_polling(cx);
+        if self.calls_in_app() {
+            self.devices_working = self.prefs.call_devices.clone();
+            self.apply_device_choices(cx);
+            self.refresh_devices(cx);
+            if let Some((call, with)) = backend.connected_call() {
+                self.adopt_call(call, with, cx);
+            }
+        }
         cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .spawn(async { crate::image_cache::evict() })
@@ -742,6 +804,13 @@ impl Snak {
         self.connector.sign_out();
         self.stop_ringing(cx);
         self.clear_call(cx);
+        self.devices = CallDevices::default();
+        self.devices_task = None;
+        self.devices_unsent.clear();
+        self.devices_sending = false;
+        self.devices_failed.clear();
+        self.devices_listing = false;
+        self.devices_revision += 1;
         self.backend = None;
         self.events_task = None;
         self.poll_task = None;
@@ -1068,6 +1137,26 @@ impl Snak {
             active.with = with;
         }
         active.connected_at = Some(std::time::Instant::now());
+        let watch_devices = self.chooses_devices();
+        if watch_devices {
+            self.refresh_devices(cx);
+        }
+        let Some(active) = self.active_call.as_mut() else {
+            return;
+        };
+        if watch_devices {
+            active._devices_tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(DEVICES_POLL).await;
+                    if this
+                        .update(cx, |this, cx| this.refresh_devices(cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+        }
         active._tick = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -1111,8 +1200,8 @@ impl Snak {
         let Some(active) = self.active_call.as_mut().filter(|a| a.is(call)) else {
             return;
         };
-        let remote_changed = swap_frame(&mut active.video, remote, cx);
-        let local_changed = swap_frame(&mut active.self_view, local, cx);
+        let remote_changed = swap_frame(&mut active.video, remote, Facing::AsSent, cx);
+        let local_changed = swap_frame(&mut active.self_view, local, Facing::Mirrored, cx);
         if camera_stopped && active.camera_on {
             active.camera_on = false;
             self.release_camera(call.clone(), cx);
@@ -1125,6 +1214,208 @@ impl Snak {
         if remote_changed || local_changed {
             cx.notify();
         }
+    }
+
+    /// Shows a call the backend already had connected when the app came
+    /// up, as if it had been answered here.
+    fn adopt_call(&mut self, call: CallId, with: String, cx: &mut Context<Self>) {
+        if self.active_call.is_some() {
+            return;
+        }
+        let camera_on = self
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.local_video(&call).is_some());
+        let mut active = ActiveCall::new(Some(call.clone()), with.clone());
+        active.camera_on = camera_on;
+        self.active_call = Some(active);
+        self.call_connected(call, with, cx);
+    }
+
+    /// Asks the backend which devices calls can use, for the device menu.
+    /// Does nothing while a listing is already on its way.
+    pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        if self.devices_listing {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.devices_listing = true;
+        let session = self.session;
+        self.devices_task = Some(cx.spawn(async move |this, cx| {
+            let listed = io(async move { backend.list_devices().await }).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                this.devices_listing = false;
+                match listed {
+                    Ok(devices) => {
+                        if devices != this.devices {
+                            tracing::debug!(?devices, "call devices listed");
+                            this.devices = devices;
+                            this.devices_revision += 1;
+                            this.refresh_palette_devices(cx);
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => tracing::debug!(error = %e, "listing call devices failed"),
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Hands the saved device choices to a freshly signed-in backend.
+    fn apply_device_choices(&mut self, cx: &mut Context<Self>) {
+        for kind in DeviceKind::ALL {
+            if self.prefs.call_devices.get(kind).is_some() {
+                self.send_device(kind, cx);
+            }
+        }
+    }
+
+    /// Tells the backend the current choice of `kind`, after whatever it
+    /// is being told already.
+    fn send_device(&mut self, kind: DeviceKind, cx: &mut Context<Self>) {
+        if !self.devices_unsent.contains(&kind) {
+            self.devices_unsent.push(kind);
+        }
+        if self.devices_sending {
+            return;
+        }
+        self.devices_sending = true;
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this
+                    .update(cx, |this, _| {
+                        if this.session != session {
+                            return None;
+                        }
+                        let backend = this.backend.clone();
+                        match (backend, this.devices_unsent.is_empty()) {
+                            (Some(backend), false) => {
+                                let kind = this.devices_unsent.remove(0);
+                                let name = this.prefs.call_devices.get(kind).map(str::to_string);
+                                Some((backend, kind, name))
+                            }
+                            _ => {
+                                this.devices_sending = false;
+                                None
+                            }
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                let Some((backend, kind, name)) = next else {
+                    return;
+                };
+                let sent = name.clone();
+                let result = io(async move {
+                    tokio::time::timeout(
+                        DEVICE_SWITCH_TIMEOUT,
+                        backend.set_device(kind, sent.as_deref()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ChatError::Other(format!(
+                            "The {} took too long to switch",
+                            kind.label().to_lowercase()
+                        )))
+                    })
+                })
+                .await;
+                let current = this
+                    .update(cx, |this, cx| {
+                        if this.session != session {
+                            return false;
+                        }
+                        this.device_sent(kind, name, result, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// What came of telling the backend to use `name` for `kind`. On an
+    /// error the choice goes back to the last one that worked, which the
+    /// backend went back to as well, unless the user picked again meanwhile.
+    fn device_sent(
+        &mut self,
+        kind: DeviceKind,
+        name: Option<String>,
+        result: snak_chat::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.devices_failed.remove(&kind);
+                self.devices_working.set(kind, name);
+            }
+            Err(e) => {
+                self.devices_failed.insert(kind);
+                if self.prefs.call_devices.get(kind) == name.as_deref() {
+                    let working = self.devices_working.get(kind).map(str::to_string);
+                    self.update_prefs(cx, |p| p.call_devices.set(kind, working));
+                    self.devices_revision += 1;
+                    self.refresh_palette_devices(cx);
+                }
+                if kind == DeviceKind::Camera
+                    && let Some(active) = self.active_call.as_mut()
+                {
+                    active.camera_on = false;
+                }
+                self.show_error(e, cx);
+            }
+        }
+    }
+
+    /// Grows when what the device settings show changes.
+    pub(crate) fn devices_revision(&self) -> u64 {
+        self.devices_revision
+    }
+
+    /// Calls run in Snak, so the user can pick the devices they use.
+    pub(crate) fn chooses_devices(&self) -> bool {
+        self.calls_in_app()
+    }
+
+    /// The kinds of device the user can pick: the camera only when calls
+    /// carry video.
+    pub(crate) fn device_kinds(&self) -> Vec<DeviceKind> {
+        call_devices::kinds(self.video_in_calls())
+    }
+
+    pub(crate) fn device_options(&self, kind: DeviceKind) -> Vec<DeviceOption> {
+        call_devices::options(&self.devices, &self.prefs.call_devices, kind)
+    }
+
+    /// Saves the choice of `kind` (`None`: the system default) and hands it
+    /// to the backend, which reopens just that device in a running call.
+    /// Picking the device already chosen does nothing, unless switching to
+    /// it failed last time.
+    pub(crate) fn choose_device(
+        &mut self,
+        kind: DeviceKind,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.call_devices.get(kind) == name.as_deref()
+            && !self.devices_failed.contains(&kind)
+        {
+            return;
+        }
+        self.update_prefs(cx, |p| p.call_devices.set(kind, name));
+        self.devices_revision += 1;
+        self.refresh_palette_devices(cx);
+        self.send_device(kind, cx);
     }
 
     /// Closes a camera that stopped on its own, so it doesn't stay open.
@@ -1357,6 +1648,9 @@ impl Snak {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx))),
                     )
                 })
+                .when(self.chooses_devices(), |el| {
+                    el.child(self.render_device_menu(cx))
+                })
                 .child(
                     Button::new("call-hang-up")
                         .small()
@@ -1366,6 +1660,56 @@ impl Snak {
                         .on_click(cx.listener(|this, _, _, cx| this.hang_up(cx))),
                 ),
         )
+    }
+
+    /// The in-call device menu: microphone, speaker and (with video)
+    /// camera, each with the system default and every listed device.
+    fn render_device_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let sections: Vec<(DeviceKind, Vec<DeviceOption>)> = self
+            .device_kinds()
+            .into_iter()
+            .map(|kind| (kind, self.device_options(kind)))
+            .collect();
+        let button = Button::new("call-devices")
+            .small()
+            .outline()
+            .icon(Icon::new(gpui_kit::assets::IconName::Settings2))
+            .label("Devices")
+            .tooltip("Choose microphone, speaker and camera")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                let opened = view.clone();
+                window.defer(cx, move |_, cx| {
+                    opened.update(cx, |this, cx| this.refresh_devices(cx));
+                });
+                let mut menu = menu.min_w(260.);
+                for (index, (kind, options)) in sections.iter().enumerate() {
+                    if index > 0 {
+                        menu = menu.separator();
+                    }
+                    menu = menu.label(kind.label());
+                    for option in options {
+                        let (kind, name) = (*kind, option.name.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(option.label.clone())
+                                .checked(option.checked)
+                                .on_click(window.listener_for(&view, move |this, _, _, cx| {
+                                    this.choose_device(kind, name.clone(), cx)
+                                })),
+                        );
+                    }
+                }
+                menu
+            });
+        div()
+            .id("call-devices-area")
+            .debug_selector(|| "call-devices".into())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.refresh_devices(cx);
+                }
+            }))
+            .child(button)
     }
 
     fn render_ringing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1596,6 +1940,11 @@ impl Snak {
             }
             Event::CallConnected { call, with } => self.call_connected(call, with, cx),
             Event::CallEnded(call) => self.call_ended(&call, cx),
+            Event::CallDeviceFailed { call, message } => {
+                if self.active_call.as_ref().is_some_and(|c| c.is(&call)) {
+                    self.show_error(ChatError::Other(message), cx);
+                }
+            }
         }
     }
 
@@ -7274,6 +7623,292 @@ mod ui_tests {
             .unwrap_or_default();
         assert!(wait_for(cx, window, |snak| video_shown(snak)
             .is_some_and(|n| n > first)));
+    }
+
+    #[cfg(feature = "calls")]
+    fn ticked(snak: &Snak, kind: super::DeviceKind) -> Vec<String> {
+        snak.device_options(kind)
+            .into_iter()
+            .filter(|o| o.checked)
+            .map(|o| o.label)
+            .collect()
+    }
+
+    #[cfg(feature = "calls")]
+    fn self_view_shown(snak: &Snak) -> Option<u64> {
+        snak.active_call
+            .as_ref()?
+            .self_view
+            .as_ref()
+            .map(|(sequence, _)| *sequence)
+    }
+
+    #[cfg(feature = "calls")]
+    fn in_a_call(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<Snak> {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, _, cx| snak.start_call(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| {
+            call(snak).is_some_and(|c| c.2) && !snak.devices.is_empty()
+        }));
+        window
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_device_menu_offers_each_device_with_the_default_ticked(cx: &mut TestAppContext) {
+        use super::DeviceKind;
+        let window = in_a_call(cx);
+        window
+            .read_with(cx, |snak, _| {
+                assert_eq!(
+                    snak.device_kinds(),
+                    [
+                        DeviceKind::Microphone,
+                        DeviceKind::Speaker,
+                        DeviceKind::Camera
+                    ]
+                );
+                let cameras: Vec<String> = snak
+                    .device_options(DeviceKind::Camera)
+                    .into_iter()
+                    .map(|o| o.label)
+                    .collect();
+                assert_eq!(
+                    cameras,
+                    ["System default", "FaceTime HD Camera", "Desk Camera"]
+                );
+                for kind in DeviceKind::ALL {
+                    assert_eq!(ticked(snak, kind), ["System default"]);
+                }
+            })
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn picking_from_the_device_menu_with_the_keyboard_chooses_a_microphone(
+        cx: &mut TestAppContext,
+    ) {
+        use super::DeviceKind;
+        let window = in_a_call(cx);
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let button = visual
+            .debug_bounds("call-devices")
+            .expect("the device menu button is drawn in the call bar");
+        visual.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        visual.run_until_parked();
+        visual.simulate_keystrokes("down down down enter");
+        visual.run_until_parked();
+        assert!(wait_for(cx, window, |snak| {
+            ticked(snak, DeviceKind::Microphone) == ["MacBook Pro Microphone"]
+        }));
+        window
+            .read_with(cx, |snak, _| {
+                assert_eq!(
+                    snak.prefs.call_devices.get(DeviceKind::Microphone),
+                    Some("MacBook Pro Microphone")
+                );
+            })
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn choosing_another_camera_mid_call_switches_the_self_view(cx: &mut TestAppContext) {
+        use super::DeviceKind;
+        let window = in_a_call(cx);
+        window
+            .update(cx, |snak, _, cx| snak.toggle_camera(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| self_view_shown(snak).is_some()));
+        let before = window
+            .read_with(cx, |snak, _| self_view_shown(snak))
+            .expect("window open");
+        window
+            .update(cx, |snak, _, cx| {
+                snak.choose_device(DeviceKind::Camera, Some("Desk Camera".into()), cx)
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| {
+            self_view_shown(snak).is_some() && self_view_shown(snak) != before
+        }));
+        window
+            .read_with(cx, |snak, _| {
+                assert_eq!(ticked(snak, DeviceKind::Camera), ["Desk Camera"]);
+                assert!(snak.active_call.as_ref().is_some_and(|c| c.camera_on));
+            })
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_saved_device_that_is_missing_shows_the_default_in_use(cx: &mut TestAppContext) {
+        use super::DeviceKind;
+        let window = in_a_call(cx);
+        window
+            .update(cx, |snak, _, cx| {
+                snak.choose_device(DeviceKind::Speaker, Some("Unplugged headset".into()), cx)
+            })
+            .expect("window open");
+        window
+            .read_with(cx, |snak, _| {
+                assert_eq!(ticked(snak, DeviceKind::Speaker), ["System default"]);
+            })
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_failed_switch_shows_an_error_and_goes_back_to_what_worked(cx: &mut TestAppContext) {
+        use super::DeviceKind;
+        let window = in_a_call(cx);
+        let busy = || Some("Meeting Room Display".to_string());
+        window
+            .update(cx, |snak, _, cx| {
+                snak.choose_device(DeviceKind::Speaker, busy(), cx)
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.error.is_some()));
+        window
+            .update(cx, |snak, _, cx| {
+                assert!(snak.devices_failed.contains(&DeviceKind::Speaker));
+                assert_eq!(snak.prefs.call_devices.get(DeviceKind::Speaker), None);
+                assert_eq!(ticked(snak, DeviceKind::Speaker), ["System default"]);
+                snak.error = None;
+                snak.choose_device(DeviceKind::Speaker, busy(), cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| snak.error.is_some()));
+        window
+            .update(cx, |snak, _, cx| {
+                snak.error = None;
+                snak.choose_device(DeviceKind::Speaker, None, cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| !snak
+            .devices_failed
+            .contains(&DeviceKind::Speaker)));
+        window
+            .read_with(cx, |snak, _| assert!(snak.error.is_none()))
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_device_that_fails_in_my_call_shows_an_error(cx: &mut TestAppContext) {
+        let window = in_a_call(cx);
+        let failed = |call: &str| snak_chat::Event::CallDeviceFailed {
+            call: super::CallId(call.into()),
+            message: "No speaker opened".into(),
+        };
+        window
+            .update(cx, |snak, _, cx| {
+                snak.error = None;
+                snak.on_event(failed("some-other-call"), cx);
+                assert!(snak.error.is_none());
+                let mine = snak
+                    .active_call
+                    .as_ref()
+                    .and_then(|c| c.call.clone())
+                    .expect("the call has an id");
+                snak.on_event(failed(&mine.0), cx);
+                assert_eq!(snak.error.as_deref(), Some("No speaker opened"));
+            })
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_open_palette_picks_up_a_device_plugged_in_meanwhile(cx: &mut TestAppContext) {
+        let window = in_a_call(cx);
+        window
+            .update(cx, |snak, _, cx| {
+                let lists = snak.attach_test_palette();
+                assert!(
+                    !lists
+                        .borrow()
+                        .device_names()
+                        .contains(&"USB Headset".into())
+                );
+                snak.devices.microphones.push("USB Headset".into());
+                snak.refresh_palette_devices(cx);
+                assert!(
+                    lists
+                        .borrow()
+                        .device_names()
+                        .contains(&"USB Headset".into())
+                );
+            })
+            .expect("window open");
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn the_device_revision_moves_only_when_devices_or_the_choice_change(cx: &mut TestAppContext) {
+        use super::DeviceKind;
+        let window = in_a_call(cx);
+        let revision = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |snak, _| snak.devices_revision())
+                .expect("window open")
+        };
+        let before = revision(cx);
+        window
+            .update(cx, |snak, _, cx| snak.refresh_devices(cx))
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| !snak.devices_listing));
+        assert_eq!(revision(cx), before);
+        window
+            .update(cx, |snak, _, cx| {
+                snak.choose_device(DeviceKind::Camera, Some("Desk Camera".into()), cx)
+            })
+            .expect("window open");
+        let chosen = revision(cx);
+        assert!(chosen > before);
+        window
+            .update(cx, |snak, _, cx| snak.end_session(false, cx))
+            .expect("window open");
+        assert!(
+            revision(cx) > chosen,
+            "signing out empties the device lists"
+        );
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_call_the_backend_already_had_shows_as_connected(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        window
+            .update(cx, |snak, _, cx| {
+                snak.adopt_call(super::CallId("demo-call".into()), "Maja Holm".into(), cx)
+            })
+            .expect("window open");
+        assert_eq!(
+            window
+                .read_with(cx, |snak, _| call(snak))
+                .expect("window open"),
+            Some((Some("demo-call".into()), "Maja Holm".into(), true, false))
+        );
+    }
+
+    #[test]
+    fn the_self_view_is_mirrored_and_the_far_end_is_not() {
+        let frame = super::VideoFrame {
+            width: 2,
+            height: 1,
+            bgra: vec![1, 1, 1, 255, 2, 2, 2, 255].into(),
+            sequence: 1,
+        };
+        let first_pixel = |facing| {
+            let image = super::video_image(&frame, facing).expect("an image");
+            image.as_bytes(0).map(|bytes| bytes[0])
+        };
+        assert_eq!(first_pixel(super::Facing::AsSent), Some(1));
+        assert_eq!(first_pixel(super::Facing::Mirrored), Some(2));
     }
 
     #[cfg(feature = "calls")]

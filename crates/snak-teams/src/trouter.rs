@@ -62,9 +62,9 @@ const SNAK_CALL_DUMP: &str = "SNAK_CALL_DUMP";
 const MESSAGE_LOSS: &str = "trouter.message_loss";
 const CONTENT_ENCODING: &str = "x-microsoft-skype-content-encoding";
 const CALL_BODY_LIMIT: u64 = 4 * 1024 * 1024;
-const EVT_INCOMING_CALL: i64 = 107;
-const EVT_ANSWERED_ELSEWHERE: i64 = 115;
-const EVT_CALL_ENDED: i64 = 116;
+pub(crate) const EVT_INCOMING_CALL: i64 = 107;
+pub(crate) const EVT_ANSWERED_ELSEWHERE: i64 = 115;
+pub(crate) const EVT_CALL_ENDED: i64 = 116;
 const REGISTRATION_TTL_SECS: u64 = 86_400;
 
 const EVENT_BUFFER: usize = 256;
@@ -183,6 +183,59 @@ impl PushSession {
     pub(crate) fn surl(&self) -> &str {
         &self.surl
     }
+}
+
+#[cfg(all(test, feature = "calls"))]
+impl PushSession {
+    pub(crate) fn for_tests(endpoint_id: &str, surl: &str) -> Self {
+        Self {
+            endpoint_id: endpoint_id.to_string(),
+            surl: surl.to_string(),
+        }
+    }
+}
+
+/// What the push loop makes of a POST to `url` that Trouter relays: the
+/// `3:::` frame is built the way Trouter sends it and read by the same code.
+#[cfg(all(test, feature = "calls"))]
+pub(crate) fn relayed_for_tests(url: &str, body: &Value, gzip: bool) -> Vec<PushEvent> {
+    use std::io::Write;
+    let (body, headers) = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let written = encoder.write_all(body.to_string().as_bytes());
+        let compressed = written.and_then(|()| encoder.finish()).unwrap_or_default();
+        (
+            BASE64_STANDARD.encode(compressed),
+            json!({ CONTENT_ENCODING: "gzip" }),
+        )
+    } else {
+        (body.to_string(), json!({}))
+    };
+    let request =
+        json!({ "id": 1, "method": "POST", "url": url, "headers": headers, "body": body });
+    handle_frame(&format!("3:::{request}")).events
+}
+
+/// What the push loop makes of a call push to the calling registration:
+/// `evt` with `payload` gzipped into `cp`, as Teams sends a ring or a stop.
+#[cfg(all(test, feature = "calls"))]
+pub(crate) fn call_push_for_tests(
+    session: &PushSession,
+    evt: i64,
+    call_id: &str,
+    payload: &Value,
+) -> Vec<PushEvent> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let written = encoder.write_all(payload.to_string().as_bytes());
+    let compressed = written.and_then(|()| encoder.finish()).unwrap_or_default();
+    let body = json!({ "evt": evt, "callId": call_id, "cp": BASE64_STANDARD.encode(compressed) });
+    let url = format!(
+        "{}/{}",
+        session.surl.trim_end_matches('/'),
+        CALL_REGISTRATION.2
+    );
+    relayed_for_tests(&url, &body, false)
 }
 
 impl TeamsClient {

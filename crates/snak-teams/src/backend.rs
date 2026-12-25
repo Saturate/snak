@@ -590,7 +590,7 @@ impl ChatBackend for TeamsBackend {
 
     #[cfg(feature = "calls")]
     fn video_in_calls(&self) -> bool {
-        crate::call_control::offer_video()
+        self.calls.offers_video()
     }
 
     #[cfg(feature = "calls")]
@@ -623,6 +623,20 @@ impl ChatBackend for TeamsBackend {
     #[cfg(feature = "calls")]
     fn set_camera<'a>(&'a self, call: &'a CallId, on: bool) -> BoxFuture<'a, ()> {
         Box::pin(async move { self.calls.set_camera(call, on).await })
+    }
+
+    #[cfg(feature = "calls")]
+    fn list_devices(&self) -> BoxFuture<'_, snak_chat::CallDevices> {
+        Box::pin(async move { self.calls.list_devices().await })
+    }
+
+    #[cfg(feature = "calls")]
+    fn set_device<'a>(
+        &'a self,
+        kind: snak_chat::DeviceKind,
+        name: Option<&'a str>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.calls.set_device(kind, name.map(str::to_string)).await })
     }
 
     #[cfg(feature = "calls")]
@@ -740,15 +754,20 @@ impl ChatBackend for TeamsBackend {
 
 #[cfg(feature = "calls")]
 impl TeamsBackend {
-    /// Keeps ringing calls answerable, and raises the ring when only the
-    /// offer, not the invite, could be read.
+    /// Keeps ringing calls answerable, tells the caller Snak rings, and
+    /// raises the ring when only the offer, not the invite, could be read.
     fn ringing(self: &Arc<Self>, event: &PushEvent) -> Option<Event> {
         match event {
             PushEvent::IncomingCall(call) => {
                 self.calls.rang(&call.call_id);
                 None
             }
-            PushEvent::IncomingOffer(offer) => self.calls.keep_offer((**offer).clone()),
+            PushEvent::IncomingOffer(offer) => {
+                let ring = self.calls.keep_offer((**offer).clone());
+                self.calls
+                    .tell_caller_ringing(&self.client, self.push_session(), &offer.call_id);
+                ring
+            }
             PushEvent::CallStopped { call_id, reason } => {
                 let (backend, call_id, reason) = (self.clone(), call_id.clone(), *reason);
                 tokio::spawn(async move {

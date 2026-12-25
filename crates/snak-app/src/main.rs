@@ -4,6 +4,7 @@
 // to the app when it's launched from Explorer.
 
 mod app;
+mod call_devices;
 mod code_blocks;
 mod image_cache;
 mod log;

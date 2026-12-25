@@ -47,7 +47,19 @@ const DEFAULT_TURN_PORT: u16 = 3478;
 const DEFAULT_RELAY_TTL_SECS: u32 = 3600;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// The keep-alive interval when Teams names none: the only value seen
+/// (`callKeepAliveInterval` in the 2026-12-04 capture), in seconds.
+const DEFAULT_KEEP_ALIVE_SECS: u64 = 2_700;
+/// The web client sends its keep-alive at this share of the interval.
+const KEEP_ALIVE_SHARE: f64 = 0.9;
+const RINGING: &str = "ringing";
 const DECLINE_CODE: u64 = 603;
+/// `callTransactionEnd` code of a call cancelled before it was answered, as
+/// the web client's `cancelOutgoingCall` sends it; the phrase is the same
+/// for any call the user ends.
+const CANCEL_CODE: u64 = 487;
+const LOCAL_USER_INITIATED: &str = "CallEndReasonLocalUserInitiated";
+const CONVERSATION_END_PHRASE: &str = "ConversationEndNoModalityConnected";
 const CALLBACK_HASH_SEED: u32 = 0x811c_9dc5;
 const CALLBACK_HASH_PRIME: u32 = 0x0100_0193;
 
@@ -445,6 +457,51 @@ fn link(value: &Value, pointer: &str) -> Option<Url> {
 pub struct PlacedCall {
     pub conversation_controller: Url,
     pub add_participant: Option<Url>,
+    /// Where to leave the conversation, from the epconv answer's `links`.
+    pub leave: Option<Url>,
+}
+
+/// How to leave a call's conversation: the web client ends calls this
+/// way, a placed call still ringing as cancelled (487), any other as a
+/// plain hang-up (0).
+#[derive(Clone)]
+pub struct Leave {
+    pub url: Url,
+    from: Value,
+}
+
+impl std::fmt::Debug for Leave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Leave").finish_non_exhaustive()
+    }
+}
+
+impl Leave {
+    pub fn new(url: Url, caller: &Caller, callbacks: &Callbacks) -> Self {
+        Self {
+            url,
+            from: caller.as_participant(&callbacks.endpoint_id),
+        }
+    }
+
+    /// The body: `cancelled` for a placed call the callee never answered.
+    pub fn body(&self, cancelled: bool) -> Value {
+        let code = if cancelled { CANCEL_CODE } else { 0 };
+        json!({
+            "participants": { "from": self.from },
+            "conversationTransactionEnd": {
+                "reason": "noError",
+                "code": 0,
+                "phrase": CONVERSATION_END_PHRASE,
+            },
+            "callTransactionEnd": {
+                "code": code,
+                "subCode": 0,
+                "phrase": LOCAL_USER_INITIATED,
+                "resultCategories": ["Success"],
+            },
+        })
+    }
 }
 
 impl std::fmt::Debug for PlacedCall {
@@ -466,6 +523,8 @@ fn parse_placed_call(body: &Value, location: Option<&str>) -> Result<PlacedCall>
     Ok(PlacedCall {
         conversation_controller: trusted(controller)?,
         add_participant: link(body, "/links/addParticipant"),
+        leave: link(body, "/links/leave")
+            .or_else(|| link(body, "/conversationResponse/links/leave")),
     })
 }
 
@@ -498,6 +557,8 @@ pub struct Acceptance {
     pub acknowledgement: Option<Url>,
     pub call_leg: Option<Url>,
     pub end: Option<Url>,
+    /// How often the leg wants a keep-alive, from `callKeepAliveInterval`.
+    pub keep_alive: Option<Duration>,
 }
 
 impl std::fmt::Debug for Acceptance {
@@ -515,6 +576,63 @@ impl Acceptance {
             .clone()
             .or_else(|| self.call_leg.as_ref().map(leg_end_url))
     }
+
+    pub fn keep_alive(&self) -> Option<KeepAlive> {
+        KeepAlive::for_leg(self.call_leg.as_ref(), self.keep_alive)
+    }
+}
+
+/// Where and how often to tell Teams an active call is still up. The web
+/// client POSTs [`keep_alive_body`] to the call leg every 90% of the leg's
+/// `callKeepAliveInterval`, and stops when the leg answers 404.
+#[derive(Clone)]
+pub struct KeepAlive {
+    pub call_leg: Url,
+    pub every: Duration,
+}
+
+impl std::fmt::Debug for KeepAlive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeepAlive")
+            .field("every", &self.every)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeepAlive {
+    /// `None` without a call leg to send to.
+    pub fn for_leg(call_leg: Option<&Url>, interval: Option<Duration>) -> Option<Self> {
+        let interval = interval
+            .filter(|i| !i.is_zero())
+            .unwrap_or(Duration::from_secs(DEFAULT_KEEP_ALIVE_SECS));
+        Some(Self {
+            call_leg: call_leg?.clone(),
+            every: interval.mul_f64(KEEP_ALIVE_SHARE),
+        })
+    }
+}
+
+fn keep_alive_interval(value: &Value) -> Option<Duration> {
+    value
+        .get("callKeepAliveInterval")
+        .and_then(Value::as_u64)
+        .map(Duration::from_secs)
+}
+
+/// Body of the periodic keep-alive POST to an active call leg.
+pub fn keep_alive_body() -> Value {
+    json!({ "callParticipantUpdate": {} })
+}
+
+/// Body of the POST that tells the caller this endpoint is ringing.
+pub fn progress_body(caller: &Caller, callbacks: &Callbacks) -> Value {
+    json!({
+        "callProgress": {
+            "sender": caller.as_participant(&callbacks.endpoint_id),
+            "status": RINGING,
+            "phrase": RINGING,
+        },
+    })
 }
 
 /// Links in an incoming call notification. The web client's pushes carry
@@ -674,6 +792,8 @@ pub struct AttachedCall {
     /// after accepting; read in case the service sends it here.
     pub sdp_offer: Option<String>,
     pub video: bool,
+    /// The joined conversation's `leave` link, from the `join` answer.
+    pub leave: Option<Url>,
 }
 
 impl std::fmt::Debug for AttachedCall {
@@ -684,6 +804,7 @@ impl std::fmt::Debug for AttachedCall {
             .field("progress", &self.progress.is_some())
             .field("reject", &self.reject.is_some())
             .field("has_sdp", &self.sdp_offer.is_some())
+            .field("leave", &self.leave.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -701,6 +822,12 @@ pub fn parse_attached_call(body: &Value) -> Option<AttachedCall> {
             .and_then(Value::as_str)
             .map(str::to_string),
         video: offers_video(invitation),
+        leave: body
+            .get("additionalActionResponses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find_map(|action| link(action, "/output/links/leave")),
     })
 }
 
@@ -744,12 +871,14 @@ pub fn call_acceptance_body(
 #[derive(Clone, Default)]
 pub struct AcceptedLeg {
     pub call_leg: Option<Url>,
+    pub keep_alive: Option<Duration>,
 }
 
 impl std::fmt::Debug for AcceptedLeg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AcceptedLeg")
             .field("call_leg", &self.call_leg.is_some())
+            .field("keep_alive", &self.keep_alive)
             .finish()
     }
 }
@@ -759,11 +888,20 @@ impl AcceptedLeg {
     pub fn end_url(&self) -> Option<Url> {
         self.call_leg.as_ref().map(leg_end_url)
     }
+
+    pub fn keep_alive(&self) -> Option<KeepAlive> {
+        KeepAlive::for_leg(self.call_leg.as_ref(), self.keep_alive)
+    }
 }
 
+/// The leg from an acceptance answer: the web client's
+/// `callAcceptanceAcknowledgement`, or, for the inline (ost) route whose
+/// answer no capture shows, the same fields at the top level.
 pub fn parse_accepted_leg(body: &Value) -> AcceptedLeg {
+    let ack = body.get("callAcceptanceAcknowledgement").unwrap_or(body);
     AcceptedLeg {
-        call_leg: link(body, "/callAcceptanceAcknowledgement/links/callLeg"),
+        call_leg: link(ack, "/links/callLeg"),
+        keep_alive: keep_alive_interval(ack),
     }
 }
 
@@ -873,6 +1011,7 @@ pub fn parse_call_signal(body: &Value) -> Option<CallSignal> {
             acknowledgement: link(body, &format!("{base}/acknowledgement")),
             call_leg: link(body, &format!("{base}/callLeg")),
             end: link(body, &format!("{base}/end")),
+            keep_alive: keep_alive_interval(body.get("callAcceptance").unwrap_or(body)),
         })));
     }
     Some(CallSignal::Other(object.keys().cloned().collect()))
@@ -962,7 +1101,24 @@ pub struct TeamsCalls {
     chain_id: String,
     /// The token FlightProxy's call links accepted last, once one has.
     link_auth: std::sync::Mutex<Option<Auth>>,
+    #[cfg(test)]
+    reroute: Option<Reroute>,
 }
+
+/// Sends what would go to Teams to a fake server on loopback instead, after
+/// every check ran on the real URL. Exists only in test builds.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Reroute {
+    pub(crate) to: std::net::SocketAddr,
+    /// Stands in for the tenant's authz answer, where `epconv` comes from.
+    pub(crate) region_gtms: Value,
+}
+
+/// Names the host a rerouted request was meant for, so a fake server can
+/// tell which host would have received the token.
+#[cfg(test)]
+pub(crate) const REROUTED_HOST: &str = "x-snak-test-host";
 
 impl TeamsCalls {
     pub fn new(client: Arc<TeamsClient>) -> Result<Self> {
@@ -975,7 +1131,31 @@ impl TeamsCalls {
             http,
             chain_id: random_uuid(),
             link_auth: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            reroute: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rerouted(client: Arc<TeamsClient>, reroute: Reroute) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .no_proxy()
+            .build()?;
+        Ok(Self {
+            http,
+            reroute: Some(reroute),
+            ..Self::new(client)?
+        })
+    }
+
+    async fn region_gtms(&self) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(reroute) = &self.reroute {
+            return Ok(reroute.region_gtms.clone());
+        }
+        self.client.region_gtms().await
     }
 
     /// The signed-in user as a caller.
@@ -997,7 +1177,7 @@ impl TeamsCalls {
         let region = self.client.region().to_string();
         let request = self
             .http
-            .post(url.clone())
+            .post(self.destination(url))
             .header("Content-Type", "application/json")
             .header("x-microsoft-skype-chain-id", &self.chain_id)
             .header("x-microsoft-skype-message-id", random_uuid())
@@ -1006,11 +1186,29 @@ impl TeamsCalls {
             .header("ms-teams-region", &region)
             .header("ms-teams-ring", TEAMS_RING)
             .json(body);
+        #[cfg(test)]
+        let request = request.header(REROUTED_HOST, url.host_str().unwrap_or_default());
         let request = match auth {
             Auth::Bearer => request.bearer_auth(token),
             Auth::Skype => request.header("X-Skypetoken", token),
         };
         Ok(request.send().await.map_err(|e| e.without_url())?)
+    }
+
+    /// Where a request for `url` goes: `url` itself, except in tests that
+    /// reroute to a fake server.
+    fn destination(&self, url: &Url) -> Url {
+        #[cfg(test)]
+        if let Some(reroute) = &self.reroute {
+            let mut local = url.clone();
+            let moved = local
+                .set_scheme("http")
+                .and_then(|()| local.set_ip_host(reroute.to.ip()))
+                .and_then(|()| local.set_port(Some(reroute.to.port())));
+            assert!(moved.is_ok(), "a rerouted request stays on loopback");
+            return local;
+        }
+        url.clone()
     }
 
     /// POSTs with `auth`, refreshing the token once if it was refused.
@@ -1054,7 +1252,7 @@ impl TeamsCalls {
         callee: &Callee,
         sdp_offer: &str,
     ) -> Result<PlacedCall> {
-        let gtms = self.client.region_gtms().await?;
+        let gtms = self.region_gtms().await?;
         let epconv = epconv_url(&gtms).ok_or(CoreError::MissingField {
             url: "authz".into(),
             field: "regionGtms.calling_conversationServiceUrl",
@@ -1072,9 +1270,28 @@ impl TeamsCalls {
         let placed = parse_placed_call(&answer, location.as_deref())?;
         tracing::debug!("call placed; inviting the callee");
         let add = add_url(&placed.conversation_controller);
-        self.post_ok(&add, Auth::Bearer, &invite_body(caller, &callbacks, callee))
-            .await?;
+        if let Err(e) = self
+            .post_ok(&add, Auth::Bearer, &invite_body(caller, &callbacks, callee))
+            .await
+        {
+            if let Some(url) = placed.leave.clone()
+                && self
+                    .leave(&Leave::new(url, caller, &callbacks), true)
+                    .await
+                    .is_err()
+            {
+                tracing::debug!("call: leaving the conversation failed too");
+            }
+            return Err(e);
+        }
         Ok(placed)
+    }
+
+    /// Leaves a call's conversation: `cancelled` calls off a placed call
+    /// the callee hasn't answered, so it stops ringing.
+    pub async fn leave(&self, leave: &Leave, cancelled: bool) -> Result<()> {
+        self.post_link(&leave.url, &leave.body(cancelled)).await?;
+        Ok(())
     }
 
     /// Confirms an [`Acceptance`] and registers our callbacks on its leg.
@@ -1145,7 +1362,7 @@ impl TeamsCalls {
         acceptance: Option<&Url>,
         sdp_answer: &str,
         video: bool,
-    ) -> Result<()> {
+    ) -> Result<AcceptedLeg> {
         let missing = |field| CoreError::MissingField {
             url: "call notification".into(),
             field,
@@ -1154,9 +1371,10 @@ impl TeamsCalls {
         self.post_link(media_answer, &media_answer_body(sdp_answer))
             .await?;
         let acceptance = acceptance.ok_or_else(|| missing("links.acceptance"))?;
-        self.post_link(acceptance, &acceptance_body(video, true))
+        let answer = self
+            .post_link(acceptance, &acceptance_body(video, true))
             .await?;
-        Ok(())
+        Ok(parse_accepted_leg(&answer))
     }
 
     /// Attaches to a ringing call, so it can be accepted from here.
@@ -1218,6 +1436,26 @@ impl TeamsCalls {
         let callbacks = Callbacks::new(session);
         let body = negotiation_answer_body(caller, &callbacks, sdp_answer, video);
         self.post_link(media_answer, &body).await?;
+        Ok(())
+    }
+
+    /// Tells the caller this endpoint rings, through a `progress` link.
+    pub async fn ringing(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        progress: &Url,
+    ) -> Result<()> {
+        let callbacks = Callbacks::new(session);
+        self.post_link(progress, &progress_body(caller, &callbacks))
+            .await?;
+        Ok(())
+    }
+
+    /// Tells Teams an active call is still up.
+    pub async fn keep_alive(&self, keep_alive: &KeepAlive) -> Result<()> {
+        self.post_link(&keep_alive.call_leg, &keep_alive_body())
+            .await?;
         Ok(())
     }
 
@@ -1676,6 +1914,144 @@ mod tests {
             Some("https://api.flightproxy.teams.microsoft.com/cc/v1/active/1/a4/2015/end")
         );
         assert!(parse_accepted_leg(&json!({})).end_url().is_none());
+    }
+
+    #[test]
+    fn an_accepted_leg_is_kept_alive_at_nine_tenths_of_its_interval() {
+        let leg = parse_accepted_leg(&json!({
+            "callAcceptanceAcknowledgement": {
+                "links": { "callLeg": "https://api.flightproxy.teams.microsoft.com/cc/v1/active/1/a4/2015" },
+                "callKeepAliveInterval": 100
+            }
+        }));
+        let keep_alive = leg.keep_alive().expect("keep-alive");
+        assert_eq!(keep_alive.every, Duration::from_secs(90));
+        assert_eq!(
+            keep_alive.call_leg.as_str(),
+            "https://api.flightproxy.teams.microsoft.com/cc/v1/active/1/a4/2015"
+        );
+        assert!(!format!("{keep_alive:?}").contains("flightproxy"));
+        assert!(parse_accepted_leg(&json!({})).keep_alive().is_none());
+    }
+
+    #[test]
+    fn a_leg_without_an_interval_gets_the_one_seen_in_captures() {
+        let leg = trusted("https://api.cc.skype.com/leg/1").ok();
+        let keep_alive = KeepAlive::for_leg(leg.as_ref(), None).expect("keep-alive");
+        assert_eq!(keep_alive.every, Duration::from_secs(2_430));
+        let zero = KeepAlive::for_leg(leg.as_ref(), Some(Duration::ZERO)).expect("keep-alive");
+        assert_eq!(zero.every, Duration::from_secs(2_430));
+    }
+
+    #[test]
+    fn a_placed_calls_acceptance_names_its_keep_alive() {
+        let Some(CallSignal::Accepted(acceptance)) = parse_call_signal(&json!({
+            "callAcceptance": {
+                "links": { "callLeg": "https://api.cc.skype.com/leg/1" },
+                "callKeepAliveInterval": 2700
+            }
+        })) else {
+            panic!("acceptance");
+        };
+        assert_eq!(acceptance.keep_alive, Some(Duration::from_secs(2700)));
+        assert_eq!(
+            acceptance.keep_alive().map(|k| k.every),
+            Some(Duration::from_secs(2430))
+        );
+    }
+
+    #[test]
+    fn a_ringing_placed_call_is_called_off_by_leaving_its_conversation() {
+        let placed = parse_placed_call(
+            &json!({
+                "conversationController": "https://api.flightproxy.teams.microsoft.com/conv/1",
+                "links": { "leave": "https://api.flightproxy.teams.microsoft.com/conv/1/leave?i=1" }
+            }),
+            None,
+        )
+        .unwrap();
+        let url = placed.leave.clone().unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://api.flightproxy.teams.microsoft.com/conv/1/leave?i=1"
+        );
+        let leave = Leave::new(url, &caller(), &callbacks());
+        let cancelled = leave.body(true);
+        assert_eq!(cancelled["callTransactionEnd"]["code"], CANCEL_CODE);
+        assert_eq!(
+            cancelled["callTransactionEnd"]["phrase"],
+            LOCAL_USER_INITIATED
+        );
+        assert_eq!(cancelled["conversationTransactionEnd"]["code"], 0);
+        assert_eq!(
+            cancelled["participants"]["from"]["endpointId"],
+            "endpoint-1"
+        );
+        let hung_up = leave.body(false);
+        assert_eq!(hung_up["callTransactionEnd"]["code"], 0);
+        assert_eq!(hung_up["conversationTransactionEnd"]["reason"], "noError");
+        assert!(!format!("{leave:?}").contains("flightproxy"));
+
+        let unlinked = parse_placed_call(
+            &json!({ "conversationController": "https://api.cc.skype.com/conv/2/?q=1" }),
+            None,
+        )
+        .unwrap();
+        assert!(unlinked.leave.is_none(), "no guessed leave link");
+        let evil = parse_placed_call(
+            &json!({
+                "conversationController": "https://api.cc.skype.com/conv/3",
+                "links": { "leave": "https://evil.example/leave" }
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(evil.leave.is_none());
+    }
+
+    #[test]
+    fn attaching_hands_back_the_conversations_leave_link() {
+        let attached = parse_attached_call(&json!({
+            "callInvitation": { "links": {} },
+            "additionalActionResponses": [{
+                "url": "https://api.flightproxy.teams.microsoft.com/conv/abc",
+                "output": { "links": { "leave": "https://api.flightproxy.teams.microsoft.com/conv/abc/leave" } }
+            }]
+        }))
+        .unwrap();
+        assert!(attached.leave.is_some_and(|l| l.path().ends_with("/leave")));
+        let without = parse_attached_call(&json!({ "callInvitation": {} })).unwrap();
+        assert!(without.leave.is_none());
+    }
+
+    #[test]
+    fn an_inline_acceptance_answer_names_its_leg_where_it_can() {
+        let top = parse_accepted_leg(&json!({
+            "links": { "callLeg": "https://api.cc.skype.com/leg/9" },
+            "callKeepAliveInterval": 60
+        }));
+        assert!(top.call_leg.is_some());
+        assert_eq!(
+            top.keep_alive().map(|k| k.every),
+            Some(Duration::from_secs(54))
+        );
+        assert!(parse_accepted_leg(&Value::Null).call_leg.is_none());
+    }
+
+    #[test]
+    fn keep_alive_and_ringing_bodies_match_the_web_client() {
+        assert_eq!(keep_alive_body(), json!({ "callParticipantUpdate": {} }));
+        let progress = progress_body(&caller(), &callbacks());
+        assert_eq!(progress["callProgress"]["status"], "ringing");
+        assert_eq!(progress["callProgress"]["phrase"], "ringing");
+        assert_eq!(
+            progress["callProgress"]["sender"]["endpointId"],
+            "endpoint-1"
+        );
+        assert_eq!(
+            progress["callProgress"]["sender"]["participantId"],
+            "participant-1"
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use snak_chat::DeviceKind;
+
 use crate::app::Snak;
 use crate::settings::{Appearance, LoginStorage, Settings, onepassword_accounts};
 use crate::theme::InstalledThemes;
@@ -26,6 +28,54 @@ pub struct SettingsWindow {
     main: WeakEntity<Snak>,
     /// Looked up once per window; `op account list` takes a moment.
     onepassword_accounts: Vec<(String, String)>,
+    /// Redraws when the device list or choice in the main window changes,
+    /// not on every redraw there (video, call timer).
+    _main_changed: Option<Subscription>,
+    devices_seen: u64,
+}
+
+/// The dropdown key for the system default; device names are never empty.
+const DEFAULT_DEVICE_KEY: &str = "";
+
+/// One dropdown per kind of call device, reading and writing the main
+/// window's choice.
+fn device_item(main: &WeakEntity<Snak>, kind: DeviceKind, cx: &App) -> SettingItem {
+    let options = main
+        .upgrade()
+        .map(|m| m.read(cx).device_options(kind))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|option| {
+            let key = option.name.unwrap_or_default();
+            (key.into(), option.label.into())
+        })
+        .collect();
+    let (read, write) = (main.clone(), main.clone());
+    SettingItem::new(
+        kind.label(),
+        SettingField::dropdown(
+            options,
+            move |cx: &App| {
+                read.upgrade()
+                    .and_then(|m| {
+                        m.read(cx)
+                            .device_options(kind)
+                            .into_iter()
+                            .find(|o| o.checked)
+                    })
+                    .and_then(|o| o.name)
+                    .unwrap_or_default()
+                    .into()
+            },
+            move |value: SharedString, cx: &mut App| {
+                let name = (value != DEFAULT_DEVICE_KEY).then(|| value.to_string());
+                write
+                    .update(cx, |snak, cx| snak.choose_device(kind, name, cx))
+                    .ok();
+            },
+        )
+        .default_value(DEFAULT_DEVICE_KEY.to_string()),
+    )
 }
 
 impl SettingsWindow {
@@ -47,9 +97,23 @@ impl SettingsWindow {
             }),
             ..TitleBar::window_options()
         };
+        main.update(cx, |snak, cx| snak.refresh_devices(cx)).ok();
         if let Ok((handle, _)) = gpui_kit::open_window(options, cx, |_, cx| {
             cx.new(|cx| SettingsWindow {
                 focus: cx.focus_handle(),
+                _main_changed: main.upgrade().map(|m| {
+                    cx.observe(&m, |this: &mut SettingsWindow, main, cx| {
+                        let revision = main.read(cx).devices_revision();
+                        if revision != this.devices_seen {
+                            this.devices_seen = revision;
+                            cx.notify();
+                        }
+                    })
+                }),
+                devices_seen: main
+                    .upgrade()
+                    .map(|m| m.read(cx).devices_revision())
+                    .unwrap_or_default(),
                 main,
                 onepassword_accounts: onepassword_accounts(),
             })
@@ -82,8 +146,17 @@ impl SettingsWindow {
             .upgrade()
             .map(|m| m.read(cx).service_name())
             .unwrap_or_default();
+        let device_kinds = main
+            .upgrade()
+            .filter(|m| m.read(cx).chooses_devices())
+            .map(|m| m.read(cx).device_kinds())
+            .unwrap_or_default();
+        let device_items: Vec<SettingItem> = device_kinds
+            .into_iter()
+            .map(|kind| device_item(&main, kind, cx))
+            .collect();
 
-        vec![
+        let mut pages = vec![
             SettingPage::new("Appearance")
                 .icon(Icon::new(IconName::Palette))
                 .default_open(true)
@@ -312,9 +385,26 @@ impl SettingsWindow {
                          \"Keep login in\" is 1Password."
                     }),
                 ])),
-            SettingPage::new("About")
-                .icon(Icon::new(IconName::Info))
-                .group(SettingGroup::new().title("Snak").items(vec![
+        ];
+        if !device_items.is_empty() {
+            pages.push(
+                SettingPage::new("Calls")
+                    .icon(Icon::new(IconName::Settings2))
+                    .group(
+                        SettingGroup::new()
+                            .title("Devices")
+                            .description(
+                                "Used in every call, and switched at once in a running one. \
+                                 A device that isn't plugged in is replaced by the system \
+                                 default until it is.",
+                            )
+                            .items(device_items),
+                    ),
+            );
+        }
+        pages.extend([SettingPage::new("About")
+            .icon(Icon::new(IconName::Info))
+            .group(SettingGroup::new().title("Snak").items(vec![
                     SettingItem::new(
                         "Version",
                         SettingField::render(|_, _, _| {
@@ -329,8 +419,8 @@ impl SettingsWindow {
                         "The Teams backend is MPL-2.0, derived from Squads. The bundled themes are \
                          MIT: One, Ayu, Gruvbox, Catppuccin, Rosé Pine, Dracula and Tokyo Night.",
                     ),
-                ])),
-        ]
+                ]))]);
+        pages
     }
 }
 

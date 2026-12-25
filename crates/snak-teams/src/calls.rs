@@ -47,6 +47,7 @@ const DEFAULT_TURN_PORT: u16 = 3478;
 const DEFAULT_RELAY_TTL_SECS: u32 = 3600;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const DECLINE_CODE: u64 = 603;
 const CALLBACK_HASH_SEED: u32 = 0x811c_9dc5;
 const CALLBACK_HASH_PRIME: u32 = 0x0100_0193;
 
@@ -60,6 +61,24 @@ const CONVERSATION_LINKS: [&str; 9] = [
     "addModalityFailure",
     "confirmUnmute",
     "receiveMessage",
+];
+
+const ATTACH_CONVERSATION_LINKS: [&str; 6] = [
+    "conversationEnd",
+    "conversationUpdate",
+    "localParticipantUpdate",
+    "addParticipantSuccess",
+    "addParticipantFailure",
+    "receiveMessage",
+];
+
+const ACCEPTANCE_LINKS: [&str; 6] = [
+    "mediaRenegotiation",
+    "transfer",
+    "replacement",
+    "balanceUpdate",
+    "retargetCompletion",
+    "controlVideoStreaming",
 ];
 
 const CALL_LEG_LINKS: [&str; 22] = [
@@ -499,9 +518,10 @@ impl Acceptance {
 }
 
 /// Links in an incoming call notification. The web client's pushes carry
-/// `attach`, `mediaAnswer`, `progress` and `reject` with no offer (the
-/// offer comes after attach); ost's carry `acceptance`, `end`, `mediaAnswer`
-/// and the offer inline.
+/// `attach`, `progress` and `reject` with no offer: the callee attaches,
+/// accepts with its own offer, and the caller's media arrives as a
+/// [`CallSignal::Negotiation`]. ost's carry `acceptance`, `end`,
+/// `mediaAnswer` and the offer inline.
 #[derive(Clone, Default)]
 pub struct IncomingLinks {
     pub attach: Option<Url>,
@@ -532,6 +552,12 @@ pub struct IncomingOffer {
     pub links: IncomingLinks,
     pub sdp_offer: Option<String>,
     pub video: bool,
+    /// More than two people, from `conversationInvitation.isMultiParty`.
+    pub group: bool,
+    /// The conversation the call belongs to, joined while attaching.
+    pub conversation_controller: Option<Url>,
+    /// The caller's display name, from the invite's `from`.
+    pub caller_name: Option<String>,
 }
 
 impl std::fmt::Debug for IncomingOffer {
@@ -540,6 +566,9 @@ impl std::fmt::Debug for IncomingOffer {
             .field("links", &self.links)
             .field("has_sdp", &self.sdp_offer.is_some())
             .field("video", &self.video)
+            .field("group", &self.group)
+            .field("has_caller_name", &self.caller_name.is_some())
+            .field("has_conversation", &self.conversation_controller.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -551,13 +580,7 @@ pub fn parse_incoming_offer(call_id: &str, payload: &Value) -> Option<IncomingOf
         .get("callNotification")
         .or_else(|| payload.get("callInvitation"))?;
     let links = |name: &str| link(invitation, &format!("/links/{name}"));
-    let video = invitation
-        .get("callModalities")
-        .and_then(Value::as_array)
-        .is_some_and(|m| {
-            m.iter()
-                .any(|m| m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("video")))
-        });
+    let video = offers_video(invitation);
     Some(IncomingOffer {
         call_id: call_id.to_string(),
         links: IncomingLinks {
@@ -573,13 +596,240 @@ pub fn parse_incoming_offer(call_id: &str, payload: &Value) -> Option<IncomingOf
             .and_then(Value::as_str)
             .map(str::to_string),
         video,
+        group: payload
+            .pointer("/conversationInvitation/isMultiParty")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        conversation_controller: link(payload, "/conversationInvitation/conversationController"),
+        caller_name: invitation
+            .pointer("/from/displayName")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
     })
+}
+
+fn offers_video(invitation: &Value) -> bool {
+    invitation
+        .get("callModalities")
+        .and_then(Value::as_array)
+        .is_some_and(|m| {
+            m.iter()
+                .any(|m| m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("video")))
+        })
+}
+
+/// Body of the `attach` POST that turns a ringing notification into a call
+/// leg we can accept, in the web client's shape: our `end` callback, and a
+/// `join` of the call's conversation when the notification named one.
+pub fn attach_body(
+    caller: &Caller,
+    callbacks: &Callbacks,
+    conversation_controller: Option<&Url>,
+) -> Value {
+    let join = conversation_controller.map(|url| {
+        json!({
+            "input": {
+                "capabilities": null,
+                "endpointCapabilities": ENDPOINT_CAPABILITIES,
+                "conversationRequest": {
+                    "roster": {
+                        "type": "Delta",
+                        "rosterUpdate": callbacks.link("conversation/rosterUpdate/"),
+                    },
+                    "links": named_links(callbacks, "conversation", &ATTACH_CONVERSATION_LINKS),
+                },
+                "endpointMetadata": {},
+                "participants": { "from": caller.as_participant(&callbacks.endpoint_id) },
+            },
+            "name": "join",
+            "url": url.as_str(),
+            "waitForResponse": true,
+        })
+    });
+    json!({
+        "attach": {
+            "requireMediaContent": false,
+            "links": { "end": callbacks.link("call/end/") },
+            "locationContent": null,
+            "networkContent": null,
+            "areaContent": null,
+        },
+        "capabilities": null,
+        "endpointCapabilities": ENDPOINT_CAPABILITIES,
+        "additionalActions": join.into_iter().collect::<Vec<_>>(),
+        "debugContent": { "ecsEtag": "\"0\"" },
+    })
+}
+
+/// The call leg `attach` hands back: where to accept, answer and refuse.
+#[derive(Clone, Default)]
+pub struct AttachedCall {
+    pub acceptance: Option<Url>,
+    pub media_answer: Option<Url>,
+    pub progress: Option<Url>,
+    /// The web client's `callLeg` link here ends in `/reject`.
+    pub reject: Option<Url>,
+    /// Never seen from the web client, which gets the caller's media only
+    /// after accepting; read in case the service sends it here.
+    pub sdp_offer: Option<String>,
+    pub video: bool,
+}
+
+impl std::fmt::Debug for AttachedCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachedCall")
+            .field("acceptance", &self.acceptance.is_some())
+            .field("media_answer", &self.media_answer.is_some())
+            .field("progress", &self.progress.is_some())
+            .field("reject", &self.reject.is_some())
+            .field("has_sdp", &self.sdp_offer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn parse_attached_call(body: &Value) -> Option<AttachedCall> {
+    let invitation = body.get("callInvitation")?;
+    let links = |name: &str| link(invitation, &format!("/links/{name}"));
+    Some(AttachedCall {
+        acceptance: links("acceptance"),
+        media_answer: links("mediaAnswer"),
+        progress: links("progress"),
+        reject: links("callLeg").or_else(|| links("reject")),
+        sdp_offer: invitation
+            .pointer("/mediaContent/blob")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        video: offers_video(invitation),
+    })
+}
+
+/// Body of the web client's `accept` POST: our SDP offer, and the callbacks
+/// the caller's media and later events come back on.
+pub fn call_acceptance_body(
+    caller: &Caller,
+    callbacks: &Callbacks,
+    sdp_offer: &str,
+    video: bool,
+) -> Value {
+    let mut links = named_links(callbacks, "call", &ACCEPTANCE_LINKS);
+    if let Some(map) = links.as_object_mut() {
+        map.insert(
+            "updateMediaDescriptions".into(),
+            Value::String(callbacks.link("call/updateMediaDescriptions")),
+        );
+    }
+    json!({
+        "callAcceptance": {
+            "acceptedBy": caller.as_participant(&callbacks.endpoint_id),
+            "acceptedCallModalities": modalities(video),
+            "capabilities": null,
+            "endpointCapabilities": ENDPOINT_CAPABILITIES,
+            "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
+            "links": links,
+            "clientContentForMediaController": media_controller_links(callbacks),
+            "mediaContent": { "blob": sdp_offer, "contentType": SDP_CONTENT_TYPE },
+            "pstnContent": {
+                "emergencyCallCountry": "",
+                "platformName": "teams-cli",
+                "publicApiCall": false,
+            },
+            "callKeepAliveInterval": null,
+        },
+    })
+}
+
+/// The accepted leg, from the `accept` response's
+/// `callAcceptanceAcknowledgement`.
+#[derive(Clone, Default)]
+pub struct AcceptedLeg {
+    pub call_leg: Option<Url>,
+}
+
+impl std::fmt::Debug for AcceptedLeg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptedLeg")
+            .field("call_leg", &self.call_leg.is_some())
+            .finish()
+    }
+}
+
+impl AcceptedLeg {
+    /// Where to hang up: the leg's `/end`, the same guess placed calls use.
+    pub fn end_url(&self) -> Option<Url> {
+        self.call_leg.as_ref().map(leg_end_url)
+    }
+}
+
+pub fn parse_accepted_leg(body: &Value) -> AcceptedLeg {
+    AcceptedLeg {
+        call_leg: link(body, "/callAcceptanceAcknowledgement/links/callLeg"),
+    }
+}
+
+/// Body of the POST to a [`Negotiation`]'s `mediaAnswer` link, in the web
+/// client's shape.
+pub fn negotiation_answer_body(
+    caller: &Caller,
+    callbacks: &Callbacks,
+    sdp_answer: &str,
+    video: bool,
+) -> Value {
+    json!({
+        "mediaAnswer": {
+            "callModalities": modalities(video),
+            "sender": caller.as_participant(&callbacks.endpoint_id),
+            "links": { "mediaAcknowledgement": callbacks.link("call/mediaAcknowledgement/") },
+            "clientContentForMediaController": media_controller_links(callbacks),
+            "mediaContent": { "blob": sdp_answer, "contentType": SDP_CONTENT_TYPE },
+        },
+    })
+}
+
+/// Body that turns a ringing call down. No capture shows one: this mirrors
+/// the `sessionRejection` Teams sends us when a callee declines (#66).
+pub fn rejection_body() -> Value {
+    json!({
+        "sessionRejection": {
+            "reason": "declined",
+            "code": DECLINE_CODE,
+            "subCode": 0,
+            "phrase": "Declined",
+        },
+    })
+}
+
+fn media_controller_links(callbacks: &Callbacks) -> Value {
+    json!({
+        "controlVideoStreaming": callbacks.link("call/controlVideoStreaming/"),
+        "csrcInfo": callbacks.link("call/csrcInfo/"),
+    })
+}
+
+/// Media the far end sent over `call/mediaRenegotiation/`, waiting for our
+/// answer at `media_answer`. After an answered call is accepted, the
+/// caller's media arrives this way, and again whenever it changes.
+#[derive(Clone)]
+pub struct Negotiation {
+    pub sdp_offer: String,
+    pub media_answer: Option<Url>,
+    pub video: bool,
+}
+
+impl std::fmt::Debug for Negotiation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Negotiation")
+            .field("media_answer", &self.media_answer.is_some())
+            .field("video", &self.video)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A push to one of our [`Callbacks`] paths.
 #[derive(Debug, Clone)]
 pub enum CallSignal {
     Accepted(Box<Acceptance>),
+    Negotiation(Box<Negotiation>),
     Rejected(CallEnd),
     Ended(CallEnd),
     /// Something we don't act on yet; only its top-level field names.
@@ -594,6 +844,17 @@ pub fn parse_call_signal(body: &Value) -> Option<CallSignal> {
     }
     if let Some(end) = body.get("callEnd") {
         return Some(CallSignal::Ended(CallEnd::from(end)));
+    }
+    if let Some(negotiation) = body.get("mediaNegotiation")
+        && let Some(sdp) = negotiation
+            .pointer("/mediaContent/blob")
+            .and_then(Value::as_str)
+    {
+        return Some(CallSignal::Negotiation(Box::new(Negotiation {
+            sdp_offer: sdp.to_string(),
+            media_answer: link(negotiation, "/links/mediaAnswer"),
+            video: offers_video(negotiation),
+        })));
     }
     let sdp = body
         .pointer("/callAcceptance/mediaContent/blob")
@@ -669,12 +930,27 @@ pub fn parse_relay_config(body: &Value) -> Result<RelayConfig> {
 }
 
 /// Which token a request carries.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Auth {
     /// IC3 bearer token, for the conversation service.
     Bearer,
     /// Skype token, for the call links Teams hands out.
     Skype,
+}
+
+const FLIGHTPROXY_HOST: &str = "api.flightproxy.teams.microsoft.com";
+
+fn is_flightproxy(url: &Url) -> bool {
+    url.host_str() == Some(FLIGHTPROXY_HOST)
+}
+
+/// The token to send to a call link first: the Skype token anywhere but
+/// FlightProxy, and there whichever worked last, the bearer token until then.
+fn link_auth(url: &Url, remembered: Option<Auth>) -> Auth {
+    if !is_flightproxy(url) {
+        return Auth::Skype;
+    }
+    remembered.unwrap_or(Auth::Bearer)
 }
 
 /// Calls over a signed-in [`TeamsClient`]. Requests go through their own
@@ -684,6 +960,8 @@ pub struct TeamsCalls {
     client: Arc<TeamsClient>,
     http: reqwest::Client,
     chain_id: String,
+    /// The token FlightProxy's call links accepted last, once one has.
+    link_auth: std::sync::Mutex<Option<Auth>>,
 }
 
 impl TeamsCalls {
@@ -696,6 +974,7 @@ impl TeamsCalls {
             client,
             http,
             chain_id: random_uuid(),
+            link_auth: std::sync::Mutex::new(None),
         })
     }
 
@@ -708,35 +987,42 @@ impl TeamsCalls {
         )
     }
 
-    async fn post(&self, url: &Url, auth: Auth, body: &Value) -> Result<reqwest::Response> {
-        let message_id = random_uuid();
+    async fn send(
+        &self,
+        url: &Url,
+        auth: Auth,
+        token: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response> {
         let region = self.client.region().to_string();
-        let send = |token: &str| {
-            let request = self
-                .http
-                .post(url.clone())
-                .header("Content-Type", "application/json")
-                .header("x-microsoft-skype-chain-id", &self.chain_id)
-                .header("x-microsoft-skype-message-id", &message_id)
-                .header("x-microsoft-skype-client", SKYPE_CLIENT)
-                .header("Referer", TEAMS_REFERER)
-                .header("ms-teams-region", &region)
-                .header("ms-teams-ring", TEAMS_RING)
-                .json(body);
-            match auth {
-                Auth::Bearer => request.bearer_auth(token),
-                Auth::Skype => request.header("X-Skypetoken", token),
-            }
-            .send()
+        let request = self
+            .http
+            .post(url.clone())
+            .header("Content-Type", "application/json")
+            .header("x-microsoft-skype-chain-id", &self.chain_id)
+            .header("x-microsoft-skype-message-id", random_uuid())
+            .header("x-microsoft-skype-client", SKYPE_CLIENT)
+            .header("Referer", TEAMS_REFERER)
+            .header("ms-teams-region", &region)
+            .header("ms-teams-ring", TEAMS_RING)
+            .json(body);
+        let request = match auth {
+            Auth::Bearer => request.bearer_auth(token),
+            Auth::Skype => request.header("X-Skypetoken", token),
         };
+        Ok(request.send().await.map_err(|e| e.without_url())?)
+    }
+
+    /// POSTs with `auth`, refreshing the token once if it was refused.
+    async fn post(&self, url: &Url, auth: Auth, body: &Value) -> Result<reqwest::Response> {
         let token = self.token(auth).await?;
-        let res = send(&token).await.map_err(|e| e.without_url())?;
+        let res = self.send(url, auth, &token, body).await?;
         if res.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(res);
         }
         self.forget(auth, &token).await;
         let token = self.token(auth).await?;
-        Ok(send(&token).await.map_err(|e| e.without_url())?)
+        self.send(url, auth, &token, body).await
     }
 
     async fn token(&self, auth: Auth) -> Result<String> {
@@ -805,32 +1091,146 @@ impl TeamsCalls {
         Ok(())
     }
 
-    /// Answers an incoming call: the SDP answer first, then the acceptance
-    /// (ost's order). Needs the offer inline, as in ost's notifications.
-    pub async fn answer(&self, offer: &IncomingOffer, sdp_answer: &str) -> Result<()> {
+    fn remembered_link_auth(&self) -> Option<Auth> {
+        *self.link_auth.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn remember_link_auth(&self, auth: Auth) {
+        *self.link_auth.lock().unwrap_or_else(|e| e.into_inner()) = Some(auth);
+    }
+
+    /// POSTs to a call link Teams handed out. The bearer token goes only to
+    /// FlightProxy, which fronts the conversation service that takes it;
+    /// other hosts get the Skype token. Which one FlightProxy's call links
+    /// want is unknown (captures strip it), so the bearer token is tried
+    /// once, without refreshing, and a 401 falls back to the Skype token.
+    /// Whatever works is remembered. A 403 is not retried: these POSTs
+    /// change state.
+    async fn post_link(&self, url: &Url, body: &Value) -> Result<Value> {
+        let auth = link_auth(url, self.remembered_link_auth());
+        if auth == Auth::Skype {
+            let res = self.post(url, Auth::Skype, body).await?;
+            let answer = decode(res, url.path()).await?;
+            if is_flightproxy(url) {
+                self.remember_link_auth(Auth::Skype);
+            }
+            return Ok(answer);
+        }
+        let token = self.token(Auth::Bearer).await?;
+        let res = self.send(url, Auth::Bearer, &token, body).await?;
+        let refused = res.status() == reqwest::StatusCode::UNAUTHORIZED;
+        if !refused {
+            let answer = decode(res, url.path()).await?;
+            self.remember_link_auth(Auth::Bearer);
+            return Ok(answer);
+        }
+        if self.remembered_link_auth() == Some(Auth::Bearer) {
+            self.forget(Auth::Bearer, &token).await;
+            let token = self.token(Auth::Bearer).await?;
+            let res = self.send(url, Auth::Bearer, &token, body).await?;
+            return decode(res, url.path()).await;
+        }
+        tracing::debug!("call link refused the bearer token; trying the Skype token");
+        let res = self.post(url, Auth::Skype, body).await?;
+        let answer = decode(res, url.path()).await?;
+        self.remember_link_auth(Auth::Skype);
+        Ok(answer)
+    }
+
+    /// Answers an incoming call that carried its offer inline: the SDP
+    /// answer first, then the acceptance (ost's order).
+    pub async fn answer(
+        &self,
+        media_answer: Option<&Url>,
+        acceptance: Option<&Url>,
+        sdp_answer: &str,
+        video: bool,
+    ) -> Result<()> {
         let missing = |field| CoreError::MissingField {
             url: "call notification".into(),
             field,
         };
-        let media_answer = offer
-            .links
-            .media_answer
-            .as_ref()
-            .ok_or_else(|| missing("links.mediaAnswer"))?;
-        self.post_ok(media_answer, Auth::Skype, &media_answer_body(sdp_answer))
+        let media_answer = media_answer.ok_or_else(|| missing("links.mediaAnswer"))?;
+        self.post_link(media_answer, &media_answer_body(sdp_answer))
             .await?;
-        let acceptance = offer
-            .links
+        let acceptance = acceptance.ok_or_else(|| missing("links.acceptance"))?;
+        self.post_link(acceptance, &acceptance_body(video, true))
+            .await?;
+        Ok(())
+    }
+
+    /// Attaches to a ringing call, so it can be accepted from here.
+    pub async fn attach(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        offer: &IncomingOffer,
+    ) -> Result<AttachedCall> {
+        let attach = offer.links.attach.as_ref().ok_or(CoreError::MissingField {
+            url: "call notification".into(),
+            field: "links.attach",
+        })?;
+        let callbacks = Callbacks::new(session);
+        let body = attach_body(caller, &callbacks, offer.conversation_controller.as_ref());
+        let answer = self.post_link(attach, &body).await?;
+        let attached = parse_attached_call(&answer).ok_or(CoreError::MissingField {
+            url: "attach".into(),
+            field: "callInvitation",
+        })?;
+        tracing::debug!(?attached, "call: attached");
+        Ok(attached)
+    }
+
+    /// Accepts an attached call with our own SDP offer; the caller's media
+    /// follows as a [`CallSignal::Negotiation`].
+    pub async fn accept_with_offer(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        attached: &AttachedCall,
+        sdp_offer: &str,
+        video: bool,
+    ) -> Result<AcceptedLeg> {
+        let acceptance = attached
             .acceptance
             .as_ref()
-            .ok_or_else(|| missing("links.acceptance"))?;
-        self.post_ok(acceptance, Auth::Skype, &acceptance_body(offer.video, true))
-            .await
+            .ok_or(CoreError::MissingField {
+                url: "attach".into(),
+                field: "callInvitation.links.acceptance",
+            })?;
+        let callbacks = Callbacks::new(session);
+        let body = call_acceptance_body(caller, &callbacks, sdp_offer, video);
+        let answer = self.post_link(acceptance, &body).await?;
+        let leg = parse_accepted_leg(&answer);
+        tracing::debug!(?leg, "call: accepted here");
+        Ok(leg)
+    }
+
+    /// Answers the far end's [`Negotiation`].
+    pub async fn answer_negotiation(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        media_answer: &Url,
+        sdp_answer: &str,
+        video: bool,
+    ) -> Result<()> {
+        let callbacks = Callbacks::new(session);
+        let body = negotiation_answer_body(caller, &callbacks, sdp_answer, video);
+        self.post_link(media_answer, &body).await?;
+        Ok(())
+    }
+
+    /// Turns a ringing call down through its `reject` link.
+    pub async fn reject(&self, reject: &Url) -> Result<()> {
+        self.post_link(reject, &rejection_body()).await?;
+        Ok(())
     }
 
     /// Hangs up through an `end` link.
     pub async fn hang_up(&self, end: &Url) -> Result<()> {
-        self.post_ok(end, Auth::Skype, &json!({})).await
+        self.post_link(end, &json!({})).await?;
+        Ok(())
     }
 
     /// TURN credentials for relay candidates.
@@ -1163,5 +1563,213 @@ mod tests {
         assert!(!shown.contains("secret-path"));
         assert!(!shown.contains("inline:KEY"));
         assert!(!shown.contains("session"));
+    }
+
+    #[test]
+    fn web_client_invite_names_its_conversation_and_whether_it_is_a_group() {
+        let payload = json!({
+            "callNotification": {
+                "from": { "id": "8:orgid:caller" },
+                "links": { "attach": "https://api.flightproxy.teams.microsoft.com/api/v2/ep/cc.skype.com/cc/v1/forked/1/attach" },
+                "mediaContent": null
+            },
+            "conversationInvitation": {
+                "conversationController": "https://api.flightproxy.teams.microsoft.com/api/v2/ep/conv.skype.com/conv/abc",
+                "isMultiParty": true
+            }
+        });
+        let offer = parse_incoming_offer("call-4", &payload).unwrap();
+        assert!(offer.group);
+        assert!(offer.conversation_controller.is_some());
+        let one_to_one =
+            parse_incoming_offer("call-5", &json!({ "callNotification": {} })).unwrap();
+        assert!(!one_to_one.group);
+        assert!(one_to_one.conversation_controller.is_none());
+    }
+
+    #[test]
+    fn attach_sends_our_end_callback_and_joins_the_conversation() {
+        let controller = trusted("https://api.flightproxy.teams.microsoft.com/conv/abc").unwrap();
+        let body = attach_body(&caller(), &callbacks(), Some(&controller));
+        assert_eq!(body["attach"]["requireMediaContent"], false);
+        assert!(
+            body["attach"]["links"]["end"]
+                .as_str()
+                .is_some_and(|l| l.ends_with("/call/end/"))
+        );
+        let join = &body["additionalActions"][0];
+        assert_eq!(join["name"], "join");
+        assert_eq!(join["url"], controller.as_str());
+        assert_eq!(
+            join["input"]["participants"]["from"]["endpointId"],
+            "endpoint-1"
+        );
+        for name in ATTACH_CONVERSATION_LINKS {
+            assert!(
+                join["input"]["conversationRequest"]["links"][name].is_string(),
+                "{name}"
+            );
+        }
+        let alone = attach_body(&caller(), &callbacks(), None);
+        assert_eq!(alone["additionalActions"], json!([]));
+    }
+
+    #[test]
+    fn attach_answer_gives_the_links_to_accept_and_refuse() {
+        let body = json!({
+            "callInvitation": {
+                "callModalities": ["audio"],
+                "links": {
+                    "progress": "https://api.flightproxy.teams.microsoft.com/cc/v1/incoming/1/progress",
+                    "mediaAnswer": "https://api.flightproxy.teams.microsoft.com/cc/v1/incoming/1/mediaAnswer",
+                    "acceptance": "https://api.flightproxy.teams.microsoft.com/cc/v1/incoming/1/accept",
+                    "callController": "https://callcontroller.invalid",
+                    "callLeg": "https://api.flightproxy.teams.microsoft.com/cc/v1/incoming/1/reject"
+                },
+                "mediaContent": null
+            }
+        });
+        let attached = parse_attached_call(&body).unwrap();
+        assert!(attached.acceptance.is_some());
+        assert!(attached.media_answer.is_some());
+        assert!(attached.progress.is_some());
+        assert!(
+            attached
+                .reject
+                .as_ref()
+                .is_some_and(|u| u.path().ends_with("/reject"))
+        );
+        assert!(attached.sdp_offer.is_none());
+        assert!(!attached.video);
+        assert!(parse_attached_call(&json!({})).is_none());
+    }
+
+    #[test]
+    fn acceptance_carries_our_offer_and_callbacks() {
+        let body = call_acceptance_body(&caller(), &callbacks(), "v=0 ours", false);
+        let acceptance = &body["callAcceptance"];
+        assert_eq!(acceptance["acceptedCallModalities"], json!(["Audio"]));
+        assert_eq!(acceptance["mediaContent"]["blob"], "v=0 ours");
+        assert_eq!(acceptance["mediaContent"]["contentType"], SDP_CONTENT_TYPE);
+        assert_eq!(acceptance["acceptedBy"]["endpointId"], "endpoint-1");
+        for name in ACCEPTANCE_LINKS {
+            assert!(acceptance["links"][name].is_string(), "{name}");
+        }
+        assert!(
+            acceptance["links"]["mediaRenegotiation"]
+                .as_str()
+                .is_some_and(|l| l.ends_with("/call/mediaRenegotiation/"))
+        );
+        assert!(acceptance["links"]["updateMediaDescriptions"].is_string());
+    }
+
+    #[test]
+    fn accepted_leg_hangs_up_through_its_end() {
+        let leg = parse_accepted_leg(&json!({
+            "callAcceptanceAcknowledgement": {
+                "links": { "callLeg": "https://api.flightproxy.teams.microsoft.com/cc/v1/active/1/a4/2015" },
+                "callKeepAliveInterval": 2700
+            }
+        }));
+        assert_eq!(
+            leg.end_url().map(|u| u.to_string()).as_deref(),
+            Some("https://api.flightproxy.teams.microsoft.com/cc/v1/active/1/a4/2015/end")
+        );
+        assert!(parse_accepted_leg(&json!({})).end_url().is_none());
+    }
+
+    #[test]
+    fn media_renegotiation_is_the_far_ends_media_with_a_place_to_answer() {
+        let signal = parse_call_signal(&json!({
+            "mediaNegotiation": {
+                "sender": null,
+                "mediaContent": { "contentType": "application/sdp-ngc-0.5", "blob": "v=0 theirs", "newOffer": false },
+                "callModalities": ["audio"],
+                "links": {
+                    "mediaAnswer": "https://api.flightproxy.teams.microsoft.com/cc/v1/negotiations/1/answer",
+                    "rejection": "https://api.flightproxy.teams.microsoft.com/cc/v1/negotiations/1/reject"
+                }
+            },
+            "debugContent": null
+        }));
+        let Some(CallSignal::Negotiation(negotiation)) = signal else {
+            panic!("negotiation");
+        };
+        assert_eq!(negotiation.sdp_offer, "v=0 theirs");
+        assert!(negotiation.media_answer.is_some());
+        assert!(!negotiation.video);
+        let empty = parse_call_signal(&json!({ "mediaNegotiation": { "mediaContent": null } }));
+        assert!(matches!(empty, Some(CallSignal::Other(_))));
+        let acknowledged = parse_call_signal(&json!({
+            "mediaAcknowledgement": { "code": 200 }, "links": { "callLeg": null }
+        }));
+        assert!(matches!(acknowledged, Some(CallSignal::Other(_))));
+    }
+
+    #[test]
+    fn negotiation_answer_and_rejection_bodies() {
+        let body = negotiation_answer_body(&caller(), &callbacks(), "v=0 answer", false);
+        assert_eq!(body["mediaAnswer"]["mediaContent"]["blob"], "v=0 answer");
+        assert_eq!(body["mediaAnswer"]["callModalities"], json!(["Audio"]));
+        assert!(
+            body["mediaAnswer"]["links"]["mediaAcknowledgement"]
+                .as_str()
+                .is_some_and(|l| l.ends_with("/call/mediaAcknowledgement/"))
+        );
+        assert_eq!(rejection_body()["sessionRejection"]["code"], DECLINE_CODE);
+    }
+
+    #[test]
+    fn debug_output_of_answering_types_hides_links_and_sdp() {
+        let attached = parse_attached_call(&json!({ "callInvitation": {
+            "links": { "acceptance": "https://api.cc.skype.com/secret-accept" },
+            "mediaContent": { "blob": "inline:KEY" }
+        }}))
+        .unwrap();
+        let negotiation = Negotiation {
+            sdp_offer: "inline:KEY".into(),
+            media_answer: trusted("https://api.cc.skype.com/secret-answer").ok(),
+            video: false,
+        };
+        let leg = parse_accepted_leg(&json!({ "callAcceptanceAcknowledgement": {
+            "links": { "callLeg": "https://api.cc.skype.com/secret-leg" }
+        }}));
+        let offer = parse_incoming_offer(
+            "call-6",
+            &json!({ "callNotification": {}, "conversationInvitation": {
+                "conversationController": "https://api.cc.skype.com/secret-conv"
+            }}),
+        )
+        .unwrap();
+        let shown = format!("{attached:?} {negotiation:?} {leg:?} {offer:?}");
+        assert!(!shown.contains("secret"));
+        assert!(!shown.contains("inline:KEY"));
+    }
+
+    #[test]
+    fn the_bearer_token_goes_only_to_flightproxy() {
+        let proxy = trusted("https://api.flightproxy.teams.microsoft.com/cc/v1/x/accept").unwrap();
+        let other = trusted("https://api.cc.skype.com/cc/v1/x/accept").unwrap();
+        assert_eq!(link_auth(&proxy, None), Auth::Bearer);
+        assert_eq!(link_auth(&proxy, Some(Auth::Skype)), Auth::Skype);
+        assert_eq!(link_auth(&other, None), Auth::Skype);
+        assert_eq!(link_auth(&other, Some(Auth::Bearer)), Auth::Skype);
+    }
+
+    #[test]
+    fn the_caller_name_comes_from_the_invite_and_stays_out_of_debug() {
+        let offer = parse_incoming_offer(
+            "call-7",
+            &json!({ "callNotification": { "from": { "id": "8:orgid:a", "displayName": "Maja Holm" } } }),
+        )
+        .unwrap();
+        assert_eq!(offer.caller_name.as_deref(), Some("Maja Holm"));
+        assert!(!format!("{offer:?}").contains("Maja"));
+        let unnamed = parse_incoming_offer(
+            "call-8",
+            &json!({ "callNotification": { "from": { "displayName": "" } } }),
+        )
+        .unwrap();
+        assert!(unnamed.caller_name.is_none());
     }
 }

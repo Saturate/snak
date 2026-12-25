@@ -49,9 +49,9 @@ const REGISTRATIONS: [(&str, &str, &str); 2] = [
     ("TeamsCDLWebWorker", "TeamsCDLWebWorker_1.9", ""),
     ("SkypeSpacesWeb", "SkypeSpacesWeb_2.3", "SkypeSpacesWeb"),
 ];
-// Calls (#56). Opt-in only: Snak cannot answer a call yet, and registering
-// routes call invites to an endpoint that never responds. The values are
-// the ones ost registers.
+// Calls (#56). Registered in builds that can answer calls, and otherwise
+// only with SNAK_CALL_PUSH, since registering routes call invites to this
+// endpoint. The values are the ones ost registers.
 const CALL_REGISTRATION: (&str, &str, &str) = (
     "NextGenCalling",
     "DesktopNgc_2.5:SkypeNgc",
@@ -120,7 +120,8 @@ pub enum PushEvent {
     ConversationUpdated { conversation_id: String },
     /// Presence for users subscribed through [`TeamsClient::subscribe_presence`].
     Presence(Vec<Presence>),
-    /// Someone is calling. Only with `SNAK_CALL_PUSH` set.
+    /// Someone is calling. Only in a build with `calls`, or with
+    /// `SNAK_CALL_PUSH` set.
     IncomingCall(IncomingCall),
     /// Trouter dropped pushes for this endpoint (`trouter.message_loss`);
     /// anything that happened in the gap was missed.
@@ -524,7 +525,7 @@ impl Link {
 
     /// Tells the registrar which Trouter path should receive pushes for each app.
     async fn register(&self, skype: &str, surl: &str) -> Result<()> {
-        let calls = std::env::var_os(SNAK_CALL_PUSH).is_some();
+        let calls = cfg!(feature = "calls") || std::env::var_os(SNAK_CALL_PUSH).is_some();
         let registrations = REGISTRATIONS
             .iter()
             .chain(calls.then_some(&CALL_REGISTRATION));
@@ -1619,6 +1620,35 @@ mod tests {
             handled.events.as_slice(),
             [PushEvent::CallSignal(crate::calls::CallSignal::Ended(_))]
         ));
+    }
+
+    #[cfg(feature = "calls")]
+    #[test]
+    fn an_incoming_call_push_also_says_how_to_answer_it() {
+        let payload = json!({
+            "callNotification": {
+                "from": { "id": "8:orgid:caller", "displayName": "Caller" },
+                "links": {
+                    "attach": "https://api.flightproxy.teams.microsoft.com/cc/v1/forked/1/attach",
+                    "reject": "https://api.flightproxy.teams.microsoft.com/cc/v1/forked/1/reject"
+                },
+                "mediaContent": null
+            },
+            "conversationInvitation": {
+                "conversationController": "https://api.flightproxy.teams.microsoft.com/conv/abc",
+                "isMultiParty": false
+            },
+        });
+        let body = call_push(107, json!({ "callId": "call-1" }), &payload);
+        let Some(PushEvent::IncomingOffer(offer)) = incoming_offer(&body) else {
+            panic!("no offer");
+        };
+        assert_eq!(offer.call_id, "call-1");
+        assert!(offer.links.attach.is_some());
+        assert!(offer.links.reject.is_some());
+        assert!(offer.conversation_controller.is_some());
+        assert!(!offer.group);
+        assert!(incoming_offer(&call_push(116, json!({}), &payload)).is_none());
     }
 
     #[test]

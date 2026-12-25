@@ -866,7 +866,7 @@ impl Snak {
             caller,
             group,
         };
-        let in_app = self.answers_in_app();
+        let in_app = self.answers_here(group);
         cx.show_system_notification(SystemNotification {
             tag: ringing.tag(),
             title: ringing.title().into(),
@@ -919,12 +919,24 @@ impl Snak {
         self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.answers_in_app())
     }
 
+    /// Whether this ringing call is answered in Snak. Group calls still go
+    /// to Teams, since Snak answers one-on-one calls only.
+    fn answers_here(&self, group: bool) -> bool {
+        self.answers_in_app() && !group
+    }
+
+    fn ringing_answers_here(&self) -> bool {
+        self.ringing
+            .as_ref()
+            .is_some_and(|ringing| self.answers_here(ringing.group))
+    }
+
     pub(crate) fn offers_sound_test(&self) -> bool {
         self.calls_in_app() && self.backend.as_ref().is_some_and(|b| b.offers_sound_test())
     }
 
     fn answer_call(&mut self, cx: &mut Context<Self>) {
-        if self.answers_in_app() {
+        if self.ringing_answers_here() {
             self.answer_in_app(cx);
             return;
         }
@@ -970,7 +982,7 @@ impl Snak {
     }
 
     fn decline_call(&mut self, cx: &mut Context<Self>) {
-        if self.answers_in_app()
+        if self.ringing_answers_here()
             && let (Some(backend), Some(ringing)) = (self.backend.clone(), self.ringing.as_ref())
         {
             let call = ringing.call.clone();
@@ -1358,7 +1370,7 @@ impl Snak {
 
     fn render_ringing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ringing = self.ringing.as_ref()?;
-        let in_app = self.answers_in_app();
+        let in_app = self.answers_here(ringing.group);
         let theme = cx.theme();
         Some(
             h_flex()
@@ -7371,6 +7383,24 @@ mod ui_tests {
         assert!(wait_for(cx, window, |snak| call(snak).is_some_and(
             |(id, with, connected, _)| id.is_some() && with == "Sound test" && connected
         )));
+    }
+
+    #[cfg(feature = "calls")]
+    #[gpui_kit::test]
+    fn a_group_call_is_handed_to_teams_even_where_snak_answers(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        window
+            .update(cx, |snak, _, cx| {
+                assert!(snak.answers_in_app());
+                snak.ring(super::CallId("group".into()), "Team".into(), true, cx);
+                assert!(!snak.ringing_answers_here());
+                snak.answer_call(cx);
+                assert!(snak.active_call.is_none());
+                assert!(snak.ringing.is_none());
+                snak.ring(super::CallId("one".into()), "Maja Holm".into(), false, cx);
+                assert!(snak.ringing_answers_here());
+            })
+            .expect("window open");
     }
 
     #[cfg(feature = "calls")]

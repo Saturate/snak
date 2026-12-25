@@ -1081,6 +1081,10 @@ async fn a_stalled_mute_report_holds_up_the_acceptance_only_briefly() {
     teams.wait_for("/cc/v1/incoming/in-11/accept").await;
     let took = started.elapsed();
     assert!(
+        took >= super::MUTE_REPORT_TIMEOUT,
+        "the mute report never stalled, so the timeout went untested"
+    );
+    assert!(
         took < Duration::from_secs(8),
         "the acceptance waited {took:?} on the mute report"
     );

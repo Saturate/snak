@@ -127,7 +127,7 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    /// Reads the first `*.har` in `dir` and `dir/pushes/*.json`. Errors
+    /// Reads the one `*.har` in `dir` and `dir/pushes/*.json`. Errors
     /// name what is missing, never a value.
     pub(crate) fn load(dir: &Path) -> Result<Self, String> {
         let hars: Vec<PathBuf> = std::fs::read_dir(dir)

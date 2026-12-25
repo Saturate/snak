@@ -2829,12 +2829,12 @@ fn prepare_stream(
     }
 }
 
-/// How long one answer to the far end's media may take; later answers
-/// wait behind it.
 /// How long the mute report may hold up accepting, while the caller hears
 /// ringing.
 const MUTE_REPORT_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// How long one answer to the far end's media may take; later answers
+/// wait behind it.
 const ANSWER_POST_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(300)
 } else {

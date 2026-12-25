@@ -1255,7 +1255,8 @@ async fn dtls_loop(
         let deadline = running
             .as_ref()
             .and_then(|r| {
-                let give_up = (!r.keyed).then_some(r.give_up_at);
+                let give_up =
+                    (!r.keyed && (r.association.is_some() || r.pending)).then_some(r.give_up_at);
                 r.wake_at.into_iter().chain(give_up).min()
             })
             .map_or(idle, time::Instant::from_std);

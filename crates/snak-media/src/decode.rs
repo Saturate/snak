@@ -8,8 +8,8 @@ use std::thread;
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 
-use crate::media::VideoSink;
-use crate::video::AccessUnit;
+use crate::VideoSink;
+use snak_rtp::video::AccessUnit;
 
 const QUEUED_UNITS: usize = 4;
 /// 1080p. The far end picks the size, so anything larger is dropped.
@@ -130,7 +130,7 @@ mod tests {
     use openh264::formats::YUVBuffer;
 
     use super::*;
-    use crate::video::split_annex_b;
+    use snak_rtp::video::split_annex_b;
 
     #[test]
     fn pictures_the_converter_cannot_handle_safely_are_dropped() {

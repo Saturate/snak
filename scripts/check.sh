@@ -43,10 +43,10 @@ layering() {
   while read -r crate dep; do
     case "$crate:$dep" in
       snak-teams:snak-chat | snak-demo:snak-chat | snak-mcp:snak-chat | snak-mcp:snak-teams) ;;
-      # Calls, per docs/decisions/0001-calls.md: only snak-teams drives the media
-      # crate, and only the media crate touches device bindings.
-      snak-teams:snak-calls | snak-calls:snak-devices) ;;
-      snak-app:snak-calls | snak-app:snak-devices) echo "$crate must not depend on $dep"; bad=1 ;;
+      # Calls, per docs/decisions/0001-calls.md: only snak-teams drives the call
+      # crates, which stack rtp and ice under media under calls.
+      snak-teams:snak-calls | snak-calls:snak-rtp | snak-calls:snak-ice | snak-calls:snak-media | snak-media:snak-rtp) ;;
+      snak-app:snak-calls | snak-app:snak-rtp | snak-app:snak-ice | snak-app:snak-media) echo "$crate must not depend on $dep"; bad=1 ;;
       snak-app:*) ;;
       *) echo "$crate must not depend on $dep"; bad=1 ;;
     esac
@@ -80,7 +80,7 @@ step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step calls cargo clippy -p snak-app --all-targets --features calls -- -D warnings
 $run_tests && step test cargo test --workspace
-$run_tests && step calls-test cargo test -p snak-calls --all-features
+$run_tests && step calls-test cargo test -p snak-calls -p snak-media --all-features
 step layering layering
 step changeset changeset
 if command -v changesetter >/dev/null; then

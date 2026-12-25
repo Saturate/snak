@@ -1,0 +1,24 @@
+[package]
+name = "snak-media"
+description = "Audio and video for calls: the source and sink traits, microphone and speakers through cpal, resampling and H.264."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+keywords = ["rtc", "voip", "calls"]
+categories = ["network-programming", "multimedia"]
+
+[dependencies]
+anyhow = "1"
+cpal = { version = "0.18.2", optional = true }
+openh264 = { version = "0.9.10", optional = true }
+snak-rtp = { path = "../snak-rtp" }
+tokio = { version = "1", features = ["sync"] }
+
+[lints]
+workspace = true
+
+[features]
+devices = ["dep:cpal"]
+h264 = ["dep:openh264"]

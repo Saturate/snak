@@ -8,6 +8,7 @@
 //! responses must carry the peer's password, requests ours.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +27,8 @@ const HOST_TYPE_PREFERENCE: u32 = 126;
 const SRFLX_TYPE_PREFERENCE: u32 = 100;
 const RELAY_TYPE_PREFERENCE: u32 = 0;
 const ROUTE_PROBE_ADDR: &str = "8.8.8.8:80";
+/// ERROR-CODE for two agents in the same role (RFC 8445 7.3.1.1).
+const ROLE_CONFLICT: u16 = 487;
 
 /// ICE candidate type.
 #[derive(Debug, Clone, PartialEq)]
@@ -264,6 +267,16 @@ pub fn build_binding_response(
     }
 }
 
+/// A 487 Role Conflict answer to a peer's check, signed with our password.
+pub fn build_role_conflict_response(transaction_id: &TransactionId, key: &[u8]) -> Result<Vec<u8>> {
+    MessageBuilder::new(msg::BINDING_ERROR_RESPONSE, transaction_id)
+        .attr(
+            attr::ERROR_CODE,
+            &stun::encode_error_code(ROLE_CONFLICT, "Role Conflict"),
+        )?
+        .with_integrity_and_fingerprint(key)
+}
+
 /// Whether a datagram is any STUN message.
 pub fn is_stun_message(data: &[u8]) -> bool {
     Message::parse(data).is_some()
@@ -400,18 +413,28 @@ pub struct IceCheckResult {
     pub mapped_addr: SocketAddr,
 }
 
-/// Runs our checks and answers the peer's, on one socket.
+/// What came back for one of our checks.
+#[derive(Debug, PartialEq, Eq)]
+enum CheckReply {
+    Success(SocketAddr),
+    /// The peer is in our role too and won the tie-break.
+    RoleConflict,
+}
+
+/// Runs our checks and answers the peer's, on one socket. The role starts
+/// as given and switches when the peer turns out to hold it too
+/// (RFC 8445 7.2.5.1 and 7.3.1.1).
 pub struct IceAgent {
     local_creds: IceCredentials,
     remote_creds: IceCredentials,
-    controlling: bool,
+    controlling: AtomicBool,
     tie_breaker: u64,
 }
 
 impl std::fmt::Debug for IceAgent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IceAgent")
-            .field("controlling", &self.controlling)
+            .field("controlling", &self.is_controlling())
             .finish_non_exhaustive()
     }
 }
@@ -425,9 +448,18 @@ impl IceAgent {
         Ok(Self {
             local_creds,
             remote_creds,
-            controlling,
+            controlling: AtomicBool::new(controlling),
             tie_breaker: stun::random_u64()?,
         })
+    }
+
+    /// Whether we nominate pairs; this changes after a role conflict.
+    pub fn is_controlling(&self) -> bool {
+        self.controlling.load(Ordering::Relaxed)
+    }
+
+    fn set_controlling(&self, controlling: bool) {
+        self.controlling.store(controlling, Ordering::Relaxed);
     }
 
     /// Check remote UDP candidates in priority order and return the first
@@ -470,7 +502,7 @@ impl IceAgent {
                 &username,
                 self.remote_creds.pwd.as_bytes(),
                 local_priority,
-                self.controlling,
+                self.is_controlling(),
                 self.tie_breaker,
             )?;
             socket
@@ -488,26 +520,63 @@ impl IceAgent {
                 if from != candidate {
                     continue;
                 }
-                if let Some(mapped) = self.check_response(data, &txn) {
-                    return Ok(Some(IceCheckResult {
-                        remote_addr: candidate,
-                        mapped_addr: mapped,
-                    }));
+                match self.check_response(data, &txn) {
+                    Some(CheckReply::Success(mapped)) => {
+                        return Ok(Some(IceCheckResult {
+                            remote_addr: candidate,
+                            mapped_addr: mapped,
+                        }));
+                    }
+                    Some(CheckReply::RoleConflict) => {
+                        self.set_controlling(!self.is_controlling());
+                        break;
+                    }
+                    None => {}
                 }
             }
         }
         Ok(None)
     }
 
-    fn check_response(&self, data: &[u8], txn: &TransactionId) -> Option<SocketAddr> {
+    fn check_response(&self, data: &[u8], txn: &TransactionId) -> Option<CheckReply> {
         let m = Message::parse(data)?;
-        if m.msg_type() != msg::BINDING_RESPONSE || m.transaction_id() != txn {
+        if m.transaction_id() != txn || !m.verify_integrity(self.remote_creds.pwd.as_bytes()) {
             return None;
         }
-        if !m.verify_integrity(self.remote_creds.pwd.as_bytes()) {
-            return None;
+        match m.msg_type() {
+            msg::BINDING_RESPONSE => mapped_address(&m).map(CheckReply::Success),
+            msg::BINDING_ERROR_RESPONSE => m
+                .attr(attr::ERROR_CODE)
+                .and_then(stun::decode_error_code)
+                .filter(|(code, _)| *code == ROLE_CONFLICT)
+                .map(|_| CheckReply::RoleConflict),
+            _ => None,
         }
-        mapped_address(&m)
+    }
+
+    /// Settles a check whose role attribute clashes with ours: true when we
+    /// keep our role and the peer gets a 487 (RFC 8445 7.3.1.1).
+    fn we_win_role_conflict(&self, m: &Message<'_>) -> bool {
+        let tie_breaker = |kind| {
+            m.attr(kind)
+                .and_then(|v| <[u8; 8]>::try_from(v).ok())
+                .map(u64::from_be_bytes)
+        };
+        let controlling = self.is_controlling();
+        let clash = if controlling {
+            tie_breaker(attr::ICE_CONTROLLING)
+        } else {
+            tie_breaker(attr::ICE_CONTROLLED)
+        };
+        let Some(theirs) = clash else {
+            return false;
+        };
+        let ours_higher = self.tie_breaker >= theirs;
+        if controlling == ours_higher {
+            return true;
+        }
+        self.set_controlling(!controlling);
+        false
     }
 
     /// The response to send back if `data` is a peer's check addressed to
@@ -525,6 +594,13 @@ impl IceAgent {
         });
         if !addressed_to_us || !m.verify_integrity(self.local_creds.pwd.as_bytes()) {
             return Ok(None);
+        }
+        if self.we_win_role_conflict(&m) {
+            return build_role_conflict_response(
+                m.transaction_id(),
+                self.local_creds.pwd.as_bytes(),
+            )
+            .map(Some);
         }
         build_binding_response(
             m.transaction_id(),
@@ -758,7 +834,10 @@ mod tests {
         let good = build_binding_response(&txn, addr, Some(b"peer-pwd")).unwrap();
         let forged = build_binding_response(&txn, addr, Some(b"guess")).unwrap();
         let unsigned = build_binding_response(&txn, addr, None).unwrap();
-        assert_eq!(agent.check_response(&good, &txn), Some(addr));
+        assert_eq!(
+            agent.check_response(&good, &txn),
+            Some(CheckReply::Success(addr))
+        );
         assert_eq!(agent.check_response(&good, &[8; 12]), None);
         assert_eq!(agent.check_response(&forged, &txn), None);
         assert_eq!(agent.check_response(&unsigned, &txn), None);
@@ -821,5 +900,108 @@ mod tests {
             result = a.check_connectivity(&a_sock, &to_b) => assert!(result.is_err()),
             _ = responder => unreachable!(),
         }
+    }
+
+    fn agent(controlling: bool, tie_breaker: u64) -> IceAgent {
+        IceAgent {
+            local_creds: creds("me", "my-pwd"),
+            remote_creds: creds("peer", "peer-pwd"),
+            controlling: AtomicBool::new(controlling),
+            tie_breaker,
+        }
+    }
+
+    fn is_role_conflict(response: &[u8]) -> bool {
+        Message::parse(response).is_some_and(|m| {
+            m.msg_type() == msg::BINDING_ERROR_RESPONSE
+                && m.attr(attr::ERROR_CODE)
+                    .and_then(stun::decode_error_code)
+                    .is_some_and(|(code, _)| code == ROLE_CONFLICT)
+        })
+    }
+
+    #[test]
+    fn a_signed_487_reply_is_a_role_conflict() {
+        let agent = agent(true, 5);
+        let txn = [7u8; 12];
+        let conflict = build_role_conflict_response(&txn, b"peer-pwd").unwrap();
+        assert_eq!(
+            agent.check_response(&conflict, &txn),
+            Some(CheckReply::RoleConflict)
+        );
+        let forged = build_role_conflict_response(&txn, b"guess").unwrap();
+        assert_eq!(agent.check_response(&forged, &txn), None);
+    }
+
+    #[test]
+    fn a_clashing_check_is_settled_by_the_tie_breaker() {
+        let from: SocketAddr = "10.0.0.9:4000".parse().unwrap();
+        let check = |controlling: bool, tie_breaker: u64| {
+            build_ice_binding_request(&[1; 12], "me:peer", b"my-pwd", 1, controlling, tie_breaker)
+                .unwrap()
+        };
+
+        let keeps = agent(true, 10);
+        assert!(is_role_conflict(
+            &keeps.answer(&check(true, 5), from).unwrap().unwrap()
+        ));
+        assert!(keeps.is_controlling());
+
+        let yields = agent(true, 5);
+        let response = yields.answer(&check(true, 10), from).unwrap().unwrap();
+        assert_eq!(parse_binding_response(&response), Some(from));
+        assert!(!yields.is_controlling());
+
+        let takes_over = agent(false, 10);
+        let response = takes_over.answer(&check(false, 5), from).unwrap().unwrap();
+        assert_eq!(parse_binding_response(&response), Some(from));
+        assert!(takes_over.is_controlling());
+
+        let stays = agent(false, 5);
+        assert!(is_role_conflict(
+            &stays.answer(&check(false, 10), from).unwrap().unwrap()
+        ));
+        assert!(!stays.is_controlling());
+
+        let no_clash = agent(false, 5);
+        let response = no_clash.answer(&check(true, 10), from).unwrap().unwrap();
+        assert_eq!(parse_binding_response(&response), Some(from));
+        assert!(!no_clash.is_controlling());
+    }
+
+    #[tokio::test]
+    async fn a_check_answered_with_487_switches_role_and_retries() {
+        let a_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = b_sock.local_addr().unwrap();
+        let a = IceAgent {
+            local_creds: creds("aaaa", "a-password"),
+            remote_creds: creds("bbbb", "b-password"),
+            controlling: AtomicBool::new(true),
+            tie_breaker: 1,
+        };
+        let b = IceAgent {
+            local_creds: creds("bbbb", "b-password"),
+            remote_creds: creds("aaaa", "a-password"),
+            controlling: AtomicBool::new(true),
+            tie_breaker: 2,
+        };
+        let responder = async {
+            let mut buf = [0u8; RECV_BUFFER_LEN];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while let Some((len, from)) = recv_until(&b_sock, &mut buf, deadline).await {
+                if let Ok(Some(response)) = b.answer(&buf[..len], from) {
+                    let _ = b_sock.send_to(&response, from).await;
+                }
+            }
+        };
+        let to_b = [host(b_addr, 1)];
+        let checked = tokio::select! {
+            result = a.check_connectivity(&a_sock, &to_b) => result,
+            () = responder => panic!("responder stopped first"),
+        };
+        assert_eq!(checked.unwrap().remote_addr, b_addr);
+        assert!(!a.is_controlling());
+        assert!(b.is_controlling());
     }
 }

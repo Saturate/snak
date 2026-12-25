@@ -37,6 +37,7 @@ const SUCCESS_RESPONSE_CLASS: u16 = 0x0100;
 pub mod msg {
     pub const BINDING_REQUEST: u16 = 0x0001;
     pub const BINDING_RESPONSE: u16 = 0x0101;
+    pub const BINDING_ERROR_RESPONSE: u16 = 0x0111;
     pub const ALLOCATE_REQUEST: u16 = 0x0003;
     pub const ALLOCATE_RESPONSE: u16 = 0x0103;
     pub const REFRESH_REQUEST: u16 = 0x0004;
@@ -385,6 +386,18 @@ pub fn decode_address(value: &[u8]) -> Option<SocketAddr> {
         _ => return None,
     };
     Some(SocketAddr::new(ip, port))
+}
+
+/// Encode an ERROR-CODE value (RFC 8489 14.8).
+pub fn encode_error_code(code: u16, reason: &str) -> Vec<u8> {
+    let mut value = vec![
+        0,
+        0,
+        (code / 100) as u8 & ERROR_CLASS_MASK,
+        (code % 100) as u8,
+    ];
+    value.extend_from_slice(reason.as_bytes());
+    value
 }
 
 /// Decode an ERROR-CODE value into its number and reason phrase.

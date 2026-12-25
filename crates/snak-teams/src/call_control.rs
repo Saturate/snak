@@ -81,14 +81,24 @@ pub(crate) enum Step {
     End,
 }
 
+/// Who started a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    /// Placed from Snak: the far end's media comes with its acceptance.
+    Placed,
+    /// Answered in Snak: the caller's media comes as a negotiation.
+    Answered,
+}
+
 /// The call state machine, without the sockets: what to do with `signal`
-/// when the active call is at `stage` (`None` when there is none).
-pub(crate) fn step(stage: Option<Stage>, signal: &CallSignal) -> Step {
-    match (stage, signal) {
+/// when the active call is at `stage` (`None` when there is none). Only an
+/// answered call waits for the far end's media in a negotiation; a placed
+/// one still waits for the acceptance, which confirms the call.
+pub(crate) fn step(call: Option<(Stage, Direction)>, signal: &CallSignal) -> Step {
+    match (call, signal) {
         (None, _) => Step::Ignore,
-        (Some(Stage::Ringing), CallSignal::Accepted(_) | CallSignal::Negotiation(_)) => {
-            Step::Connect
-        }
+        (Some((Stage::Ringing, _)), CallSignal::Accepted(_)) => Step::Connect,
+        (Some((Stage::Ringing, Direction::Answered)), CallSignal::Negotiation(_)) => Step::Connect,
         (Some(_), CallSignal::Accepted(_)) => Step::Ignore,
         (Some(_), CallSignal::Negotiation(_)) => Step::Renegotiate,
         (Some(_), CallSignal::Rejected(_) | CallSignal::Ended(_)) => Step::End,
@@ -109,9 +119,12 @@ struct Active {
     /// The crypto line `local_key` came from, repeated in every answer.
     audio_crypto: String,
     audio_candidates: Vec<IceCandidate>,
-    /// We sent the first offer, so we nominate the ICE pair.
-    controlling: bool,
+    direction: Direction,
     end: Option<Url>,
+    /// Where to turn the leg down when there is no `end` link to hang up.
+    reject: Option<Url>,
+    /// What the far end's media looked like when the session started.
+    remote: Option<RemoteSummary>,
     media: Option<MediaSession>,
     muted: bool,
     /// Opened on the first unmute once the call is answered, then kept.
@@ -292,6 +305,9 @@ impl Active {
 #[derive(Default)]
 pub(crate) struct Offers {
     entries: VecDeque<RingingCall>,
+    /// Calls that stopped ringing, so an answer already under way can
+    /// tell the caller hung up meanwhile.
+    stopped: VecDeque<(String, Instant)>,
 }
 
 struct RingingCall {
@@ -336,6 +352,16 @@ impl Offers {
         unannounced
     }
 
+    /// The offer, left in place until the answer is settled.
+    pub(crate) fn peek(&mut self, call_id: &str, now: Instant) -> Option<IncomingOffer> {
+        self.expire(now);
+        self.entries
+            .iter()
+            .find(|e| e.call_id == call_id)?
+            .offer
+            .clone()
+    }
+
     pub(crate) fn take(&mut self, call_id: &str, now: Instant) -> Option<IncomingOffer> {
         self.expire(now);
         let index = self.entries.iter().position(|e| e.call_id == call_id)?;
@@ -346,10 +372,33 @@ impl Offers {
         self.entries.retain(|e| e.call_id != call_id);
     }
 
+    /// The call stopped ringing: answered elsewhere or ended.
+    pub(crate) fn stop(&mut self, call_id: &str, now: Instant) {
+        self.forget(call_id);
+        self.expire(now);
+        if self.stopped.len() >= OFFERS_KEPT {
+            self.stopped.pop_front();
+        }
+        self.stopped.push_back((call_id.to_string(), now));
+    }
+
+    pub(crate) fn was_stopped(&mut self, call_id: &str, now: Instant) -> bool {
+        self.expire(now);
+        self.stopped.iter().any(|(id, _)| id == call_id)
+    }
+
     fn expire(&mut self, now: Instant) {
         self.entries
             .retain(|e| now.saturating_duration_since(e.since) < RING_TIMEOUT);
+        self.stopped
+            .retain(|(_, at)| now.saturating_duration_since(*at) < RING_TIMEOUT);
     }
+}
+
+/// The links that tell Teams a call is over.
+struct Farewell {
+    end: Option<Url>,
+    reject: Option<Url>,
 }
 
 /// An offer Teams sent before we accepted, answered with an SDP answer.
@@ -359,6 +408,7 @@ struct InlineOffer {
     acceptance: Option<Url>,
     video: bool,
     end: Option<Url>,
+    reject: Option<Url>,
 }
 
 /// How a ringing call gets answered.
@@ -454,7 +504,7 @@ impl Gathered {
         with: String,
         tone: bool,
         stage: Stage,
-        controlling: bool,
+        direction: Direction,
         crypto: CryptoLines,
     ) -> Result<Active, ChatError> {
         let local_key = srtp::parse_crypto_line(&crypto.audio)
@@ -496,8 +546,10 @@ impl Gathered {
             audio_port: self.port,
             audio_crypto: crypto.audio,
             audio_candidates: self.candidates,
-            controlling,
+            direction,
             end: None,
+            reject: None,
+            remote: None,
             media: None,
             muted: false,
             microphone: MicSlot::default(),
@@ -678,7 +730,14 @@ impl CallControl {
         let gathered = gather(&calls, offer_video() && !tone).await?;
         let (offer_sdp, crypto) = gathered.offer();
         let id = CallId(random_uuid());
-        let active = gathered.into_active(id.clone(), with, tone, Stage::Ringing, true, crypto)?;
+        let active = gathered.into_active(
+            id.clone(),
+            with,
+            tone,
+            Stage::Ringing,
+            Direction::Placed,
+            crypto,
+        )?;
         self.install(active)?;
         let caller = calls.caller();
         tracing::debug!(
@@ -691,11 +750,11 @@ impl CallControl {
             .await
         {
             tracing::warn!(error = %kind(&e), "call: placing failed");
-            lock(&self.active).take();
+            self.discard(&id);
             return Err(e.into());
         }
         tracing::debug!("call: placed; waiting for the far end");
-        self.end_if_unanswered(id.clone());
+        self.end_if_unanswered(client, id.clone());
         Ok(id)
     }
 
@@ -727,12 +786,13 @@ impl CallControl {
     pub(crate) fn keep_offer(&self, offer: IncomingOffer) -> Option<Event> {
         let call = CallId(offer.call_id.clone());
         let group = offer.group;
+        let caller = offer.caller_name.clone().unwrap_or_default();
         tracing::debug!(?offer, "call: ringing call kept");
         lock(&self.offers)
             .keep(offer, Instant::now())
-            .then(|| Event::IncomingCall {
+            .then_some(Event::IncomingCall {
                 call,
-                caller: String::new(),
+                caller,
                 group,
             })
     }
@@ -740,7 +800,7 @@ impl CallControl {
     /// A call stopped ringing here. If it ended while Snak was answering
     /// it, that call is over too.
     pub(crate) async fn on_call_stopped(&self, call_id: &str, reason: CallStopReason) {
-        lock(&self.offers).forget(call_id);
+        lock(&self.offers).stop(call_id, Instant::now());
         let ours = lock(&self.active)
             .as_ref()
             .is_some_and(|a| a.id.0 == call_id);
@@ -750,8 +810,13 @@ impl CallControl {
         }
     }
 
+    fn stopped_meanwhile(&self, id: &CallId) -> bool {
+        lock(&self.offers).was_stopped(&id.0, Instant::now())
+    }
+
     /// Answers a ringing call; [`Event::CallConnected`] follows once media
-    /// flows.
+    /// flows. When answering fails, the call is turned down so the caller
+    /// isn't left waiting on a leg nobody drives.
     pub(crate) async fn answer(
         self: &Arc<Self>,
         client: &Arc<TeamsClient>,
@@ -764,7 +829,7 @@ impl CallControl {
             return Err(other("a call is already running"));
         }
         let offer = lock(&self.offers)
-            .take(&call.0, Instant::now())
+            .peek(&call.0, Instant::now())
             .ok_or_else(|| other("this call stopped ringing"))?;
         if offer.group {
             return Err(other(
@@ -772,6 +837,34 @@ impl CallControl {
             ));
         }
         let calls = self.teams_calls(client)?;
+        let mut reject = offer.links.reject.clone();
+        let result = self
+            .answer_offer(client, &session, call, &calls, &offer, &mut reject)
+            .await;
+        lock(&self.offers).forget(&call.0);
+        if result.is_err() && !self.stopped_meanwhile(call) {
+            match reject {
+                Some(reject) => match calls.reject(&reject).await {
+                    Ok(()) => tracing::debug!("call: turned down after answering failed"),
+                    Err(e) => {
+                        tracing::warn!(error = %kind(&e), "call: turning down failed too");
+                    }
+                },
+                None => tracing::debug!("call: no reject link; the caller waits it out"),
+            }
+        }
+        result
+    }
+
+    async fn answer_offer(
+        self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
+        session: &PushSession,
+        call: &CallId,
+        calls: &TeamsCalls,
+        offer: &IncomingOffer,
+        reject: &mut Option<Url>,
+    ) -> Result<(), ChatError> {
         let route = match offer.sdp_offer.clone() {
             Some(sdp) => Route::Inline(InlineOffer {
                 sdp,
@@ -779,15 +872,19 @@ impl CallControl {
                 acceptance: offer.links.acceptance.clone(),
                 video: offer.video,
                 end: offer.links.end.clone(),
+                reject: offer.links.reject.clone(),
             }),
             None => {
                 let attached = calls
-                    .attach(&calls.caller(), &session, &offer)
+                    .attach(&calls.caller(), session, offer)
                     .await
                     .map_err(|e| {
                         tracing::warn!(error = %kind(&e), "call: attaching failed");
                         ChatError::from(e)
                     })?;
+                if attached.reject.is_some() {
+                    reject.clone_from(&attached.reject);
+                }
                 match attached.sdp_offer.clone() {
                     Some(sdp) => Route::Inline(InlineOffer {
                         sdp,
@@ -795,18 +892,28 @@ impl CallControl {
                         acceptance: attached.acceptance.clone(),
                         video: attached.video || offer.video,
                         end: None,
+                        reject: reject.clone(),
                     }),
                     None => Route::Attached(attached),
                 }
             }
         };
         match route {
-            Route::Inline(inline) => self.answer_inline(client, call, &calls, inline).await,
+            Route::Inline(inline) => self.answer_inline(client, call, calls, inline).await,
             Route::Attached(attached) => {
-                self.accept_attached(&session, call, &calls, &attached, offer.video)
+                self.accept_attached(client, session, call, calls, &attached, offer.video)
                     .await
             }
         }
+    }
+
+    /// Fails when the caller hung up after the call was installed.
+    fn check_still_ringing(&self, id: &CallId) -> Result<(), ChatError> {
+        if self.stopped_meanwhile(id) {
+            self.discard(id);
+            return Err(other("the caller hung up"));
+        }
+        Ok(())
     }
 
     async fn answer_inline(
@@ -828,15 +935,17 @@ impl CallControl {
             String::new(),
             false,
             Stage::Connecting,
-            false,
+            Direction::Answered,
             crypto,
         )?;
         active.end = offer.end.clone();
-        let video = active.video.is_some();
+        active.reject = offer.reject.clone();
         let answer = active
             .answer_to(&offer.sdp)
             .map_err(|e| other(format!("cannot answer this call: {e}")))?;
+        let video = sdp::accepts_video(&answer);
         self.install(active)?;
+        self.check_still_ringing(id)?;
         tracing::debug!(video, "call: answering an inline offer");
         if let Err(e) = calls
             .answer(
@@ -851,16 +960,19 @@ impl CallControl {
             self.discard(id);
             return Err(e.into());
         }
+        self.check_still_ringing(id)?;
         let control = self.clone();
         let client = client.clone();
+        let id = id.clone();
         tokio::spawn(async move {
-            control.connect_or_hang_up(&client, offer.sdp).await;
+            control.connect_or_hang_up(&client, &id, offer.sdp).await;
         });
         Ok(())
     }
 
     async fn accept_attached(
         self: &Arc<Self>,
+        client: &Arc<TeamsClient>,
         session: &PushSession,
         id: &CallId,
         calls: &TeamsCalls,
@@ -869,16 +981,18 @@ impl CallControl {
     ) -> Result<(), ChatError> {
         let gathered = gather(calls, offer_video() && (attached.video || video_offered)).await?;
         let (offer_sdp, crypto) = gathered.offer();
-        let active = gathered.into_active(
+        let mut active = gathered.into_active(
             id.clone(),
             String::new(),
             false,
             Stage::Ringing,
-            true,
+            Direction::Answered,
             crypto,
         )?;
+        active.reject = attached.reject.clone();
         let video = active.video.is_some();
         self.install(active)?;
+        self.check_still_ringing(id)?;
         tracing::debug!(video, "call: accepting with our offer");
         match calls
             .accept_with_offer(&calls.caller(), session, attached, &offer_sdp, video)
@@ -895,7 +1009,11 @@ impl CallControl {
                 return Err(e.into());
             }
         }
-        self.end_if_unanswered(id.clone());
+        if self.stopped_meanwhile(id) {
+            self.hang_up(client, id).await.ok();
+            return Err(other("the caller hung up"));
+        }
+        self.end_if_unanswered(client, id.clone());
         Ok(())
     }
 
@@ -921,16 +1039,19 @@ impl CallControl {
         Ok(())
     }
 
-    fn end_if_unanswered(self: &Arc<Self>, id: CallId) {
+    /// Hangs up, telling Teams, when the far end never picks up or never
+    /// sends its media.
+    fn end_if_unanswered(self: &Arc<Self>, client: &Arc<TeamsClient>, id: CallId) {
         let control = self.clone();
+        let client = client.clone();
         tokio::spawn(async move {
             tokio::time::sleep(ANSWER_TIMEOUT).await;
             let still_ringing = lock(&control.active)
                 .as_ref()
                 .is_some_and(|a| a.id == id && a.stage == Stage::Ringing);
             if still_ringing {
-                tracing::warn!("call: no acceptance arrived; giving up");
-                control.finish(&id).await;
+                tracing::warn!("call: the far end never connected; giving up");
+                control.hang_up(&client, &id).await.ok();
             }
         });
     }
@@ -942,16 +1063,24 @@ impl CallControl {
         session: Option<PushSession>,
         signal: CallSignal,
     ) {
-        let (stage, next) = {
+        let (stage, next, id) = {
             let mut active = lock(&self.active);
-            let stage = active.as_ref().map(|a| a.stage);
-            let next = step(stage, &signal);
+            let call = active.as_ref().map(|a| (a.stage, a.direction));
+            let next = step(call, &signal);
             if next == Step::Connect
                 && let Some(active) = active.as_mut()
             {
                 active.stage = Stage::Connecting;
             }
-            (stage, next)
+            (
+                call.map(|(stage, _)| stage),
+                next,
+                active.as_ref().map(|a| a.id.clone()),
+            )
+        };
+        let Some(id) = id else {
+            tracing::debug!("call: signal without a call");
+            return;
         };
         match (next, signal) {
             (_, CallSignal::Other(keys)) => {
@@ -960,40 +1089,42 @@ impl CallControl {
             (Step::Ignore, _) => tracing::debug!(?stage, "call: signal ignored"),
             (Step::Connect, CallSignal::Accepted(acceptance)) => {
                 tracing::debug!("call: accepted");
-                if let Some(active) = lock(&self.active).as_mut() {
+                if let Some(active) = lock(&self.active).as_mut().filter(|a| a.id == id) {
                     active.end = acceptance.end_url();
                 }
                 if let Some(session) = &session
                     && let Err(e) = self.confirm(client, session, &acceptance).await
                 {
                     tracing::warn!(error = %e, "call: connecting failed");
-                    self.hang_up_active(client).await;
+                    self.hang_up(client, &id).await.ok();
                     return;
                 }
                 let Some(answer) = acceptance.sdp_answer.clone() else {
                     tracing::warn!("call: connecting failed: acceptance carried no SDP answer");
-                    self.hang_up_active(client).await;
+                    self.hang_up(client, &id).await.ok();
                     return;
                 };
-                self.connect_or_hang_up(client, answer).await;
+                self.connect_or_hang_up(client, &id, answer).await;
             }
             (step @ (Step::Connect | Step::Renegotiate), CallSignal::Negotiation(negotiation)) => {
                 tracing::debug!(?step, "call: the far end sent its media");
+                if step == Step::Renegotiate {
+                    self.compare_with_session(&id, &negotiation.sdp_offer);
+                }
                 let answered = self
-                    .answer_negotiation(client, session.as_ref(), &negotiation)
+                    .answer_negotiation(client, session.as_ref(), &id, &negotiation)
                     .await;
-                if step == Step::Connect {
-                    match answered {
-                        Ok(()) => {
-                            self.connect_or_hang_up(client, negotiation.sdp_offer).await;
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "call: connecting failed");
-                            self.hang_up_active(client).await;
-                        }
+                match (step, answered) {
+                    (Step::Connect, Ok(())) => {
+                        self.connect_or_hang_up(client, &id, negotiation.sdp_offer)
+                            .await;
                     }
-                } else if let Err(e) = answered {
-                    tracing::warn!(error = %e, "call: renegotiation not answered");
+                    (Step::Connect, Err(e)) => {
+                        tracing::warn!(error = %e, "call: connecting failed");
+                        self.hang_up(client, &id).await.ok();
+                    }
+                    (_, Err(e)) => tracing::warn!(error = %e, "call: renegotiation not answered"),
+                    (_, Ok(())) => {}
                 }
             }
             (_, CallSignal::Rejected(end) | CallSignal::Ended(end)) => {
@@ -1002,12 +1133,33 @@ impl CallControl {
                     sub_code = end.sub_code,
                     "call: ended by Teams"
                 );
-                let id = lock(&self.active).as_ref().map(|a| a.id.clone());
-                if let Some(id) = id {
-                    self.finish(&id).await;
-                }
+                self.finish(&id).await;
             }
             (step, _) => tracing::debug!(?step, "call: signal does not fit the call"),
+        }
+    }
+
+    /// Warns when a renegotiation moves the far end's media away from what
+    /// the running session uses; the session keeps going on the old values.
+    fn compare_with_session(&self, id: &CallId, offer: &str) {
+        let Ok(newer) = RemoteMedia::from_sdp(offer) else {
+            tracing::debug!("call: renegotiation without usable audio");
+            return;
+        };
+        let active = lock(&self.active);
+        let Some(running) = active
+            .as_ref()
+            .filter(|a| &a.id == id)
+            .and_then(|a| a.remote.as_ref())
+        else {
+            return;
+        };
+        let changes = running.changes(&RemoteSummary::of(&newer));
+        if !changes.is_empty() {
+            tracing::warn!(
+                ?changes,
+                "call: the far end's media changed; the session keeps the old one"
+            );
         }
     }
 
@@ -1031,16 +1183,18 @@ impl CallControl {
         &self,
         client: &Arc<TeamsClient>,
         session: Option<&PushSession>,
+        id: &CallId,
         negotiation: &Negotiation,
     ) -> Result<(), String> {
-        let (answer, video) = {
+        let answer = {
             let active = lock(&self.active);
-            let active = active.as_ref().ok_or("call went away")?;
-            (
-                active.answer_to(&negotiation.sdp_offer)?,
-                active.video.is_some(),
-            )
+            let active = active
+                .as_ref()
+                .filter(|a| &a.id == id)
+                .ok_or("call went away")?;
+            active.answer_to(&negotiation.sdp_offer)?
         };
+        let video = sdp::accepts_video(&answer);
         let link = negotiation
             .media_answer
             .as_ref()
@@ -1055,35 +1209,33 @@ impl CallControl {
         Ok(())
     }
 
-    async fn hang_up_active(&self, client: &Arc<TeamsClient>) {
-        let id = lock(&self.active).as_ref().map(|a| a.id.clone());
-        if let Some(id) = id {
-            self.hang_up(client, &id).await.ok();
-        }
-    }
-
-    async fn connect_or_hang_up(&self, client: &Arc<TeamsClient>, remote_sdp: String) {
-        if let Err(e) = self.connect(&remote_sdp).await {
+    async fn connect_or_hang_up(&self, client: &Arc<TeamsClient>, id: &CallId, remote_sdp: String) {
+        if let Err(e) = self.connect(id, &remote_sdp).await {
             tracing::warn!(error = %e, "call: connecting failed");
-            self.hang_up_active(client).await;
+            self.hang_up(client, id).await.ok();
         }
     }
 
     /// Runs ICE against the far end's `remote_sdp` and starts media.
-    async fn connect(&self, remote_sdp: &str) -> Result<(), String> {
-        let (id, socket, local_ice, local_key, controlling) = {
+    async fn connect(&self, id: &CallId, remote_sdp: &str) -> Result<(), String> {
+        let remote = RemoteMedia::from_sdp(remote_sdp)?;
+        let (socket, local_ice, local_key, direction) = {
             let mut active = lock(&self.active);
-            let active = active.as_mut().ok_or("call went away")?;
+            let active = active
+                .as_mut()
+                .filter(|a| &a.id == id)
+                .ok_or("call went away")?;
             active.stage = Stage::Connecting;
+            active.remote = Some(RemoteSummary::of(&remote));
             (
-                active.id.clone(),
                 active.socket.clone(),
                 active.local_ice.clone(),
                 active.local_key.clone(),
-                active.controlling,
+                active.direction,
             )
         };
-        let remote = RemoteMedia::from_sdp(remote_sdp)?;
+        let id = id.clone();
+        let controlling = direction == Direction::Placed || remote.ice_lite;
         tracing::debug!(
             candidates = remote.candidates.len(),
             controlling,
@@ -1096,7 +1248,8 @@ impl CallControl {
             .check_connectivity(&socket, &remote.candidates)
             .await
             .map_err(|_| "ICE failed: no candidate pair answered".to_string())?;
-        tracing::debug!("call: ICE connected");
+        let controlling = agent.is_controlling();
+        tracing::debug!(controlling, "call: ICE connected");
 
         let ice_for_media =
             IceAgent::new(local_ice, remote.ice, controlling).map_err(|e| e.to_string())?;
@@ -1182,7 +1335,8 @@ impl CallControl {
     }
 
     /// Stops media, logs how the call went, and tells the app it's over.
-    async fn finish(&self, id: &CallId) -> Option<Url> {
+    /// Returns where Teams can be told.
+    async fn finish(&self, id: &CallId) -> Option<Farewell> {
         let active = {
             let mut active = lock(&self.active);
             if !active.as_ref().is_some_and(|a| &a.id == id) {
@@ -1216,21 +1370,35 @@ impl CallControl {
             }
         }
         self.emit(Event::CallEnded(id.clone())).await;
-        active.end
+        Some(Farewell {
+            end: active.end,
+            reject: active.reject,
+        })
     }
 
+    /// Ends the call here and tells Teams: through the `end` link, or by
+    /// turning the leg down when there is none.
     pub(crate) async fn hang_up(
         &self,
         client: &Arc<TeamsClient>,
         id: &CallId,
     ) -> Result<(), ChatError> {
-        let end = self.finish(id).await;
-        let Some(end) = end else {
-            tracing::debug!("call: no end link yet; dropped locally");
+        let Some(farewell) = self.finish(id).await else {
             return Ok(());
         };
         let calls = self.teams_calls(client)?;
-        calls.hang_up(&end).await.map_err(|e| {
+        let result = match (farewell.end, farewell.reject) {
+            (Some(end), _) => calls.hang_up(&end).await,
+            (None, Some(reject)) => {
+                tracing::debug!("call: no end link; turning the leg down instead");
+                calls.reject(&reject).await
+            }
+            (None, None) => {
+                tracing::warn!("call: no end or reject link; dropped here only");
+                return Ok(());
+            }
+        };
+        result.map_err(|e| {
             tracing::warn!(error = %kind(&e), "call: hang up failed");
             ChatError::from(e)
         })
@@ -1398,15 +1566,53 @@ struct RemoteMedia {
     ice: IceCredentials,
     key: SrtpKeyingMaterial,
     candidates: Vec<IceCandidate>,
+    /// `a=ice-lite`: the far end never nominates, so we must.
+    ice_lite: bool,
+}
+
+/// The far end's media as the running session uses it, to notice when a
+/// renegotiation moves it.
+#[derive(Clone, PartialEq, Eq)]
+struct RemoteSummary {
+    ice: (String, String),
+    key: Vec<u8>,
+    candidates: Vec<String>,
+}
+
+impl RemoteSummary {
+    fn of(remote: &RemoteMedia) -> Self {
+        let mut candidates: Vec<String> = remote
+            .candidates
+            .iter()
+            .filter(|c| c.transport == ice::Transport::Udp)
+            .map(|c| format!("{}:{}", c.address, c.port))
+            .collect();
+        candidates.sort();
+        Self {
+            ice: (remote.ice.ufrag.clone(), remote.ice.pwd.clone()),
+            key: [remote.key.master_key.as_slice(), &remote.key.master_salt].concat(),
+            candidates,
+        }
+    }
+
+    /// What moved, by name only, since keys and addresses stay out of logs.
+    fn changes(&self, newer: &Self) -> Vec<&'static str> {
+        [
+            (self.ice != newer.ice, "ICE credentials"),
+            (self.key != newer.key, "SRTP key"),
+            (self.candidates != newer.candidates, "candidates"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, name)| changed.then_some(name))
+        .collect()
+    }
 }
 
 impl RemoteMedia {
     fn from_sdp(answer: &str) -> Result<Self, String> {
         let info = sdp::parse_sdp_offer(answer).map_err(|e| format!("bad SDP answer: {e}"))?;
-        let key = info
-            .crypto_lines
-            .iter()
-            .find_map(|line| srtp::parse_crypto_line(line).ok())
+        let key = sdp::select_crypto(&info.crypto_lines)
+            .and_then(|line| srtp::parse_crypto_line(line).ok())
             .ok_or("SDP answer has no usable a=crypto line (DTLS-only?)")?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "audio");
         let candidates = if candidates.is_empty() {
@@ -1424,6 +1630,7 @@ impl RemoteMedia {
             },
             key,
             candidates,
+            ice_lite: answer.lines().any(|line| line.trim() == "a=ice-lite"),
         })
     }
 }
@@ -1470,10 +1677,8 @@ impl RemoteVideo {
     fn from_sdp(answer: &str) -> Option<Self> {
         let info = sdp::parse_sdp_offer(answer).ok()?.video?;
         let format = info.h264?;
-        let key = info
-            .crypto_lines
-            .iter()
-            .find_map(|line| srtp::parse_crypto_line(line).ok())?;
+        let key = sdp::select_crypto(&info.crypto_lines)
+            .and_then(|line| srtp::parse_crypto_line(line).ok())?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "video");
         if candidates.is_empty() {
             return None;
@@ -1560,7 +1765,7 @@ async fn connect_video(
         svc = remote.format.microsoft_svc,
         "call: video ICE connected"
     );
-    let ice = IceAgent::new(local_ice, remote.ice.clone(), controlling).ok()?;
+    let ice = IceAgent::new(local_ice, remote.ice.clone(), agent.is_controlling()).ok()?;
     let decoder = tokio::task::spawn_blocking(move || DecodingSink::start(picture))
         .await
         .ok()?
@@ -1642,20 +1847,32 @@ mod tests {
 
     #[test]
     fn acceptance_of_a_ringing_call_connects_it() {
-        assert_eq!(step(Some(Stage::Ringing), &accepted()), Step::Connect);
+        assert_eq!(
+            step(Some((Stage::Ringing, Direction::Placed)), &accepted()),
+            Step::Connect
+        );
     }
 
     #[test]
     fn a_second_acceptance_is_ignored() {
-        assert_eq!(step(Some(Stage::Connecting), &accepted()), Step::Ignore);
-        assert_eq!(step(Some(Stage::Connected), &accepted()), Step::Ignore);
+        assert_eq!(
+            step(Some((Stage::Connecting, Direction::Placed)), &accepted()),
+            Step::Ignore
+        );
+        assert_eq!(
+            step(Some((Stage::Connected, Direction::Placed)), &accepted()),
+            Step::Ignore
+        );
     }
 
     #[test]
     fn end_or_rejection_ends_the_call_at_any_stage() {
         for stage in [Stage::Ringing, Stage::Connecting, Stage::Connected] {
-            assert_eq!(step(Some(stage), &ended()), Step::End);
-            assert_eq!(step(Some(stage), &rejected()), Step::End);
+            assert_eq!(step(Some((stage, Direction::Placed)), &ended()), Step::End);
+            assert_eq!(
+                step(Some((stage, Direction::Placed)), &rejected()),
+                Step::End
+            );
         }
     }
 
@@ -1669,7 +1886,10 @@ mod tests {
     #[test]
     fn unknown_signals_are_ignored() {
         let signal = CallSignal::Other(vec!["something".into()]);
-        assert_eq!(step(Some(Stage::Ringing), &signal), Step::Ignore);
+        assert_eq!(
+            step(Some((Stage::Ringing, Direction::Placed)), &signal),
+            Step::Ignore
+        );
     }
 
     #[test]
@@ -1887,7 +2107,14 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         };
         let crypto = gathered.answer_crypto();
         let mut active = gathered
-            .into_active(id.clone(), "Someone".into(), false, stage, false, crypto)
+            .into_active(
+                id.clone(),
+                "Someone".into(),
+                false,
+                stage,
+                Direction::Answered,
+                crypto,
+            )
             .expect("active");
         active.video = video;
         active.video_up = video_up;
@@ -1911,23 +2138,35 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         .expect("offer")
     }
 
-    #[test]
-    fn the_far_ends_media_connects_a_waiting_call_and_renegotiates_a_running_one() {
-        let negotiation = CallSignal::Negotiation(Box::new(Negotiation {
+    fn negotiation() -> CallSignal {
+        CallSignal::Negotiation(Box::new(Negotiation {
             sdp_offer: String::new(),
             media_answer: None,
             video: false,
-        }));
-        assert_eq!(step(Some(Stage::Ringing), &negotiation), Step::Connect);
+        }))
+    }
+
+    #[test]
+    fn the_far_ends_media_connects_a_waiting_answered_call_and_renegotiates_a_running_one() {
+        let negotiation = negotiation();
+        let answered = |stage| Some((stage, Direction::Answered));
+        assert_eq!(step(answered(Stage::Ringing), &negotiation), Step::Connect);
         assert_eq!(
-            step(Some(Stage::Connecting), &negotiation),
+            step(answered(Stage::Connecting), &negotiation),
             Step::Renegotiate
         );
         assert_eq!(
-            step(Some(Stage::Connected), &negotiation),
+            step(answered(Stage::Connected), &negotiation),
             Step::Renegotiate
         );
         assert_eq!(step(None, &negotiation), Step::Ignore);
+    }
+
+    #[test]
+    fn a_placed_call_waits_for_its_acceptance_even_after_a_negotiation() {
+        let placed = Some((Stage::Ringing, Direction::Placed));
+        assert_eq!(step(placed, &negotiation()), Step::Renegotiate);
+        assert_eq!(step(placed, &accepted()), Step::Connect);
     }
 
     #[test]
@@ -2013,15 +2252,115 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
     async fn answers_repeat_our_transport_for_every_offer() {
         let id = CallId("c1".into());
         let call = active(&id, Stage::Connected).await;
-        let offer = "v=0\r\nm=audio 3480 RTP/SAVP 102 0\r\na=mid:audio_0\r\n\
-a=ice-ufrag:ru\r\na=ice-pwd:rp\r\nm=x-data 3480 RTP/SAVP 127\r\n";
-        let first = call.answer_to(offer).expect("answer");
-        let again = call.answer_to(offer).expect("answer");
+        let offer = remote_offer("ru", "rp", 1, "10.0.0.1 3480");
+        let first = call.answer_to(&offer).expect("answer");
+        let again = call.answer_to(&offer).expect("answer");
         assert_eq!(first, again);
         assert!(first.contains(&format!("m=audio {} RTP/SAVP 0", call.audio_port)));
-        assert!(first.contains(&call.audio_crypto));
+        let key = call
+            .audio_crypto
+            .split_once(' ')
+            .map(|(_, k)| k)
+            .unwrap_or_default();
+        assert!(first.contains(&format!("a=crypto:7 {key}")));
         assert!(first.contains("m=x-data 0 RTP/SAVP 127"));
+        assert!(!sdp::accepts_video(&first));
         assert!(call.answer_to("v=0\r\nm=audio 1 RTP/SAVP 102\r\n").is_err());
+    }
+
+    fn remote_offer(ufrag: &str, pwd: &str, key_byte: u8, candidate: &str) -> String {
+        let key =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [key_byte; 30]);
+        format!(
+            "v=0\r\nm=audio 3480 RTP/SAVP 102 0\r\na=mid:audio_0\r\n\
+a=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\n\
+a=crypto:7 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^31\r\n\
+a=candidate:1 1 UDP 2130706431 {candidate} typ host\r\n\
+m=x-data 3480 RTP/SAVP 127\r\n"
+        )
+    }
+
+    #[test]
+    fn a_renegotiation_names_what_moved_in_the_far_ends_media() {
+        let summary =
+            |offer: &str| RemoteSummary::of(&RemoteMedia::from_sdp(offer).expect("media"));
+        let running = summary(&remote_offer("ru", "rp", 1, "10.0.0.1 3480"));
+        assert!(running.changes(&running.clone()).is_empty());
+        assert_eq!(
+            running.changes(&summary(&remote_offer("rx", "rp", 1, "10.0.0.1 3480"))),
+            ["ICE credentials"]
+        );
+        assert_eq!(
+            running.changes(&summary(&remote_offer("ru", "rp", 2, "10.0.0.1 3480"))),
+            ["SRTP key"]
+        );
+        assert_eq!(
+            running.changes(&summary(&remote_offer("ru", "rp", 1, "10.0.0.2 3480"))),
+            ["candidates"]
+        );
+    }
+
+    #[test]
+    fn an_ice_lite_far_end_is_noticed() {
+        let offer = remote_offer("ru", "rp", 1, "10.0.0.1 3480");
+        assert!(!RemoteMedia::from_sdp(&offer).expect("media").ice_lite);
+        let lite = offer.replacen("m=audio", "a=ice-lite\r\nm=audio", 1);
+        assert!(RemoteMedia::from_sdp(&lite).expect("media").ice_lite);
+    }
+
+    #[tokio::test]
+    async fn ending_a_call_hands_back_the_reject_link_when_there_is_no_end() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        let mut call = active(&id, Stage::Ringing).await;
+        call.reject = Url::parse("https://api.flightproxy.teams.microsoft.com/reject").ok();
+        *lock(&control.active) = Some(call);
+        let farewell = control.finish(&id).await.expect("ended");
+        assert!(farewell.end.is_none());
+        assert!(farewell.reject.is_some());
+    }
+
+    #[test]
+    fn a_call_that_stopped_ringing_stays_known_as_stopped_for_a_while() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        offers.keep(offer("c1"), now);
+        assert!(offers.peek("c1", now).is_some());
+        assert!(offers.peek("c1", now).is_some());
+        offers.stop("c1", now);
+        assert!(offers.peek("c1", now).is_none());
+        assert!(offers.was_stopped("c1", now));
+        assert!(!offers.was_stopped("c2", now));
+        assert!(!offers.was_stopped("c1", now + RING_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn a_hang_up_while_answering_ends_the_installed_call() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        *lock(&control.active) = Some(active(&id, Stage::Ringing).await);
+        assert!(control.check_still_ringing(&id).is_ok());
+        control
+            .on_call_stopped("c1", CallStopReason::AnsweredElsewhere)
+            .await;
+        assert!(control.check_still_ringing(&id).is_err());
+        assert!(lock(&control.active).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_ring_raised_from_an_offer_names_the_caller() {
+        let control = CallControl::default();
+        let named = crate::calls::parse_incoming_offer(
+            "c9",
+            &serde_json::json!({
+                "callNotification": { "from": { "displayName": "Maja Holm" } }
+            }),
+        )
+        .expect("offer");
+        assert!(matches!(
+            control.keep_offer(named),
+            Some(Event::IncomingCall { ref caller, .. }) if caller == "Maja Holm"
+        ));
     }
 
     #[tokio::test]

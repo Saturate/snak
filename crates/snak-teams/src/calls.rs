@@ -556,6 +556,8 @@ pub struct IncomingOffer {
     pub group: bool,
     /// The conversation the call belongs to, joined while attaching.
     pub conversation_controller: Option<Url>,
+    /// The caller's display name, from the invite's `from`.
+    pub caller_name: Option<String>,
 }
 
 impl std::fmt::Debug for IncomingOffer {
@@ -565,6 +567,7 @@ impl std::fmt::Debug for IncomingOffer {
             .field("has_sdp", &self.sdp_offer.is_some())
             .field("video", &self.video)
             .field("group", &self.group)
+            .field("has_caller_name", &self.caller_name.is_some())
             .field("has_conversation", &self.conversation_controller.is_some())
             .finish_non_exhaustive()
     }
@@ -598,6 +601,11 @@ pub fn parse_incoming_offer(call_id: &str, payload: &Value) -> Option<IncomingOf
             .and_then(Value::as_bool)
             .unwrap_or(false),
         conversation_controller: link(payload, "/conversationInvitation/conversationController"),
+        caller_name: invitation
+            .pointer("/from/displayName")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -922,12 +930,27 @@ pub fn parse_relay_config(body: &Value) -> Result<RelayConfig> {
 }
 
 /// Which token a request carries.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Auth {
     /// IC3 bearer token, for the conversation service.
     Bearer,
     /// Skype token, for the call links Teams hands out.
     Skype,
+}
+
+const FLIGHTPROXY_HOST: &str = "api.flightproxy.teams.microsoft.com";
+
+fn is_flightproxy(url: &Url) -> bool {
+    url.host_str() == Some(FLIGHTPROXY_HOST)
+}
+
+/// The token to send to a call link first: the Skype token anywhere but
+/// FlightProxy, and there whichever worked last, the bearer token until then.
+fn link_auth(url: &Url, remembered: Option<Auth>) -> Auth {
+    if !is_flightproxy(url) {
+        return Auth::Skype;
+    }
+    remembered.unwrap_or(Auth::Bearer)
 }
 
 /// Calls over a signed-in [`TeamsClient`]. Requests go through their own
@@ -937,6 +960,8 @@ pub struct TeamsCalls {
     client: Arc<TeamsClient>,
     http: reqwest::Client,
     chain_id: String,
+    /// The token FlightProxy's call links accepted last, once one has.
+    link_auth: std::sync::Mutex<Option<Auth>>,
 }
 
 impl TeamsCalls {
@@ -949,6 +974,7 @@ impl TeamsCalls {
             client,
             http,
             chain_id: random_uuid(),
+            link_auth: std::sync::Mutex::new(None),
         })
     }
 
@@ -961,35 +987,42 @@ impl TeamsCalls {
         )
     }
 
-    async fn post(&self, url: &Url, auth: Auth, body: &Value) -> Result<reqwest::Response> {
-        let message_id = random_uuid();
+    async fn send(
+        &self,
+        url: &Url,
+        auth: Auth,
+        token: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response> {
         let region = self.client.region().to_string();
-        let send = |token: &str| {
-            let request = self
-                .http
-                .post(url.clone())
-                .header("Content-Type", "application/json")
-                .header("x-microsoft-skype-chain-id", &self.chain_id)
-                .header("x-microsoft-skype-message-id", &message_id)
-                .header("x-microsoft-skype-client", SKYPE_CLIENT)
-                .header("Referer", TEAMS_REFERER)
-                .header("ms-teams-region", &region)
-                .header("ms-teams-ring", TEAMS_RING)
-                .json(body);
-            match auth {
-                Auth::Bearer => request.bearer_auth(token),
-                Auth::Skype => request.header("X-Skypetoken", token),
-            }
-            .send()
+        let request = self
+            .http
+            .post(url.clone())
+            .header("Content-Type", "application/json")
+            .header("x-microsoft-skype-chain-id", &self.chain_id)
+            .header("x-microsoft-skype-message-id", random_uuid())
+            .header("x-microsoft-skype-client", SKYPE_CLIENT)
+            .header("Referer", TEAMS_REFERER)
+            .header("ms-teams-region", &region)
+            .header("ms-teams-ring", TEAMS_RING)
+            .json(body);
+        let request = match auth {
+            Auth::Bearer => request.bearer_auth(token),
+            Auth::Skype => request.header("X-Skypetoken", token),
         };
+        Ok(request.send().await.map_err(|e| e.without_url())?)
+    }
+
+    /// POSTs with `auth`, refreshing the token once if it was refused.
+    async fn post(&self, url: &Url, auth: Auth, body: &Value) -> Result<reqwest::Response> {
         let token = self.token(auth).await?;
-        let res = send(&token).await.map_err(|e| e.without_url())?;
+        let res = self.send(url, auth, &token, body).await?;
         if res.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(res);
         }
         self.forget(auth, &token).await;
         let token = self.token(auth).await?;
-        Ok(send(&token).await.map_err(|e| e.without_url())?)
+        self.send(url, auth, &token, body).await
     }
 
     async fn token(&self, auth: Auth) -> Result<String> {
@@ -1058,24 +1091,50 @@ impl TeamsCalls {
         Ok(())
     }
 
-    /// POSTs to a call link Teams handed out. Which token these links want
-    /// is unknown for the answering flow (the captures strip it), so a
-    /// refusal with the bearer token is retried with the Skype token.
+    fn remembered_link_auth(&self) -> Option<Auth> {
+        *self.link_auth.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn remember_link_auth(&self, auth: Auth) {
+        *self.link_auth.lock().unwrap_or_else(|e| e.into_inner()) = Some(auth);
+    }
+
+    /// POSTs to a call link Teams handed out. The bearer token goes only to
+    /// FlightProxy, which fronts the conversation service that takes it;
+    /// other hosts get the Skype token. Which one FlightProxy's call links
+    /// want is unknown (captures strip it), so the bearer token is tried
+    /// once, without refreshing, and a 401 falls back to the Skype token.
+    /// Whatever works is remembered. A 403 is not retried: these POSTs
+    /// change state.
     async fn post_link(&self, url: &Url, body: &Value) -> Result<Value> {
-        let res = self.post(url, Auth::Bearer, body).await?;
-        let refused = matches!(
-            res.status(),
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        );
+        let auth = link_auth(url, self.remembered_link_auth());
+        if auth == Auth::Skype {
+            let res = self.post(url, Auth::Skype, body).await?;
+            let answer = decode(res, url.path()).await?;
+            if is_flightproxy(url) {
+                self.remember_link_auth(Auth::Skype);
+            }
+            return Ok(answer);
+        }
+        let token = self.token(Auth::Bearer).await?;
+        let res = self.send(url, Auth::Bearer, &token, body).await?;
+        let refused = res.status() == reqwest::StatusCode::UNAUTHORIZED;
         if !refused {
+            let answer = decode(res, url.path()).await?;
+            self.remember_link_auth(Auth::Bearer);
+            return Ok(answer);
+        }
+        if self.remembered_link_auth() == Some(Auth::Bearer) {
+            self.forget(Auth::Bearer, &token).await;
+            let token = self.token(Auth::Bearer).await?;
+            let res = self.send(url, Auth::Bearer, &token, body).await?;
             return decode(res, url.path()).await;
         }
-        tracing::debug!(
-            status = res.status().as_u16(),
-            "call link refused the bearer token; trying the Skype token"
-        );
+        tracing::debug!("call link refused the bearer token; trying the Skype token");
         let res = self.post(url, Auth::Skype, body).await?;
-        decode(res, url.path()).await
+        let answer = decode(res, url.path()).await?;
+        self.remember_link_auth(Auth::Skype);
+        Ok(answer)
     }
 
     /// Answers an incoming call that carried its offer inline: the SDP
@@ -1170,7 +1229,8 @@ impl TeamsCalls {
 
     /// Hangs up through an `end` link.
     pub async fn hang_up(&self, end: &Url) -> Result<()> {
-        self.post_ok(end, Auth::Skype, &json!({})).await
+        self.post_link(end, &json!({})).await?;
+        Ok(())
     }
 
     /// TURN credentials for relay candidates.
@@ -1684,5 +1744,32 @@ mod tests {
         let shown = format!("{attached:?} {negotiation:?} {leg:?} {offer:?}");
         assert!(!shown.contains("secret"));
         assert!(!shown.contains("inline:KEY"));
+    }
+
+    #[test]
+    fn the_bearer_token_goes_only_to_flightproxy() {
+        let proxy = trusted("https://api.flightproxy.teams.microsoft.com/cc/v1/x/accept").unwrap();
+        let other = trusted("https://api.cc.skype.com/cc/v1/x/accept").unwrap();
+        assert_eq!(link_auth(&proxy, None), Auth::Bearer);
+        assert_eq!(link_auth(&proxy, Some(Auth::Skype)), Auth::Skype);
+        assert_eq!(link_auth(&other, None), Auth::Skype);
+        assert_eq!(link_auth(&other, Some(Auth::Bearer)), Auth::Skype);
+    }
+
+    #[test]
+    fn the_caller_name_comes_from_the_invite_and_stays_out_of_debug() {
+        let offer = parse_incoming_offer(
+            "call-7",
+            &json!({ "callNotification": { "from": { "id": "8:orgid:a", "displayName": "Maja Holm" } } }),
+        )
+        .unwrap();
+        assert_eq!(offer.caller_name.as_deref(), Some("Maja Holm"));
+        assert!(!format!("{offer:?}").contains("Maja"));
+        let unnamed = parse_incoming_offer(
+            "call-8",
+            &json!({ "callNotification": { "from": { "displayName": "" } } }),
+        )
+        .unwrap();
+        assert!(unnamed.caller_name.is_none());
     }
 }

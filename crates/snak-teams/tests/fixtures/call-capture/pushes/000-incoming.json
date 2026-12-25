@@ -1,0 +1,14 @@
+{
+ "receivedAt": "2026-01-01T09:31:00Z",
+ "method": "POST",
+ "url": "https://pub.trouter.teams.microsoft.com/v4/f/session/NGCallManagerWin",
+ "headers": {
+  "Content-Type": "text/xml"
+ },
+ "body": {
+  "evt": 107,
+  "callId": "00000000-0000-4000-8000-000000000013",
+  "callerId": "placeholder-12",
+  "cp": "H4sIAAAAAAAA/82VzW7bMAyAXyXwYafFst0mawMMw5r1EAwrCjSn3ViJcbjKkiHRWYOi7z5JjpEu3bA22KGG4R9KpMhPJPWQSdD6yjKtSAKTNdls9JCtnG3SB6nwys5m1tWkZsXuGqfHaXycDb+76yR7P8oU+VbD9goajOpL9Dy6RuetGZUH4ze2czLNAlBxDI1qLRlepJVfsOJp1NJg6g5q7LXQjDsfxS04JkktvMLeJCquSSmMLFagPQYBo3mNkfNoxGHdA82wQUj+ONui4+0F1EFsOq0fo217HOvpP1hXf2Xtu1vPDhiPIV4Wz4jHSI7EffbfcP8ZriZz5xNfYAa5jhbXzK2fCQEt5StN9ZqD7v02Z4TG5w1JZ71dcS5tE+eITSWwFVLmeA9NqzEnswFNKojEphQr6+5QiRf4WYnqg6BSlEU1Fb0/n+hj4tmgIvhs/E900cWwZxLXVit04yG62qH3b8f/waMhAoc/UPLb8a/3Z/CuU+3SgfGtdXwIOGT047AFc2tC8vE+qYPiV9zu/6WmMH65K5o5tHBLmpgwbk05mZbltKiiOWnNJhRi6qoLsyHe99enQ3FBZ7Xu9/1IdMHec3hBKNjehaZcRArvsCdB/lunma5DsW6flBz5C2dBSfA8SGMUCm+7eg/lIUPpLzmV2O8MU2fv4Xw50Ek0oPO79pwmhmPnxQ0nHSrXzsqQbWTqedDdU1sYz2D6vjbQO0QxrHjDIegl9a2yCkkyLspwL4vz2UkxKyf5bsXvqeJs9J9Azw+OyJs+rAHccV0vMqmd7drE6X5IuMdfr7DJWZIHAAA="
+ }
+}

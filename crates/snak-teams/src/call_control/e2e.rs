@@ -6,8 +6,10 @@
 //! service on loopback, call events reach it through the push loop's own
 //! frame reader, and a real media session plays the other person.
 
+mod capture;
 mod fake_teams;
 mod far_end;
+mod replay;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
@@ -855,7 +857,10 @@ async fn an_active_call_is_kept_alive_at_the_interval_until_it_is_hung_up() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connected_placed_call_hangs_up_by_leaving_when_teams_gave_a_leave_link() {
-    let teams = FakeTeams::start_with(Service { leave: true });
+    let teams = FakeTeams::start_with(Service {
+        leave: true,
+        ..Service::default()
+    });
     let mut snak = snak(&teams, Setup::default());
     let mut far = FarEnd::new(false).await;
     let (id, far_call) = place_and_connect(&mut snak, &teams, &mut far).await;
@@ -885,7 +890,10 @@ async fn a_connected_placed_call_hangs_up_by_leaving_when_teams_gave_a_leave_lin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hanging_up_a_placed_call_that_still_rings_calls_it_off() {
-    let teams = FakeTeams::start_with(Service { leave: true });
+    let teams = FakeTeams::start_with(Service {
+        leave: true,
+        ..Service::default()
+    });
     let mut snak = snak(&teams, Setup::default());
     let (id, _) = place(&snak, &teams).await;
     snak.control

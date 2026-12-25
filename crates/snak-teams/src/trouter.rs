@@ -230,12 +230,19 @@ pub(crate) fn call_push_for_tests(
     let written = encoder.write_all(payload.to_string().as_bytes());
     let compressed = written.and_then(|()| encoder.finish()).unwrap_or_default();
     let body = json!({ "evt": evt, "callId": call_id, "cp": BASE64_STANDARD.encode(compressed) });
+    call_body_for_tests(session, &body)
+}
+
+/// What the push loop makes of `body`, a call push's `{evt, cp}` exactly
+/// as Teams sent it to the calling registration.
+#[cfg(all(test, feature = "calls"))]
+pub(crate) fn call_body_for_tests(session: &PushSession, body: &Value) -> Vec<PushEvent> {
     let url = format!(
         "{}/{}",
         session.surl.trim_end_matches('/'),
         CALL_REGISTRATION.2
     );
-    relayed_for_tests(&url, &body, false)
+    relayed_for_tests(&url, body, false)
 }
 
 impl TeamsClient {

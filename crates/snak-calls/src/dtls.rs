@@ -29,10 +29,14 @@ const EXPORTED_LEN: usize = 2 * (MASTER_KEY_LEN + MASTER_SALT_LEN);
 /// SDES tags mean nothing for DTLS-exported keys.
 const NO_SDES_TAG: u32 = 0;
 const POLL_BUFFER_LEN: usize = 2048;
-/// How long one association may take to finish its handshake. Below the
-/// time a call waits for its keys, so a stalled handshake fails while the
-/// call still listens.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one handshake may take to give keys, retries included. Below
+/// the time a call waits for its keys, so a stalled handshake fails while
+/// the call still listens. Shorter in this crate's tests, which wait it out.
+pub const HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(6)
+} else {
+    Duration::from_secs(20)
+};
 
 /// A certificate's SHA-256 hash, as `a=fingerprint:sha-256` carries it.
 #[derive(Clone, PartialEq, Eq)]

@@ -215,6 +215,9 @@ impl Active {
     /// Gives video up for the rest of the call: no keys, no driver, no
     /// running far end to follow, and answers refuse it. Audio goes on.
     fn drop_video(&mut self, kind: &'static str) {
+        if self.video_dropped {
+            return;
+        }
         tracing::warn!(kind, "call: video goes dark; audio goes on");
         if let Some(media) = &self.media {
             media.far_end().drop_keys(Stream::Video).ok();
@@ -1402,9 +1405,11 @@ impl CallControl {
         let mut active = lock(&self.active);
         if active.as_ref().is_some_and(|a| &a.id == id)
             && let Some(gone) = active.take()
-            && let Some(keep_alive) = gone.keep_alive
         {
-            keep_alive.abort();
+            let tasks = [gone.keep_alive, gone.audio_watch, gone.video_watch];
+            for task in tasks.into_iter().flatten() {
+                task.abort();
+            }
         }
     }
 
@@ -2868,6 +2873,15 @@ enum FarSdp {
     Answer,
 }
 
+impl FarSdp {
+    fn exchange(self) -> sdp::Exchange {
+        match self {
+            Self::Offer { .. } => sdp::Exchange::Offer,
+            Self::Answer => sdp::Exchange::Answer,
+        }
+    }
+}
+
 /// The far end's keys for one stream, as its SDP gives them.
 #[derive(Debug, Clone)]
 enum RemoteKeys {
@@ -3168,7 +3182,7 @@ impl RemoteMedia {
     /// The far end's audio, keyed in `mode` when a running stream fixes it.
     fn from_sdp(answer: &str, side: FarSdp, mode: Option<sdp::KeyKind>) -> Result<Self, String> {
         let info = sdp::parse_sdp_offer(answer).map_err(|e| format!("bad SDP: {e}"))?;
-        let keys = sdp::offered_keys(answer, "audio", mode)
+        let keys = sdp::offered_keys(answer, "audio", mode, side.exchange())
             .and_then(|offered| RemoteKeys::read(&offered, side, mode))
             .ok_or("the far end's audio has neither a usable SDES key nor a DTLS fingerprint")?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "audio");
@@ -3238,7 +3252,8 @@ impl RemoteVideo {
             return None;
         }
         let format = info.h264?;
-        let keys = RemoteKeys::read(&sdp::offered_keys(answer, "video", mode)?, side, mode)?;
+        let offered = sdp::offered_keys(answer, "video", mode, side.exchange())?;
+        let keys = RemoteKeys::read(&offered, side, mode)?;
         let candidates = ice::parse_candidates_from_sdp_section(answer, "video");
         if candidates.is_empty() {
             return None;

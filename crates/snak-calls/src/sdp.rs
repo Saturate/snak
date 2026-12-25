@@ -938,23 +938,38 @@ pub enum KeyKind {
     Dtls,
 }
 
+/// Which side of an exchange an SDP is, which decides how its `a=setup`
+/// reads: an offer may leave the role open, an answer may not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchange {
+    Offer,
+    Answer,
+}
+
 impl OfferedKeys {
-    /// Whether an answer can key from these, taking only `only` when set:
-    /// a usable SDES line, or a checkable fingerprint with a role.
-    pub fn usable(&self, only: Option<KeyKind>) -> bool {
+    /// Whether these give keys, taking only `only` when set: a usable SDES
+    /// line, or a checkable fingerprint with a role, read as `exchange`.
+    pub fn usable(&self, only: Option<KeyKind>, exchange: Exchange) -> bool {
+        let role = match exchange {
+            Exchange::Offer => DtlsRole::answering(self.setup, None),
+            Exchange::Answer => DtlsRole::from_answer(self.setup),
+        };
         let sdes = only != Some(KeyKind::Dtls) && self.crypto.is_some();
-        let dtls = only != Some(KeyKind::Sdes)
-            && self.fingerprint.is_some()
-            && DtlsRole::answering(self.setup, None).is_some();
+        let dtls = only != Some(KeyKind::Sdes) && self.fingerprint.is_some() && role.is_some();
         sdes || dtls
     }
 }
 
 /// The keys offered on the m-line an answer takes for `kind`: the first
 /// live audio m-line with PCMU, or the first live video m-line with H.264,
-/// whose keys are usable taking only `only`, as [`generate_sdp_answer_to`]
-/// chooses it.
-pub fn offered_keys(sdp: &str, kind: &str, only: Option<KeyKind>) -> Option<OfferedKeys> {
+/// whose keys are usable taking only `only` and reading `sdp` as
+/// `exchange`, as [`generate_sdp_answer_to`] chooses it for an offer.
+pub fn offered_keys(
+    sdp: &str,
+    kind: &str,
+    only: Option<KeyKind>,
+    exchange: Exchange,
+) -> Option<OfferedKeys> {
     offered_media(sdp)
         .iter()
         .filter(|s| match kind {
@@ -963,7 +978,7 @@ pub fn offered_keys(sdp: &str, kind: &str, only: Option<KeyKind>) -> Option<Offe
             _ => false,
         })
         .map(OfferedMedia::keys)
-        .find(|keys| keys.usable(only))
+        .find(|keys| keys.usable(only, exchange))
 }
 
 const DIRECTIONS: [&str; 4] = ["sendrecv", "sendonly", "recvonly", "inactive"];
@@ -1095,7 +1110,8 @@ pub fn accepts_video(answer: &str) -> bool {
 /// offer's fingerprint is one Snak can check. A `media` that carries one
 /// kind only (a running stream keeps its kind) answers with that or not
 /// at all. Succeeds exactly when [`OfferedKeys::usable`] holds for the
-/// kinds `media` carries, so [`offered_keys`] finds the same m-line.
+/// kinds `media` carries, read as an offer, so [`offered_keys`] finds the
+/// same m-line.
 fn answer_keying(section: &OfferedMedia, media: &LocalMedia) -> Result<AnswerKeying, &'static str> {
     let offered = section.keys();
     if let (Some(ours), Some(theirs)) = (media.crypto_line, offered.crypto.as_deref()) {
@@ -1757,7 +1773,7 @@ m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n"
         assert_eq!(answer.matches(&ours).count(), 2, "audio and video");
         assert_eq!(answer.matches("a=setup:active\r\n").count(), 2);
         assert!(!answer.contains("a=crypto"));
-        let back = offered_keys(&answer, "audio", None).expect("audio");
+        let back = offered_keys(&answer, "audio", None, Exchange::Answer).expect("audio");
         assert_eq!(back.setup, Some(Setup::Active));
         assert!(back.crypto.is_none() && back.fingerprint.is_some());
 
@@ -1825,10 +1841,10 @@ m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n"
              m=video 2 RTP/SAVP 96\r\na=rtpmap:96 H264/90000\r\n",
             dtls_lines(&their_fingerprint(), "actpass")
         );
-        let audio = offered_keys(&offer, "audio", None).expect("audio");
+        let audio = offered_keys(&offer, "audio", None, Exchange::Offer).expect("audio");
         assert_eq!(audio.setup, Some(Setup::Passive));
         assert_eq!(audio.fingerprint, Some(their_fingerprint()));
-        let video = offered_keys(&offer, "video", None).expect("video");
+        let video = offered_keys(&offer, "video", None, Exchange::Offer).expect("video");
         assert_eq!(video.setup, Some(Setup::Actpass));
         assert_eq!(video.fingerprint, Some(their_fingerprint()));
     }
@@ -1846,7 +1862,7 @@ m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n"
         );
         let offer = web_offer(&lines);
         assert_eq!(
-            offered_keys(&offer, "audio", None).and_then(|k| k.fingerprint),
+            offered_keys(&offer, "audio", None, Exchange::Offer).and_then(|k| k.fingerprint),
             Some(first)
         );
         assert!(dtls_answer(&offer, None, None).is_ok());
@@ -1886,9 +1902,22 @@ m=x-data 3480 RTP/SAVP 127 126\r\na=mid:data_2\r\n"
         let lines = m_lines(&answer);
         assert!(lines[0].starts_with("m=audio 0 "), "{lines:?}");
         assert!(lines[1].starts_with("m=audio 5000 "), "{lines:?}");
-        let keys = offered_keys(&offer, "audio", None).expect("usable audio");
+        let keys = offered_keys(&offer, "audio", None, Exchange::Offer).expect("usable audio");
         assert_eq!(keys.fingerprint, Some(their_fingerprint()));
-        assert!(offered_keys(&offer, "audio", Some(KeyKind::Sdes)).is_none());
+        assert!(offered_keys(&offer, "audio", Some(KeyKind::Sdes), Exchange::Offer).is_none());
+    }
+
+    #[test]
+    fn an_answer_that_says_actpass_gives_no_dtls_keys_so_reading_falls_through() {
+        let offer = format!(
+            "v=0\r\nm=audio 4000 RTP/SAVP 0\r\n{}m=audio 4002 RTP/SAVP 0\r\n{}",
+            dtls_lines(&their_fingerprint(), "actpass"),
+            dtls_lines(&their_fingerprint(), "active")
+        );
+        let as_answer = offered_keys(&offer, "audio", None, Exchange::Answer).expect("second");
+        assert_eq!(as_answer.setup, Some(Setup::Active));
+        let as_offer = offered_keys(&offer, "audio", None, Exchange::Offer).expect("first");
+        assert_eq!(as_offer.setup, Some(Setup::Actpass));
     }
 
     #[test]

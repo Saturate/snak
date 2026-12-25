@@ -404,9 +404,14 @@ impl DtlsLink {
             .map_err(|_| anyhow::anyhow!("the session has stopped"))
     }
 
-    fn report(&self, generation: u64, security: Security) {
+    /// Runs `apply` and reports `security`, only when `generation` is the
+    /// newest, all under the generation lock, so a stop or a newer start
+    /// can't slip in between and see its keys undone. Lock order is the
+    /// generation lock, then the watch; nothing takes them the other way.
+    fn settle_newest(&self, generation: u64, security: Security, apply: impl FnOnce()) {
         let newest = lock(&self.generation);
         if generation == *newest {
+            apply();
             self.state.send_replace(DtlsState {
                 generation,
                 security,
@@ -653,6 +658,13 @@ impl FarEnd {
         }
     }
 
+    /// The path `stream` runs on when it is the stream's own: video on
+    /// audio's socket has none.
+    fn own_carrier(&self, stream: Stream) -> Option<&Arc<Path>> {
+        let path = self.carrier(stream).ok()?;
+        (stream == Stream::Audio || !Arc::ptr_eq(path, &self.audio)).then_some(path)
+    }
+
     /// Decrypts what the peer sends on `stream` with `remote_key` from now
     /// on; packets under the old key are rejected. Only for SDES keys.
     pub fn rekey(&self, stream: Stream, remote_key: &SrtpKeyingMaterial) -> Result<()> {
@@ -669,8 +681,10 @@ impl FarEnd {
     /// Drops `stream`'s keys and stops its DTLS, so nothing goes out or
     /// comes in on it and no handshake still running brings keys back, as
     /// when a renegotiation asks for keys the stream can't switch to.
+    /// Video on audio's socket only loses its own keys; audio's handshake
+    /// goes on.
     pub fn drop_keys(&self, stream: Stream) -> Result<()> {
-        if let Some(link) = &self.carrier(stream)?.dtls {
+        if let Some(link) = self.own_carrier(stream).and_then(|path| path.dtls.as_ref()) {
             link.stop();
         }
         match (stream, &self.video) {
@@ -704,20 +718,17 @@ impl FarEnd {
     /// Waits until `stream`'s keys are lost for good: the newest handshake
     /// asked for failed, whenever it was asked for, so a call can watch one
     /// place for the life of the stream. Returns why; never returns for
-    /// SDES keys, nor once the session stopped.
+    /// SDES keys, for video on audio's socket (audio's watch covers it),
+    /// nor once the session stopped. Every state written is the newest
+    /// generation's, so the wait reads the state alone and never takes
+    /// the generation lock inside the watch's.
     pub async fn lost(&self, stream: Stream) -> String {
-        let Some(link) = self
-            .carrier(stream)
-            .ok()
-            .and_then(|path| path.dtls.as_ref())
-        else {
+        let Some(link) = self.own_carrier(stream).and_then(|path| path.dtls.as_ref()) else {
             return std::future::pending().await;
         };
         let mut state = link.state.subscribe();
         let failed = state
-            .wait_for(|s| {
-                matches!(s.security, Security::Failed(_)) && s.generation == link.newest()
-            })
+            .wait_for(|s| matches!(s.security, Security::Failed(_)))
             .await
             .map(|s| s.security.clone());
         match failed {
@@ -1146,6 +1157,10 @@ struct Running {
     pending: bool,
     /// As server, the random of the ClientHello it is answering.
     client_random: Option<[u8; 32]>,
+    /// When it fails unless it has keys: [`crate::dtls::HANDSHAKE_TIMEOUT`]
+    /// after it was asked for, retries included. Ours, as `dimpl`'s own
+    /// timer starts only once a server hears a ClientHello.
+    give_up_at: std::time::Instant,
 }
 
 impl Running {
@@ -1165,6 +1180,7 @@ impl Running {
             wake_at: None,
             pending: false,
             client_random: None,
+            give_up_at: std::time::Instant::now() + crate::dtls::HANDSHAKE_TIMEOUT,
         };
         let started = if generation == 0 {
             running.fresh()
@@ -1211,9 +1227,11 @@ impl Running {
 /// dropped. A protocol failure before keys, which one forged record can
 /// cause, starts the association over once. As server, a ClientHello with
 /// a new random before keys means the client started over, so the server
-/// does too, which uses up the same one retry. A timeout isn't retried. A failure that stands drops
-/// the path's keys, so nothing goes out under keys a superseded or failed
-/// handshake left. Once keyed, a broken association leaves its keys in use.
+/// does too, which uses up the same one retry. A timeout isn't retried,
+/// and no association goes past [`crate::dtls::HANDSHAKE_TIMEOUT`] without
+/// keys. A failure that stands drops the path's keys, so nothing goes out
+/// under keys a superseded or failed handshake left. Once keyed, a broken
+/// association leaves its keys in use.
 async fn dtls_loop(
     path: Arc<Path>,
     (mut records, mut control): (
@@ -1236,7 +1254,10 @@ async fn dtls_loop(
         let idle = time::Instant::now() + DTLS_IDLE;
         let deadline = running
             .as_ref()
-            .and_then(|r| r.wake_at)
+            .and_then(|r| {
+                let give_up = (!r.keyed).then_some(r.give_up_at);
+                r.wake_at.into_iter().chain(give_up).min()
+            })
             .map_or(idle, time::Instant::from_std);
         let progress = tokio::select! {
             command = control.recv() => match command {
@@ -1263,11 +1284,19 @@ async fn dtls_loop(
                 let Some((stamp, record)) = record else { return };
                 if running.as_ref().is_some_and(|r| stamp > r.generation) {
                     while let Ok(command) = control.try_recv() {
-                        if let DtlsControl::Start(generation, params) = command {
-                            let (fresh, started) = Running::start(generation, params);
-                            running = Some(fresh);
-                            if let Some(current) = running.as_mut() {
+                        match command {
+                            DtlsControl::Start(generation, params) => {
+                                let (fresh, started) = Running::start(generation, params);
+                                let current = running.insert(fresh);
                                 driver.settle(link, current, started).await;
+                            }
+                            DtlsControl::Stop => running = None,
+                            DtlsControl::Resend => {
+                                if let Some(current) = running.as_ref().filter(|r| r.handshaking()) {
+                                    for record in &current.last_flight {
+                                        path.send(record).await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1294,6 +1323,18 @@ async fn dtls_loop(
             }
             () = time::sleep_until(deadline) => {
                 let Some(current) = running.as_mut() else { continue };
+                let gave_up = !current.keyed
+                    && (current.association.is_some() || current.pending)
+                    && std::time::Instant::now() >= current.give_up_at;
+                if gave_up {
+                    current.pending = false;
+                    let failed = Err(Failure::TimedOut(format!(
+                        "the DTLS handshake took longer than {} s",
+                        crate::dtls::HANDSHAKE_TIMEOUT.as_secs()
+                    )));
+                    driver.settle(link, current, failed).await;
+                    continue;
+                }
                 if std::mem::take(&mut current.pending) {
                     let started = current.fresh();
                     driver.settle(link, current, started).await;
@@ -1339,14 +1380,13 @@ impl Driver<'_> {
                         current.last_flight = done.send;
                     }
                     current.wake_at = done.wake_at;
-                    if let Some(exported) = &done.keys
-                        && current.generation == link.newest()
-                    {
-                        for stream in keys {
-                            stream.install(exported);
-                        }
+                    if let Some(exported) = &done.keys {
                         current.keyed = true;
-                        link.report(current.generation, Security::Secured);
+                        link.settle_newest(current.generation, Security::Secured, || {
+                            for stream in keys {
+                                stream.install(exported);
+                            }
+                        });
                     }
                     return;
                 }
@@ -1363,12 +1403,12 @@ impl Driver<'_> {
                 Err(failure) => {
                     current.association = None;
                     current.wake_at = None;
-                    if current.generation == link.newest() {
+                    let reason = Security::Failed(failure.to_string());
+                    link.settle_newest(current.generation, reason, || {
                         for stream in keys {
                             stream.clear();
                         }
-                    }
-                    link.report(current.generation, Security::Failed(failure.to_string()));
+                    });
                     return;
                 }
             }
@@ -2365,28 +2405,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_forged_alert_after_the_cookie_flight_reaches_the_server_and_the_server_starts_over()
+    async fn a_forged_alert_after_the_cookie_flight_reaches_the_server_and_both_ends_fail_in_time()
     {
+        let started = time::Instant::now();
         let (a, b, relay) = forged_mid_handshake(false, 2).await;
-        let deadline = time::Instant::now() + HANDSHAKE_WAIT;
-        while b.session.stats().dtls_retries == 0 && time::Instant::now() < deadline {
-            time::sleep(Duration::from_millis(5)).await;
-        }
+        let (at_a, at_b) = tokio::join!(secured(&a), secured(&b));
+        let took = started.elapsed();
         assert_eq!(
             b.session.stats().dtls_retries,
             1,
             "the alert broke the server's first try"
         );
-        time::sleep(Duration::from_secs(4)).await;
-        assert_eq!(
-            a.session.far_end().security(Stream::Audio).expect("audio"),
-            Security::Handshaking,
+        assert!(
+            at_a.is_err() && at_b.is_err(),
             "a client already past its cookie flight doesn't start over, so the \
              restarted server never hears a ClientHello it can answer"
         );
+        assert!(
+            took <= crate::dtls::HANDSHAKE_TIMEOUT + Duration::from_secs(3),
+            "both gave up after {took:?}"
+        );
+        assert!(matches!(
+            b.session.far_end().security(Stream::Audio).expect("audio"),
+            Security::Failed(_)
+        ));
         relay.abort();
         a.session.stop().await;
         b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_renegotiation_no_client_starts_fails_after_the_handshake_timeout() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        let far_b = b.session.far_end();
+        let started = time::Instant::now();
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        let reason = time::timeout(HANDSHAKE_WAIT, far_b.lost(Stream::Audio))
+            .await
+            .expect("b's keys are lost in time");
+        assert!(reason.contains("longer than"), "{reason}");
+        assert!(started.elapsed() >= crate::dtls::HANDSHAKE_TIMEOUT);
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    /// Its own runtime, with fewer waiters than workers and a shutdown
+    /// that doesn't wait on wedged threads, so a deadlock fails the bound
+    /// instead of hanging the run.
+    #[test]
+    fn waiting_for_lost_keys_while_handshakes_start_stop_and_report_never_deadlocks() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let finished = runtime.block_on(async {
+            let (one, two) = (identity(), identity());
+            let (sock, peer) = (bind().await, bind().await);
+            let alone = dtls_end(
+                sock,
+                peer.local_addr().expect("peer"),
+                dtls(&one, &two, DtlsRole::Client),
+                440.0,
+            );
+            let far = alone.session.far_end();
+            let waiters: Vec<_> = (0..2)
+                .map(|_| {
+                    let far = far.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            far.lost(Stream::Audio).await;
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                })
+                .collect();
+            let hammers: Vec<_> = (0..4)
+                .map(|_| {
+                    let far = far.clone();
+                    let params = dtls_params(&one, &two, DtlsRole::Server);
+                    tokio::task::spawn_blocking(move || {
+                        for _ in 0..2_000 {
+                            far.rehandshake(Stream::Audio, params.clone()).ok();
+                            far.drop_keys(Stream::Audio).ok();
+                        }
+                    })
+                })
+                .collect();
+            let finished = time::timeout(Duration::from_secs(20), async {
+                for hammer in hammers {
+                    hammer.await.expect("hammer");
+                }
+            })
+            .await;
+            for waiter in waiters {
+                waiter.abort();
+            }
+            finished.is_ok()
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert!(finished, "start, stop and report wedged against a waiter");
     }
 
     #[tokio::test]

@@ -605,6 +605,22 @@ impl ChatBackend for TeamsBackend {
     }
 
     #[cfg(feature = "calls")]
+    fn local_video(&self, call: &CallId) -> Option<snak_chat::VideoFrame> {
+        let picture = self.calls.local_picture(call)?;
+        Some(snak_chat::VideoFrame {
+            width: picture.width,
+            height: picture.height,
+            bgra: picture.bgra,
+            sequence: picture.sequence,
+        })
+    }
+
+    #[cfg(feature = "calls")]
+    fn set_camera<'a>(&'a self, call: &'a CallId, on: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.calls.set_camera(call, on).await })
+    }
+
+    #[cfg(feature = "calls")]
     fn place_call<'a>(&'a self, conversation: &'a ConversationId) -> BoxFuture<'a, CallId> {
         Box::pin(async move {
             let (callee, with) = self.callee(conversation)?;

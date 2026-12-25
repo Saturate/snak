@@ -13,12 +13,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use reqwest::Url;
+use snak_calls::camera::CameraSource;
 use snak_calls::decode::{DecodingSink, LatestPicture, Picture};
 use snak_calls::devices::{EchoReference, Microphone, Speaker};
+use snak_calls::encode::EncoderSettings;
 use snak_calls::ice::{self, IceAgent, IceCandidate, IceCredentials};
 use snak_calls::media::{
-    AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, ToneSource, VideoConfig,
-    VideoSink, VideoSource, VideoTransport,
+    AudioSink, AudioSource, MediaSession, SessionConfig, SilenceSource, SwitchedSource, ToneSource,
+    VideoConfig, VideoSink, VideoSwitch, VideoTransport,
 };
 use snak_calls::sdp;
 use snak_calls::srtp::{self, SrtpKeyingMaterial};
@@ -95,6 +97,9 @@ struct Active {
     echo: EchoReference,
     heard: Arc<AtomicU64>,
     video: Option<LocalVideo>,
+    /// The answer took video and its ICE connected, so the session sends
+    /// whatever the camera switch holds.
+    video_up: bool,
     /// The audio SSRC our offer advertised, if it advertised one.
     audio_ssrc: Option<u32>,
 }
@@ -122,6 +127,9 @@ struct LocalVideo {
     picture: LatestPicture,
     /// First SSRC of the range our offer advertised for video.
     ssrc: u32,
+    /// Empty until the user turns the camera on.
+    camera: VideoSwitch<CameraSource>,
+    self_view: LatestPicture,
 }
 
 #[derive(Default)]
@@ -164,17 +172,6 @@ impl VideoSink for VideoTee {
             decoder.show(unit);
         }
     }
-}
-
-/// Sends no video until there is a camera and an encoder.
-struct NoCamera;
-
-impl VideoSource for NoCamera {
-    fn next_access_unit(&mut self) -> Option<snak_calls::media::VideoFrame> {
-        None
-    }
-
-    fn request_keyframe(&mut self) {}
 }
 
 /// Counts frames loud enough to be someone talking (or the echo of our tone).
@@ -364,6 +361,8 @@ impl CallControl {
                     seen: Arc::default(),
                     picture: LatestPicture::default(),
                     ssrc: video_ssrc,
+                    camera: VideoSwitch::default(),
+                    self_view: LatestPicture::default(),
                 };
                 (offer.sdp, audio_key, Some(video), Some(audio_ssrc))
             }
@@ -402,6 +401,7 @@ impl CallControl {
                 echo: EchoReference::default(),
                 heard: Arc::new(AtomicU64::new(0)),
                 video,
+                video_up: false,
                 audio_ssrc,
             });
         }
@@ -525,15 +525,14 @@ impl CallControl {
                 .as_ref()
                 .filter(|a| a.id == id)
                 .ok_or("call went away")?;
-            let local_video = active.video.as_ref().map(|v| {
-                (
-                    v.socket.clone(),
-                    v.ice.clone(),
-                    v.key.clone(),
-                    v.seen.clone(),
-                    v.picture.clone(),
-                    v.ssrc,
-                )
+            let local_video = active.video.as_ref().map(|v| LocalVideoParts {
+                socket: v.socket.clone(),
+                ice: v.ice.clone(),
+                key: v.key.clone(),
+                seen: v.seen.clone(),
+                picture: v.picture.clone(),
+                ssrc: v.ssrc,
+                camera: v.camera.source(),
             });
             (
                 active.tone,
@@ -549,6 +548,7 @@ impl CallControl {
             Some(local) => connect_video(local, answer).await,
             None => None,
         };
+        let video_up = video.is_some();
         let speaker_echo = echo.clone();
         let speaker = tokio::task::spawn_blocking(move || Speaker::open(speaker_echo))
             .await
@@ -592,6 +592,7 @@ impl CallControl {
             let Some(active) = active.as_mut().filter(|a| a.id == id) else {
                 return Err("call went away".into());
             };
+            active.video_up = video_up;
             active.install_media(media);
             active.with.clone()
         };
@@ -620,6 +621,9 @@ impl CallControl {
                 "call: media stopped"
             );
             if let Some(video) = &active.video {
+                if let Some(camera) = video.camera.replace(None) {
+                    log_camera(&camera);
+                }
                 tracing::info!(
                     packets = stats.video_packets_received,
                     frames = video.seen.frames.load(Ordering::Relaxed),
@@ -665,6 +669,70 @@ impl CallControl {
             open_microphone(&active.microphone, &active.echo);
         }
         Ok(())
+    }
+
+    /// Opens the camera into the call's video, or closes it. Only a call
+    /// whose answer took video can carry it: adding video to a call that
+    /// started without would need a new offer and answer (renegotiation),
+    /// which Snak doesn't do.
+    pub(crate) async fn set_camera(&self, id: &CallId, on: bool) -> Result<(), ChatError> {
+        let (switch, self_view) = {
+            let active = lock(&self.active);
+            let active = active
+                .as_ref()
+                .filter(|a| &a.id == id)
+                .ok_or_else(|| other("no such call"))?;
+            let Some(video) = active.video.as_ref() else {
+                return Err(other(if offer_video() {
+                    "this call was set up without video, so the camera can't join it"
+                } else {
+                    "video in calls is off: start Snak with SNAK_CALL_VIDEO=1 and place a new call"
+                }));
+            };
+            if !active.video_up {
+                return Err(other(if active.stage == Stage::Connected {
+                    "the other side didn't take video in this call, so the camera can't join it"
+                } else {
+                    "the camera can be turned on once the call connects"
+                }));
+            }
+            (video.camera.clone(), video.self_view.clone())
+        };
+        if !on {
+            if let Some(camera) = switch.replace(None) {
+                log_camera(&camera);
+            }
+            self_view.clear();
+            return Ok(());
+        }
+        if switch.is_on() {
+            return Ok(());
+        }
+        let preview = self_view.clone();
+        let camera = tokio::task::spawn_blocking(move || CameraSource::open_default(Some(preview)))
+            .await
+            .map_err(|_| other("camera thread failed"))?
+            .map_err(|e| {
+                tracing::warn!("call: camera did not open");
+                other(e.to_string())
+            })?;
+        let still_on = lock(&self.active).as_ref().is_some_and(|a| &a.id == id);
+        if !still_on {
+            return Err(other("the call ended"));
+        }
+        switch.replace(Some(camera));
+        tracing::info!("call: camera on");
+        Ok(())
+    }
+
+    /// What the user's own camera sends, while it is on.
+    pub(crate) fn local_picture(&self, id: &CallId) -> Option<Picture> {
+        let active = lock(&self.active);
+        let video = active.as_ref().filter(|a| &a.id == id)?.video.as_ref()?;
+        if !video.camera.is_on() {
+            return None;
+        }
+        video.self_view.get()
     }
 
     pub(crate) fn remote_picture(&self, id: &CallId) -> Option<Picture> {
@@ -717,6 +785,19 @@ impl RemoteMedia {
     }
 }
 
+fn log_camera(camera: &CameraSource) {
+    let stats = camera.stats();
+    tracing::info!(
+        captured = stats.captured,
+        replaced = stats.replaced,
+        encoded = stats.encoded,
+        unusable = stats.unusable,
+        grab_errors = stats.grab_errors,
+        failed = camera.failed(),
+        "call: camera off"
+    );
+}
+
 /// A second socket for the video m-line, with its host candidates.
 async fn open_video_socket() -> Result<(UdpSocket, Vec<IceCandidate>), ChatError> {
     let socket = UdpSocket::bind("0.0.0.0:0")
@@ -767,26 +848,58 @@ impl RemoteVideo {
 
     fn wrapping(&self) -> Wrapping {
         if self.format.microsoft_svc {
-            Wrapping::MicrosoftSvc(SvcConfig::default())
+            Wrapping::MicrosoftSvc(svc_layout(EncoderSettings::CALL))
         } else {
             Wrapping::Plain
         }
     }
 }
 
+/// The stream layout an X-H264UC peer is told about, matching what the
+/// camera's encoder sends.
+fn svc_layout(settings: EncoderSettings) -> SvcConfig {
+    let width = u16::try_from(settings.width).unwrap_or(u16::MAX);
+    let height = u16::try_from(settings.height).unwrap_or(u16::MAX);
+    SvcConfig {
+        coded_width: width,
+        coded_height: height,
+        display_width: width,
+        display_height: height,
+        bitrate: settings.bitrate_bps,
+        fps_idx: match settings.frame_rate {
+            0..=9 => 0,
+            10..=13 => 1,
+            14..=20 => 2,
+            21..=27 => 3,
+            _ => 4,
+        },
+        constrained_baseline: true,
+    }
+}
+
+/// What [`connect_video`] needs from our side of the video m-line.
+struct LocalVideoParts {
+    socket: Arc<UdpSocket>,
+    ice: IceCredentials,
+    key: SrtpKeyingMaterial,
+    seen: Arc<VideoCounts>,
+    picture: LatestPicture,
+    ssrc: u32,
+    camera: SwitchedSource<CameraSource>,
+}
+
 /// Runs ICE on the video socket and builds the video half of the session.
 /// Any failure leaves the call audio-only rather than ending it.
-async fn connect_video(
-    (socket, local_ice, local_key, seen, picture, ssrc): (
-        Arc<UdpSocket>,
-        IceCredentials,
-        SrtpKeyingMaterial,
-        Arc<VideoCounts>,
-        LatestPicture,
-        u32,
-    ),
-    answer: &str,
-) -> Option<VideoConfig> {
+async fn connect_video(local: LocalVideoParts, answer: &str) -> Option<VideoConfig> {
+    let LocalVideoParts {
+        socket,
+        ice: local_ice,
+        key: local_key,
+        seen,
+        picture,
+        ssrc,
+        camera,
+    } = local;
     let Some(remote) = RemoteVideo::from_sdp(answer) else {
         tracing::debug!("call: answer has no usable video");
         return None;
@@ -812,7 +925,7 @@ async fn connect_video(
         mtu: video::DEFAULT_MTU,
         local_key,
         remote_key: remote.key,
-        source: Box::new(NoCamera),
+        source: Box::new(camera),
         sink: Box::new(VideoTee {
             counts: CountingSink { seen },
             decoder,
@@ -1002,14 +1115,38 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         .expect("key")
     }
 
-    async fn test_active(id: &CallId) -> Active {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    async fn test_socket() -> Arc<UdpSocket> {
+        Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"))
+    }
+
+    async fn test_video() -> LocalVideo {
+        LocalVideo {
+            socket: test_socket().await,
+            ice: IceCredentials {
+                ufrag: "vu".into(),
+                pwd: "vp".into(),
+            },
+            key: test_key(),
+            seen: Arc::default(),
+            picture: LatestPicture::default(),
+            ssrc: 7,
+            camera: VideoSwitch::default(),
+            self_view: LatestPicture::default(),
+        }
+    }
+
+    async fn test_call(
+        id: &CallId,
+        stage: Stage,
+        video: Option<LocalVideo>,
+        video_up: bool,
+    ) -> Active {
         Active {
             id: id.clone(),
             with: "Someone".into(),
             tone: false,
-            stage: Stage::Ringing,
-            socket: Arc::new(socket),
+            stage,
+            socket: test_socket().await,
             local_key: test_key(),
             local_ice: IceCredentials {
                 ufrag: "u".into(),
@@ -1021,15 +1158,15 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
             microphone: MicSlot::default(),
             echo: EchoReference::default(),
             heard: Arc::new(AtomicU64::new(0)),
-            video: None,
+            video,
+            video_up,
             audio_ssrc: None,
         }
     }
 
     #[tokio::test]
     async fn a_mute_while_media_was_starting_is_applied_once_it_runs() {
-        let mut active = test_active(&CallId("c1".into())).await;
-        active.stage = Stage::Connecting;
+        let mut active = test_call(&CallId("c1".into()), Stage::Connecting, None, false).await;
         let media = MediaSession::start(
             SessionConfig {
                 socket: active.socket.clone(),
@@ -1060,11 +1197,61 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         let (tx, mut rx) = mpsc::channel(4);
         control.set_events(tx);
         let id = CallId("c1".into());
-        *lock(&control.active) = Some(test_active(&id).await);
+        *lock(&control.active) = Some(test_call(&id, Stage::Ringing, None, false).await);
         assert!(control.finish(&CallId("other".into())).await.is_none());
         assert!(lock(&control.active).is_some());
         control.finish(&id).await;
         assert!(lock(&control.active).is_none());
         assert!(matches!(rx.recv().await, Some(Event::CallEnded(ref c)) if *c == id));
+    }
+
+    #[tokio::test]
+    async fn the_camera_needs_a_call_whose_answer_took_video() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        assert!(control.set_camera(&id, true).await.is_err());
+
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, None, false).await);
+        let error = control
+            .set_camera(&id, true)
+            .await
+            .expect_err("no video m-line");
+        assert!(error.to_string().contains("video"), "{error}");
+
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Ringing, Some(video), false).await);
+        let error = control
+            .set_camera(&id, true)
+            .await
+            .expect_err("still ringing");
+        assert!(error.to_string().contains("connects"), "{error}");
+
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), false).await);
+        let error = control
+            .set_camera(&id, true)
+            .await
+            .expect_err("answer declined video");
+        assert!(error.to_string().contains("didn't take video"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn turning_a_camera_off_that_never_came_on_is_fine() {
+        let control = CallControl::default();
+        let id = CallId("c1".into());
+        let video = test_video().await;
+        *lock(&control.active) = Some(test_call(&id, Stage::Connected, Some(video), true).await);
+        control.set_camera(&id, false).await.expect("off");
+        assert!(control.local_picture(&id).is_none());
+    }
+
+    #[test]
+    fn an_x_h264uc_peer_is_told_the_size_the_encoder_sends() {
+        let layout = svc_layout(EncoderSettings::CALL);
+        assert_eq!((layout.coded_width, layout.coded_height), (640, 360));
+        assert_eq!((layout.display_width, layout.display_height), (640, 360));
+        assert_eq!(layout.bitrate, 600_000);
+        assert_eq!(layout.fps_idx, 4);
+        assert!(layout.constrained_baseline);
     }
 }

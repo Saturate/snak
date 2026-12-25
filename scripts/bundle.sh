@@ -62,6 +62,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Snak uses the microphone for calls.</string>
+  <key>NSCameraUsageDescription</key><string>Snak uses the camera for video calls, only while you turn it on.</string>
 </dict>
 </plist>
 PLIST

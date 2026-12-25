@@ -14,7 +14,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |
 | Capture incoming-call pushes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_CALL_DUMP=<abs dir> SNAK_LOG=snak_teams=debug`; shapes go to the log as `call push`, full bodies to owner-only files in the dir, never into the repo |
-| Offer video in Teams calls (unproven live), real account only | `SNAK_CALL_VIDEO=1 cargo run -p snak-app --features calls` |
+| Offer video in Teams calls and send the camera once turned on (unproven live), real account only | `SNAK_CALL_VIDEO=1 cargo run -p snak-app --features calls` |
 | MCP server over the user's Teams session | `snak --stdio` (`crates/snak-mcp`) |
 | Changeset | `changesetter add --package default --bump patch\|minor -m "..."`; `--no-bump` for CI, tooling and docs |
 

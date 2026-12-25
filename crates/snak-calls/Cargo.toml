@@ -25,3 +25,4 @@ tokio = { version = "1", features = ["net", "time", "rt", "sync", "macros"] }
 [features]
 devices = ["snak-media/devices"]
 h264 = ["snak-media/h264"]
+camera = ["snak-media/camera"]

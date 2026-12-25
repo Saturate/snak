@@ -29,8 +29,8 @@ use crate::rtp;
 use crate::srtp::{self, SrtpContext, SrtpKeyingMaterial};
 use crate::video::{self, Depacketizer, Packetizer, Wrapping};
 pub use snak_media::{
-    AudioSink, AudioSource, ChannelSink, NullSink, SAMPLE_RATE_HZ, SilenceSource, ToneSource,
-    VideoFrame, VideoSink, VideoSource,
+    AudioSink, AudioSource, ChannelSink, NullSink, SAMPLE_RATE_HZ, SilenceSource, SwitchedSource,
+    ToneSource, VideoFrame, VideoSink, VideoSource, VideoSwitch,
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(rtp::PACKET_INTERVAL_MS);

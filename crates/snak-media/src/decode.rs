@@ -33,8 +33,12 @@ impl LatestPicture {
         lock(&self.0).clone()
     }
 
-    fn set(&self, picture: Picture) {
+    pub(crate) fn set(&self, picture: Picture) {
         *lock(&self.0) = Some(picture);
+    }
+
+    pub fn clear(&self) {
+        *lock(&self.0) = None;
     }
 }
 

@@ -43,6 +43,8 @@ pub struct TeamsClient {
     me: Me,
     /// Sign-out epoch this client started under; see `store::epoch`.
     store_epoch: u64,
+    /// What the push loop replies to Teams' acceptance of a placed call.
+    pub(crate) acceptance_reply: std::sync::Arc<crate::trouter::AcceptanceReply>,
 }
 
 impl TeamsClient {
@@ -55,6 +57,7 @@ impl TeamsClient {
             region: String::new(),
             partition: String::new(),
             store_epoch: login.epoch,
+            acceptance_reply: Default::default(),
             me: Me {
                 id: String::new(),
                 display_name: None,
@@ -98,6 +101,7 @@ impl TeamsClient {
                 user_principal_name: None,
             },
             store_epoch: 0,
+            acceptance_reply: Default::default(),
         }
     }
 

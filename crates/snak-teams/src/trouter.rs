@@ -199,21 +199,50 @@ impl PushSession {
 /// `3:::` frame is built the way Trouter sends it and read by the same code.
 #[cfg(all(test, feature = "calls"))]
 pub(crate) fn relayed_for_tests(url: &str, body: &Value, gzip: bool) -> Vec<PushEvent> {
+    relayed_with_replies_for_tests(url, &json!({}), body, gzip, &AcceptanceReply::default()).0
+}
+
+/// [`relayed_for_tests`] with `headers` on the relayed request and
+/// `acceptance` as the client's, returning the `3:::` responses the push
+/// loop sends back too, each with its `body` parsed.
+#[cfg(all(test, feature = "calls"))]
+pub(crate) fn relayed_with_replies_for_tests(
+    url: &str,
+    headers: &Value,
+    body: &Value,
+    gzip: bool,
+    acceptance: &AcceptanceReply,
+) -> (Vec<PushEvent>, Vec<Value>) {
     use std::io::Write;
-    let (body, headers) = if gzip {
+    let mut headers = headers.clone();
+    let body = if gzip {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let written = encoder.write_all(body.to_string().as_bytes());
         let compressed = written.and_then(|()| encoder.finish()).unwrap_or_default();
-        (
-            BASE64_STANDARD.encode(compressed),
-            json!({ CONTENT_ENCODING: "gzip" }),
-        )
+        headers[CONTENT_ENCODING] = json!("gzip");
+        BASE64_STANDARD.encode(compressed)
     } else {
-        (body.to_string(), json!({}))
+        body.to_string()
     };
     let request =
         json!({ "id": 1, "method": "POST", "url": url, "headers": headers, "body": body });
-    handle_frame(&format!("3:::{request}")).events
+    let handled = handle_frame_with(&format!("3:::{request}"), acceptance);
+    let replies = handled
+        .replies
+        .iter()
+        .filter_map(|r| r.strip_prefix("3:::"))
+        .filter_map(|r| serde_json::from_str::<Value>(r).ok())
+        .map(|mut r| {
+            let body = r
+                .get("body")
+                .and_then(Value::as_str)
+                .and_then(|b| serde_json::from_str(b).ok())
+                .unwrap_or(Value::Null);
+            r["body"] = body;
+            r
+        })
+        .collect();
+    (handled.events, replies)
 }
 
 /// What the push loop makes of a call push to the calling registration:
@@ -474,7 +503,7 @@ impl Link {
             return Ok(SessionEnd::ReceiverGone);
         }
         if let Some(frame) = pending
-            && let Some(end) = deliver(&mut ws, tx, frame).await?
+            && let Some(end) = deliver(&mut ws, tx, &client.acceptance_reply, frame).await?
         {
             return Ok(end);
         }
@@ -492,7 +521,7 @@ impl Link {
                         Some(Err(e)) => return Err(CoreError::Push(format!("receive: {e}"))),
                         Some(Ok(frame)) => frame,
                     };
-                    if let Some(end) = deliver(&mut ws, tx, frame).await? {
+                    if let Some(end) = deliver(&mut ws, tx, &client.acceptance_reply, frame).await? {
                         return Ok(end);
                     }
                 }
@@ -789,6 +818,7 @@ async fn send(ws: &mut Socket, text: &str) -> Result<()> {
 async fn deliver(
     ws: &mut Socket,
     tx: &mpsc::Sender<PushEvent>,
+    acceptance: &AcceptanceReply,
     frame: WsMessage,
 ) -> Result<Option<SessionEnd>> {
     let text = match frame {
@@ -797,7 +827,7 @@ async fn deliver(
         // tungstenite answers pings itself.
         _ => return Ok(None),
     };
-    let handled = handle_frame(&text);
+    let handled = handle_frame_with(&text, acceptance);
     for reply in &handled.replies {
         send(ws, reply).await?;
     }
@@ -859,7 +889,66 @@ struct Handled {
     close: Option<String>,
 }
 
+/// The reply to Teams' acceptance of the call being placed: set by the
+/// call control while a placed call waits to be accepted, and taken by
+/// the push loop for the first acceptance that comes. Any other push to
+/// a call callback, or an acceptance with nothing set, gets a bare 200.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(feature = "calls"),
+    allow(dead_code, reason = "only placed calls set or take it")
+)]
+pub(crate) struct AcceptanceReply(std::sync::Mutex<Option<Value>>);
+
+#[cfg(feature = "calls")]
+impl AcceptanceReply {
+    pub(crate) fn expect(&self, body: Value) {
+        *self.lock() = Some(body);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.lock().take();
+    }
+
+    fn take(&self) -> Option<Value> {
+        self.lock().take()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Value>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The headers of a push the web client's reply repeats, in its spelling.
+#[cfg(feature = "calls")]
+const ECHOED_HEADERS: [&str; 4] = [
+    "X-Microsoft-Skype-Chain-ID",
+    "X-Microsoft-Skype-Message-ID",
+    "MS-CV",
+    "trouter-request",
+];
+
+#[cfg(feature = "calls")]
+fn echoed_headers(request: &Value) -> Value {
+    Value::Object(
+        ECHOED_HEADERS
+            .iter()
+            .filter_map(|name| {
+                let value = header(request, name)?;
+                Some(((*name).to_string(), Value::String(value.to_string())))
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
 fn handle_frame(text: &str) -> Handled {
+    handle_frame_with(text, &AcceptanceReply::default())
+}
+
+fn handle_frame_with(text: &str, acceptance: &AcceptanceReply) -> Handled {
+    #[cfg(not(feature = "calls"))]
+    let _ = acceptance;
     let mut handled = Handled::default();
     match parse_frame(text) {
         Frame::Heartbeat => handled.replies.push("2::".into()),
@@ -897,21 +986,37 @@ fn handle_frame(text: &str) -> Handled {
             };
             // Each `3:::` frame is an HTTP request relayed from a backend;
             // without a 200 the sender sees a 504 and retries (per ost).
-            if let Some(id) = request.get("id").and_then(Value::as_i64) {
-                let response = json!({ "id": id, "status": 200 });
-                handled.replies.push(format!("3:::{response}"));
-            }
+            let id = request.get("id").and_then(Value::as_i64);
             let body = request.get("body");
             let url = request.get("url").and_then(Value::as_str);
             let to_calls = url.is_some_and(|url| url.contains(CALL_REGISTRATION.2));
             #[cfg(feature = "calls")]
             if url.is_some_and(crate::calls::is_callback_url) {
-                let signal = call_push_body(&request)
+                let decoded = call_push_body(&request);
+                let reply = decoded
                     .as_ref()
-                    .and_then(crate::calls::parse_call_signal);
+                    .filter(|body| body.get("callAcceptance").is_some())
+                    .and_then(|_| acceptance.take());
+                if let Some(id) = id {
+                    let response = match reply {
+                        Some(body) => json!({
+                            "id": id,
+                            "status": 200,
+                            "headers": echoed_headers(&request),
+                            "body": body.to_string(),
+                        }),
+                        None => json!({ "id": id, "status": 200 }),
+                    };
+                    handled.replies.push(format!("3:::{response}"));
+                }
+                let signal = decoded.as_ref().and_then(crate::calls::parse_call_signal);
                 tracing::debug!(known = signal.is_some(), "call callback");
                 handled.events.extend(signal.map(PushEvent::CallSignal));
                 return handled;
+            }
+            if let Some(id) = id {
+                let response = json!({ "id": id, "status": 200 });
+                handled.replies.push(format!("3:::{response}"));
             }
             if to_calls {
                 let decoded = call_push_body(&request);
@@ -1680,6 +1785,61 @@ mod tests {
             handled.events.as_slice(),
             [PushEvent::CallSignal(crate::calls::CallSignal::Ended(_))]
         ));
+    }
+
+    #[cfg(feature = "calls")]
+    #[test]
+    fn an_acceptance_is_acknowledged_in_the_reply_to_its_push_only_when_one_is_expected() {
+        let request = json!({
+            "id": 8,
+            "url": "//x.invalid/v4/f/abc/callAgent/ep/0123abcd/call/acceptance/",
+            "headers": {
+                "X-Microsoft-Skype-Chain-ID": "chain-1",
+                "x-microsoft-skype-message-id": "message-1",
+                "ms-cv": "cv-1",
+                "trouter-request": "request-1",
+                "x-other": "not echoed",
+            },
+            "body": json!({ "callAcceptance": { "mediaContent": { "blob": "v=0" } } }).to_string(),
+        });
+        let frame = format!("3:::{request}");
+        let acceptance = AcceptanceReply::default();
+        let bare = handle_frame_with(&frame, &acceptance);
+        assert_eq!(
+            bare.replies,
+            [format!("3:::{}", json!({ "id": 8, "status": 200 }))]
+        );
+        assert!(matches!(
+            bare.events.as_slice(),
+            [PushEvent::CallSignal(crate::calls::CallSignal::Accepted(_))]
+        ));
+
+        acceptance.expect(json!({ "callAcceptanceAcknowledgement": { "links": {} } }));
+        let handled = handle_frame_with(&frame, &acceptance);
+        let [reply] = handled.replies.as_slice() else {
+            panic!("one reply");
+        };
+        let reply: Value = serde_json::from_str(reply.trim_start_matches("3:::")).expect("JSON");
+        assert_eq!(reply["id"], 8);
+        assert_eq!(reply["status"], 200);
+        assert_eq!(
+            reply["headers"],
+            json!({
+                "X-Microsoft-Skype-Chain-ID": "chain-1",
+                "X-Microsoft-Skype-Message-ID": "message-1",
+                "MS-CV": "cv-1",
+                "trouter-request": "request-1",
+            })
+        );
+        let body: Value =
+            serde_json::from_str(reply["body"].as_str().expect("a body")).expect("JSON body");
+        assert!(body["callAcceptanceAcknowledgement"]["links"].is_object());
+        let again = handle_frame_with(&frame, &acceptance);
+        assert_eq!(
+            again.replies,
+            [format!("3:::{}", json!({ "id": 8, "status": 200 }))],
+            "only the first acceptance is acknowledged"
+        );
     }
 
     #[cfg(feature = "calls")]

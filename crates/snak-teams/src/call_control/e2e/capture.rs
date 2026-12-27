@@ -4,14 +4,17 @@
 
 //! A call as the Teams web client lived it: the call-control requests from
 //! a browser HAR with the answers Teams gave, the pushes Teams sent to the
-//! client's callback links (the same HAR's Trouter websocket frames), and
-//! the call pushes Snak's Trouter saved (`pushes/*.json`, as
-//! `SNAK_CALL_DUMP` writes them).
+//! client's callback links (the same HAR's Trouter websocket frames) with
+//! what the client replied, and the call pushes Snak's Trouter saved
+//! (`pushes/*.json`, as `SNAK_CALL_DUMP` writes them; a placed call has
+//! none).
 //!
-//! A real capture is read from [`CAPTURE_ENV`] and never leaves memory.
-//! The synthetic one under `tests/fixtures/call-capture` has the real one's
-//! structure with placeholder values; its renegotiation offers carry an
-//! SDES key on audio, which the real ones (DTLS only) lacked.
+//! A real capture is read from [`CAPTURE_ENV`] or [`PLACED_CAPTURE_ENV`]
+//! and never leaves memory. The synthetic ones under `tests/fixtures/` have
+//! the real ones' structure with placeholder values: `call-capture` an
+//! answered call, whose renegotiation offers carry an SDES key on audio,
+//! which the real ones (DTLS only) lacked; `placed-call-capture` a sound
+//! test call the web client placed and hung up.
 //!
 //! Everything this module reports names fields, kinds and counts, never a
 //! value, so its output can be pasted into an issue.
@@ -30,6 +33,9 @@ use super::fake_teams::{FLIGHTPROXY_HOST, Request, Scripted};
 use crate::trouter::{EVT_ANSWERED_ELSEWHERE, EVT_CALL_ENDED, EVT_INCOMING_CALL};
 
 pub(crate) const CAPTURE_ENV: &str = "SNAK_CALL_CAPTURE";
+pub(crate) const PLACED_CAPTURE_ENV: &str = "SNAK_PLACED_CALL_CAPTURE";
+/// Where every FlightProxy region lives, `api-emea.` and the like.
+const FLIGHTPROXY_DOMAIN: &str = ".flightproxy.teams.microsoft.com";
 const CONTENT_ENCODING: &str = "x-microsoft-skype-content-encoding";
 const COMPARED_HEADER_PREFIXES: [&str; 3] = ["x-microsoft-skype-", "ms-teams-", "x-ms-"];
 
@@ -37,15 +43,25 @@ pub(crate) fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/call-capture")
 }
 
+pub(crate) fn placed_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/placed-call-capture")
+}
+
 /// What a call-control request does, told from its method, path and body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
+    /// The `epconv` POST that places a call.
+    Place,
+    /// Adds the callee to a placed call's conversation.
+    Add,
     Progress,
     Attach,
     EndpointState,
     Accept,
     EndpointMetadata,
     ParticipantProperties,
+    /// Media channel parameters, through the media controller's proxy.
+    ChannelParameters,
     Answer,
     KeepAlive,
     Leave,
@@ -57,13 +73,16 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) const COMPARED: [Kind; 11] = [
+    pub(crate) const COMPARED: [Kind; 14] = [
+        Kind::Place,
+        Kind::Add,
         Kind::Progress,
         Kind::Attach,
         Kind::EndpointState,
         Kind::Accept,
         Kind::EndpointMetadata,
         Kind::ParticipantProperties,
+        Kind::ChannelParameters,
         Kind::Answer,
         Kind::KeepAlive,
         Kind::Leave,
@@ -75,6 +94,9 @@ impl Kind {
         let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         let conversation = path.contains("/conv/");
         match (method, last) {
+            ("POST", "epconv") => Kind::Place,
+            ("POST", "add") if conversation => Kind::Add,
+            ("POST", _) if path.contains("/mcProxy/") => Kind::ChannelParameters,
             ("POST", "progress") => Kind::Progress,
             ("POST", "attach") => Kind::Attach,
             ("POST", "accept") => Kind::Accept,
@@ -116,6 +138,20 @@ pub(crate) struct Step {
 pub(crate) struct Callback {
     /// The link's name, e.g. `call/mediaRenegotiation`.
     pub(crate) name: String,
+    /// The link as Trouter relayed it, which may lack a scheme.
+    pub(crate) url: String,
+    /// The relayed request's headers, but how its body was encoded.
+    pub(crate) headers: Value,
+    pub(crate) body: Value,
+    /// What the client replied with, when its reply had a body.
+    pub(crate) reply: Option<Reply>,
+}
+
+/// A client's reply to a relayed request.
+#[derive(Debug, Clone)]
+pub(crate) struct Reply {
+    /// Its header names, lowercased.
+    pub(crate) headers: BTreeSet<String>,
     pub(crate) body: Value,
 }
 
@@ -149,14 +185,27 @@ impl Capture {
             .ok_or("the .har has no log.entries")?;
         let steps: Vec<Step> = entries.iter().filter_map(step).collect();
         let callbacks = callbacks(entries);
+        let placed = steps.iter().any(|s| s.kind == Kind::Place);
         let call_id = steps
             .iter()
             .find(|s| s.kind == Kind::Attach)
             .and_then(|s| s.response.pointer("/debugContent/callId"))
             .and_then(Value::as_str)
-            .ok_or("the .har has no attach naming its call")?
-            .to_string();
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("pushes"))
+            .map(str::to_string);
+        let call_id = match call_id {
+            Some(id) => id,
+            None if placed => String::new(),
+            None => return Err("the .har has no attach naming its call".into()),
+        };
+        let pushes_dir = dir.join("pushes");
+        if placed && !pushes_dir.exists() {
+            return Ok(Self {
+                steps,
+                callbacks,
+                pushes: Vec::new(),
+            });
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(pushes_dir)
             .map_err(|e| format!("cannot list the pushes: {}", e.kind()))?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
@@ -296,11 +345,12 @@ fn step(entry: &Value) -> Option<Step> {
         return None;
     }
     let url = Url::parse(request.get("url")?.as_str()?).ok()?;
-    if url.host_str() != Some(FLIGHTPROXY_HOST) {
+    let host = url.host_str()?;
+    if host != FLIGHTPROXY_HOST && !host.ends_with(FLIGHTPROXY_DOMAIN) {
         return None;
     }
     let path = url.path().to_string();
-    if !(path.contains("/cc/v1/") || path.contains("/conv/")) {
+    if !(path.contains("/cc/v1/") || path.contains("/conv/") || path.ends_with("/epconv")) {
         return None;
     }
     let body = json_text(request.pointer("/postData/text"));
@@ -318,15 +368,42 @@ fn step(entry: &Value) -> Option<Step> {
     })
 }
 
+/// The replies with a body the client gave relayed requests, by request
+/// id, on one websocket.
+fn replies(messages: &[Value]) -> std::collections::BTreeMap<i64, Reply> {
+    messages
+        .iter()
+        .filter(|m| m.get("type").and_then(Value::as_str) == Some("send"))
+        .filter_map(|m| {
+            let frame = m.get("data")?.as_str()?.strip_prefix("3:::")?;
+            let frame: Value = serde_json::from_str(frame).ok()?;
+            let body = serde_json::from_str(frame.get("body")?.as_str()?).ok()?;
+            let headers = frame
+                .get("headers")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect();
+            Some((frame.get("id")?.as_i64()?, Reply { headers, body }))
+        })
+        .collect()
+}
+
 /// Pushes Trouter delivered to the web client's `/callAgent/` links, in
 /// the order they came.
 fn callbacks(entries: &[Value]) -> Vec<Callback> {
     let mut found: Vec<(f64, Callback)> = entries
         .iter()
         .filter_map(|e| e.get("_webSocketMessages")?.as_array())
-        .flatten()
-        .filter(|m| m.get("type").and_then(Value::as_str) == Some("receive"))
-        .filter_map(|m| {
+        .flat_map(|messages| {
+            let replies = replies(messages);
+            messages
+                .iter()
+                .filter(|m| m.get("type").and_then(Value::as_str) == Some("receive"))
+                .map(move |m| (m, replies.clone()))
+        })
+        .filter_map(|(m, replies)| {
             let frame = m.get("data")?.as_str()?.strip_prefix("3:::")?;
             let frame: Value = serde_json::from_str(frame).ok()?;
             let url = frame.get("url")?.as_str()?;
@@ -353,7 +430,30 @@ fn callbacks(entries: &[Value]) -> Vec<Callback> {
                 other => other.clone(),
             };
             let time = m.get("time").and_then(Value::as_f64).unwrap_or(0.0);
-            Some((time, Callback { name, body }))
+            let reply = frame
+                .get("id")
+                .and_then(Value::as_i64)
+                .and_then(|id| replies.get(&id).cloned());
+            let headers = Value::Object(
+                frame
+                    .get("headers")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(CONTENT_ENCODING))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+            Some((
+                time,
+                Callback {
+                    name,
+                    url: url.to_string(),
+                    headers,
+                    body,
+                    reply,
+                },
+            ))
         })
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));

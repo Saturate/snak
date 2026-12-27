@@ -120,8 +120,8 @@ pub(crate) struct Service {
 pub(crate) struct FakeTeams {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
-    /// Paths of requests read so far, before any was answered.
-    arrived: Arc<Mutex<Vec<String>>>,
+    /// Requests read so far, before any was answered.
+    arrived: Arc<Mutex<Vec<Request>>>,
 }
 
 impl FakeTeams {
@@ -178,16 +178,20 @@ impl FakeTeams {
     /// Waits until a request to `path` has been read, answered or not.
     pub(crate) async fn wait_arrived(&self, path: &str) {
         let started = Instant::now();
-        while !self
-            .arrived
-            .lock()
-            .expect("arrivals")
-            .iter()
-            .any(|p| p == path)
-        {
+        while self.arrival(path).is_none() {
             assert!(started.elapsed() < WAIT, "nothing arrived at {path}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// The first request to `path` read so far, answered or not.
+    pub(crate) fn arrival(&self, path: &str) -> Option<Request> {
+        self.arrived
+            .lock()
+            .expect("arrivals")
+            .iter()
+            .find(|r| r.path == path)
+            .cloned()
     }
 
     /// Waits for the first POST to `path`.
@@ -314,7 +318,7 @@ pub(crate) fn attach_answer(call: &str) -> Value {
 fn serve(
     stream: TcpStream,
     log: &Mutex<Vec<Request>>,
-    arrived: &Mutex<Vec<String>>,
+    arrived: &Mutex<Vec<Request>>,
     service: &Service,
 ) {
     let Ok(mut writer) = stream.try_clone() else {
@@ -370,9 +374,7 @@ fn serve(
         }
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let path_only = path.split('?').next().unwrap_or_default().to_string();
-        arrived.lock().expect("arrivals").push(path_only.clone());
-        let (status, answer) = respond(&method, &path_only, service);
-        log.lock().expect("request log").push(Request {
+        let request = Request {
             method,
             path: path_only,
             host,
@@ -382,6 +384,12 @@ fn serve(
             content_type,
             body,
             at: Instant::now(),
+        };
+        arrived.lock().expect("arrivals").push(request.clone());
+        let (status, answer) = respond(&request.method, &request.path, service);
+        log.lock().expect("request log").push(Request {
+            at: Instant::now(),
+            ..request
         });
         let answer = if answer.is_null() {
             String::new()

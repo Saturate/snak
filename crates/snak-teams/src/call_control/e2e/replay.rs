@@ -116,7 +116,7 @@ pub(crate) fn splice_transport(offer: &str, live: &str) -> String {
     sdp
 }
 
-fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+pub(crate) fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }
 
@@ -142,7 +142,7 @@ fn first_of(teams: &FakeTeams, kind: Kind) -> Option<Request> {
 }
 
 /// Waits for Snak's first request of `kind`; panics naming only the kind.
-async fn wait_kind(teams: &FakeTeams, kind: Kind) -> Request {
+pub(crate) async fn wait_kind(teams: &FakeTeams, kind: Kind) -> Request {
     let started = Instant::now();
     loop {
         if let Some(request) = first_of(teams, kind) {
@@ -345,13 +345,16 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
 /// Shape differences between Snak's requests and the web client's, step
 /// by step, then between the order the steps went in.
 pub(crate) fn report(capture: &Capture, outcome: &Outcome) -> Vec<String> {
+    report_steps(capture, &outcome.requests, &outcome.order)
+}
+
+/// [`report`] for any replay: Snak's `requests`, whose call-control
+/// kinds went in `order`.
+pub(crate) fn report_steps(capture: &Capture, requests: &[Request], order: &[Kind]) -> Vec<String> {
     let mut found = Vec::new();
     for kind in Kind::COMPARED {
         let real = capture.first(kind);
-        let ours = outcome
-            .requests
-            .iter()
-            .find(|r| Kind::of_request(r) == kind);
+        let ours = requests.iter().find(|r| Kind::of_request(r) == kind);
         match (real, ours) {
             (Some(real), Some(ours)) => {
                 found.extend(differences(&format!("{kind:?}"), real, ours));
@@ -362,7 +365,7 @@ pub(crate) fn report(capture: &Capture, outcome: &Outcome) -> Vec<String> {
         }
     }
     let theirs = collapse(&capture.order());
-    let mine = collapse(&outcome.order);
+    let mine = collapse(order);
     if theirs != mine {
         found.push(format!("order: web client {theirs:?}"));
         found.push(format!("order: Snak       {mine:?}"));
@@ -402,7 +405,7 @@ pub(crate) fn collapse(order: &[Kind]) -> Vec<(Kind, usize)> {
 }
 
 /// The differences [`KNOWN_DIFFERENCES`] pins: all but SDP attributes.
-fn known(found: &[String]) -> Vec<String> {
+pub(crate) fn known(found: &[String]) -> Vec<String> {
     found
         .iter()
         .filter(|line| !line.contains(" sdp: section ") || line.contains(" is "))
@@ -414,7 +417,7 @@ fn fixture() -> Capture {
     Capture::load(&fixture_dir()).expect("the committed capture loads")
 }
 
-fn medias(sdp: &str) -> Vec<String> {
+pub(crate) fn medias(sdp: &str) -> Vec<String> {
     sdp_shape(sdp)
         .into_iter()
         .skip(1)

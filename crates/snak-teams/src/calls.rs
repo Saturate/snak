@@ -43,6 +43,16 @@ const HOLOGRAPHIC_CAPABILITIES: u64 = 3;
 const CAUSE_ID_LEN: usize = 8;
 const PARTICIPANT_ID_MAX: usize = 64;
 const REPORT_MODE: &str = "FullInformation";
+/// The web client's `x-ms-migration` on every call request.
+const MIGRATION: &str = "True";
+/// `mids` of the web client's channel parameters: every m-line.
+const ALL_MIDS: &str = "*";
+/// The bandwidth the media path starts from, before it measures any.
+const SEND_SIDE_BANDWIDTH_SEED_BPS: u64 = 500_000;
+/// Where the call is made from when the system locale names no country,
+/// matching the `en-US` Snak speaks as.
+const DEFAULT_CLIENT_LOCATION: &str = "US";
+const LOCALE_VARIABLES: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 
 const RELAY_TOKEN_URL: &str = "https://api.flightproxy.teams.microsoft.com/api/v2/ep/relay/token";
 const DEFAULT_TURN_HOST: &str = "api.flightproxy.teams.microsoft.com";
@@ -129,6 +139,13 @@ pub struct Caller {
     pub display_name: String,
     /// Fresh per call.
     pub participant_id: String,
+    /// Ties every request about one call together, as
+    /// `x-microsoft-skype-chain-id` and an answer's `debugContent.callId`.
+    /// The web client uses the ring's call id; fresh for a placed call.
+    pub chain_id: String,
+    /// Names our media leg in every SDP sent for the call; fresh per call,
+    /// as 32 upper-case hex digits like the web client's.
+    pub media_leg_id: String,
 }
 
 impl Caller {
@@ -137,6 +154,8 @@ impl Caller {
             mri,
             display_name,
             participant_id: random_uuid(),
+            chain_id: random_uuid(),
+            media_leg_id: random_uuid().replace('-', "").to_ascii_uppercase(),
         }
     }
 
@@ -412,6 +431,112 @@ pub fn acceptance_body(video: bool, microphone_on: bool) -> Value {
     })
 }
 
+/// The `mediaContent` of the web client's acceptances and answers: the SDP,
+/// where the call is made from, the media path's starting parameters, and
+/// our media leg.
+fn media_content(caller: &Caller, sdp: &str) -> Value {
+    json!({
+        "blob": sdp,
+        "contentType": SDP_CONTENT_TYPE,
+        "clientLocation": client_location(),
+        "applyChannelParameters": {
+            "multiChannelParameter": { "mids": [ALL_MIDS], "mediaParameter": media_parameter() },
+        },
+        "mediaLegId": caller.media_leg_id,
+    })
+}
+
+/// The channel parameters the web client sends, a JSON document in a
+/// string: the send-side bandwidth estimate to start from.
+fn media_parameter() -> String {
+    json!({ "sendSideBWSeed": { "seedValueBitsPerSec": SEND_SIDE_BANDWIDTH_SEED_BPS } }).to_string()
+}
+
+/// The country the call is made from, which the web client takes from the
+/// browser's locale. Never waits: until [`look_up_system_locale`] has
+/// finished, the system's locale counts as unknown.
+fn client_location() -> String {
+    location_from(
+        LOCALE_VARIABLES.iter().map(|name| std::env::var(name).ok()),
+        || SYSTEM_LOCALE.get().cloned().flatten(),
+    )
+}
+
+/// The user's system locale, once [`look_up_system_locale`] has read it.
+static SYSTEM_LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+/// How long reading the system locale may take before it counts as unknown.
+const SYSTEM_LOCALE_TIMEOUT: Duration = Duration::from_secs(2);
+const SYSTEM_LOCALE_POLL: Duration = Duration::from_millis(20);
+
+/// Reads the system locale once, on a thread of its own, so no request
+/// ever waits on it.
+fn look_up_system_locale() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| SYSTEM_LOCALE.get_or_init(system_locale));
+    });
+}
+
+/// The first locale variable that is set decides, as in POSIX: its
+/// country, or [`DEFAULT_CLIENT_LOCATION`] when it names none (`C`). With
+/// none set, the system's locale (`system`) does the same.
+fn location_from(
+    variables: impl Iterator<Item = Option<String>>,
+    system: impl FnOnce() -> Option<String>,
+) -> String {
+    let locale = variables
+        .flatten()
+        .find(|value| !value.is_empty())
+        .or_else(system);
+    locale
+        .as_deref()
+        .and_then(locale_country)
+        .unwrap_or_else(|| DEFAULT_CLIENT_LOCATION.to_string())
+}
+
+/// The macOS user locale, e.g. `en_NZ`, which GUI apps get no variable
+/// for, read with `defaults` within [`SYSTEM_LOCALE_TIMEOUT`]. Never in
+/// tests, which must not read the user's settings.
+fn system_locale() -> Option<String> {
+    if cfg!(test) || !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut child = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLocale"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < SYSTEM_LOCALE_TIMEOUT => {
+                std::thread::sleep(SYSTEM_LOCALE_POLL);
+            }
+            _ => {
+                child.kill().ok();
+                child.wait().ok();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `fr_FR.UTF-8` or `en-GB` gives the upper-case country, if it has one.
+fn locale_country(locale: &str) -> Option<String> {
+    let tag = locale.split(['.', '@']).next()?;
+    let country = tag.split(['_', '-']).nth(1)?;
+    (country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| country.to_ascii_uppercase())
+}
+
 /// `…/conv/<id>?q` becomes `…/conv/<id>/add?q`.
 fn add_url(controller: &Url) -> Url {
     let mut url = controller.clone();
@@ -471,6 +596,7 @@ pub struct PlacedCall {
 pub struct Leave {
     pub url: Url,
     from: Value,
+    chain_id: String,
 }
 
 impl std::fmt::Debug for Leave {
@@ -484,6 +610,7 @@ impl Leave {
         Self {
             url,
             from: caller.as_participant(&callbacks.endpoint_id),
+            chain_id: caller.chain_id.clone(),
         }
     }
 
@@ -815,6 +942,9 @@ pub struct AttachedCall {
     /// Where the joined conversation takes our mute state, from the `join`
     /// answer.
     pub update_endpoint_state: Option<Url>,
+    /// Where the joined conversation takes our endpoint's metadata, from
+    /// the `join` answer.
+    pub update_endpoint_metadata: Option<Url>,
 }
 
 impl std::fmt::Debug for AttachedCall {
@@ -829,6 +959,10 @@ impl std::fmt::Debug for AttachedCall {
             .field(
                 "update_endpoint_state",
                 &self.update_endpoint_state.is_some(),
+            )
+            .field(
+                "update_endpoint_metadata",
+                &self.update_endpoint_metadata.is_some(),
             )
             .finish_non_exhaustive()
     }
@@ -856,6 +990,7 @@ pub fn parse_attached_call(body: &Value) -> Option<AttachedCall> {
         video: offers_video(invitation),
         leave: joined("leave"),
         update_endpoint_state: joined("updateEndpointState"),
+        update_endpoint_metadata: joined("updateEndpointMetadata"),
     })
 }
 
@@ -872,6 +1007,16 @@ pub fn endpoint_state_body(caller: &Caller, callbacks: &Callbacks, muted: bool) 
             },
             "endpointStateSequenceNumber": 1,
         },
+    })
+}
+
+/// Body of the PUT that tells the joined conversation what our endpoint
+/// can do, in the web client's shape; it sends this once, just after
+/// accepting.
+pub fn endpoint_metadata_body(caller: &Caller, callbacks: &Callbacks) -> Value {
+    json!({
+        "participants": { "from": caller.as_participant(&callbacks.endpoint_id) },
+        "endpointMetadata": { "holographicCapabilities": HOLOGRAPHIC_CAPABILITIES },
     })
 }
 
@@ -899,7 +1044,7 @@ pub fn call_acceptance_body(
             "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
             "links": links,
             "clientContentForMediaController": media_controller_links(callbacks),
-            "mediaContent": { "blob": sdp_offer, "contentType": SDP_CONTENT_TYPE },
+            "mediaContent": media_content(caller, sdp_offer),
             "pstnContent": {
                 "emergencyCallCountry": "",
                 "platformName": "teams-cli",
@@ -963,8 +1108,9 @@ pub fn negotiation_answer_body(
             "sender": caller.as_participant(&callbacks.endpoint_id),
             "links": { "mediaAcknowledgement": callbacks.link("call/mediaAcknowledgement/") },
             "clientContentForMediaController": media_controller_links(callbacks),
-            "mediaContent": { "blob": sdp_answer, "contentType": SDP_CONTENT_TYPE },
+            "mediaContent": media_content(caller, sdp_answer),
         },
+        "debugContent": { "callId": caller.chain_id, "endpointId": callbacks.endpoint_id },
     })
 }
 
@@ -1136,6 +1282,27 @@ fn link_auth(url: &Url, remembered: Option<Auth>) -> Auth {
     remembered.unwrap_or(Auth::Bearer)
 }
 
+/// One request to Teams: what, where, and the call it is about.
+struct Outgoing<'a> {
+    method: reqwest::Method,
+    url: &'a Url,
+    body: &'a Value,
+    /// The call's chain id; requests about no particular call use the
+    /// client's own.
+    chain: Option<&'a str>,
+}
+
+impl<'a> Outgoing<'a> {
+    fn post(url: &'a Url, body: &'a Value, chain: Option<&'a str>) -> Self {
+        Self {
+            method: reqwest::Method::POST,
+            url,
+            body,
+            chain,
+        }
+    }
+}
+
 /// Calls over a signed-in [`TeamsClient`]. Requests go through their own
 /// HTTP client that never follows redirects, so a token can't be carried
 /// to a host this module didn't check.
@@ -1166,6 +1333,7 @@ pub(crate) const REROUTED_HOST: &str = "x-snak-test-host";
 
 impl TeamsCalls {
     pub fn new(client: Arc<TeamsClient>) -> Result<Self> {
+        look_up_system_locale();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(HTTP_TIMEOUT)
@@ -1211,25 +1379,28 @@ impl TeamsCalls {
         )
     }
 
-    async fn send(
-        &self,
-        url: &Url,
-        auth: Auth,
-        token: &str,
-        body: &Value,
-    ) -> Result<reqwest::Response> {
+    async fn send(&self, out: &Outgoing<'_>, auth: Auth, token: &str) -> Result<reqwest::Response> {
         let region = self.client.region().to_string();
+        let url = out.url;
         let request = self
             .http
-            .post(self.destination(url))
+            .request(out.method.clone(), self.destination(url))
             .header("Content-Type", "application/json")
-            .header("x-microsoft-skype-chain-id", &self.chain_id)
+            .header(
+                "x-microsoft-skype-chain-id",
+                out.chain.unwrap_or(&self.chain_id),
+            )
             .header("x-microsoft-skype-message-id", random_uuid())
             .header("x-microsoft-skype-client", SKYPE_CLIENT)
             .header("Referer", TEAMS_REFERER)
             .header("ms-teams-region", &region)
             .header("ms-teams-ring", TEAMS_RING)
-            .json(body);
+            .header("x-ms-migration", MIGRATION)
+            .json(out.body);
+        let request = match self.client.partition() {
+            Some(partition) => request.header("ms-teams-partition", partition),
+            None => request,
+        };
         #[cfg(test)]
         let request = request.header(REROUTED_HOST, url.host_str().unwrap_or_default());
         let request = match auth {
@@ -1257,14 +1428,19 @@ impl TeamsCalls {
 
     /// POSTs with `auth`, refreshing the token once if it was refused.
     async fn post(&self, url: &Url, auth: Auth, body: &Value) -> Result<reqwest::Response> {
+        self.request(&Outgoing::post(url, body, None), auth).await
+    }
+
+    /// Sends `out` with `auth`, refreshing the token once if it was refused.
+    async fn request(&self, out: &Outgoing<'_>, auth: Auth) -> Result<reqwest::Response> {
         let token = self.token(auth).await?;
-        let res = self.send(url, auth, &token, body).await?;
+        let res = self.send(out, auth, &token).await?;
         if res.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(res);
         }
         self.forget(auth, &token).await;
         let token = self.token(auth).await?;
-        self.send(url, auth, &token, body).await
+        self.send(out, auth, &token).await
     }
 
     async fn token(&self, auth: Auth) -> Result<String> {
@@ -1281,8 +1457,9 @@ impl TeamsCalls {
         }
     }
 
-    async fn post_ok(&self, url: &Url, auth: Auth, body: &Value) -> Result<()> {
-        let res = self.post(url, auth, body).await?;
+    async fn post_ok(&self, out: &Outgoing<'_>, auth: Auth) -> Result<()> {
+        let url = out.url;
+        let res = self.request(out, auth).await?;
         let _: Value = decode(res, url.path()).await?;
         Ok(())
     }
@@ -1304,7 +1481,12 @@ impl TeamsCalls {
         let epconv = trusted(&epconv)?;
         let callbacks = Callbacks::new(session);
         let body = place_call_body(caller, &callbacks, callee, sdp_offer, &random_uuid());
-        let res = self.post(&epconv, Auth::Bearer, &body).await?;
+        let res = self
+            .request(
+                &Outgoing::post(&epconv, &body, Some(&caller.chain_id)),
+                Auth::Bearer,
+            )
+            .await?;
         let location = res
             .headers()
             .get(reqwest::header::LOCATION)
@@ -1314,8 +1496,12 @@ impl TeamsCalls {
         let placed = parse_placed_call(&answer, location.as_deref())?;
         tracing::debug!("call placed; inviting the callee");
         let add = add_url(&placed.conversation_controller);
+        let invite = invite_body(caller, &callbacks, callee);
         if let Err(e) = self
-            .post_ok(&add, Auth::Bearer, &invite_body(caller, &callbacks, callee))
+            .post_ok(
+                &Outgoing::post(&add, &invite, Some(&caller.chain_id)),
+                Auth::Bearer,
+            )
             .await
         {
             if let Some(url) = placed.leave.clone()
@@ -1334,19 +1520,28 @@ impl TeamsCalls {
     /// Leaves a call's conversation: `cancelled` calls off a placed call
     /// the callee hasn't answered, so it stops ringing.
     pub async fn leave(&self, leave: &Leave, cancelled: bool) -> Result<()> {
-        self.post_link(&leave.url, &leave.body(cancelled)).await?;
+        let body = leave.body(cancelled);
+        self.post_link(&Outgoing::post(&leave.url, &body, Some(&leave.chain_id)))
+            .await?;
         Ok(())
     }
 
     /// Confirms an [`Acceptance`] and registers our callbacks on its leg.
-    pub async fn confirm(&self, session: &PushSession, acceptance: &Acceptance) -> Result<()> {
+    pub async fn confirm(
+        &self,
+        session: &PushSession,
+        acceptance: &Acceptance,
+        chain: &str,
+    ) -> Result<()> {
         let callbacks = Callbacks::new(session);
         if let Some(url) = &acceptance.acknowledgement {
-            self.post_ok(url, Auth::Bearer, &acknowledgement_body(&callbacks))
+            let body = acknowledgement_body(&callbacks);
+            self.post_ok(&Outgoing::post(url, &body, Some(chain)), Auth::Bearer)
                 .await?;
         }
         if let Some(url) = &acceptance.call_leg {
-            self.post_ok(url, Auth::Bearer, &callback_registration_body(&callbacks))
+            let body = callback_registration_body(&callbacks);
+            self.post_ok(&Outgoing::post(url, &body, Some(chain)), Auth::Bearer)
                 .await?;
         }
         Ok(())
@@ -1367,10 +1562,11 @@ impl TeamsCalls {
     /// once, without refreshing, and a 401 falls back to the Skype token.
     /// Whatever works is remembered. A 403 is not retried: these POSTs
     /// change state.
-    async fn post_link(&self, url: &Url, body: &Value) -> Result<Value> {
+    async fn post_link(&self, out: &Outgoing<'_>) -> Result<Value> {
+        let url = out.url;
         let auth = link_auth(url, self.remembered_link_auth());
         if auth == Auth::Skype {
-            let res = self.post(url, Auth::Skype, body).await?;
+            let res = self.request(out, Auth::Skype).await?;
             let answer = decode(res, url.path()).await?;
             if is_flightproxy(url) {
                 self.remember_link_auth(Auth::Skype);
@@ -1378,7 +1574,7 @@ impl TeamsCalls {
             return Ok(answer);
         }
         let token = self.token(Auth::Bearer).await?;
-        let res = self.send(url, Auth::Bearer, &token, body).await?;
+        let res = self.send(out, Auth::Bearer, &token).await?;
         let refused = res.status() == reqwest::StatusCode::UNAUTHORIZED;
         if !refused {
             let answer = decode(res, url.path()).await?;
@@ -1388,11 +1584,11 @@ impl TeamsCalls {
         if self.remembered_link_auth() == Some(Auth::Bearer) {
             self.forget(Auth::Bearer, &token).await;
             let token = self.token(Auth::Bearer).await?;
-            let res = self.send(url, Auth::Bearer, &token, body).await?;
+            let res = self.send(out, Auth::Bearer, &token).await?;
             return decode(res, url.path()).await;
         }
         tracing::debug!("call link refused the bearer token; trying the Skype token");
-        let res = self.post(url, Auth::Skype, body).await?;
+        let res = self.request(out, Auth::Skype).await?;
         let answer = decode(res, url.path()).await?;
         self.remember_link_auth(Auth::Skype);
         Ok(answer)
@@ -1406,17 +1602,20 @@ impl TeamsCalls {
         acceptance: Option<&Url>,
         sdp_answer: &str,
         video: bool,
+        chain: &str,
     ) -> Result<AcceptedLeg> {
         let missing = |field| CoreError::MissingField {
             url: "call notification".into(),
             field,
         };
         let media_answer = media_answer.ok_or_else(|| missing("links.mediaAnswer"))?;
-        self.post_link(media_answer, &media_answer_body(sdp_answer))
+        let body = media_answer_body(sdp_answer);
+        self.post_link(&Outgoing::post(media_answer, &body, Some(chain)))
             .await?;
         let acceptance = acceptance.ok_or_else(|| missing("links.acceptance"))?;
+        let body = acceptance_body(video, true);
         let answer = self
-            .post_link(acceptance, &acceptance_body(video, true))
+            .post_link(&Outgoing::post(acceptance, &body, Some(chain)))
             .await?;
         Ok(parse_accepted_leg(&answer))
     }
@@ -1434,7 +1633,9 @@ impl TeamsCalls {
         })?;
         let callbacks = Callbacks::new(session);
         let body = attach_body(caller, &callbacks, offer.conversation_controller.as_ref());
-        let answer = self.post_link(attach, &body).await?;
+        let answer = self
+            .post_link(&Outgoing::post(attach, &body, Some(&caller.chain_id)))
+            .await?;
         let attached = parse_attached_call(&answer).ok_or(CoreError::MissingField {
             url: "attach".into(),
             field: "callInvitation",
@@ -1452,8 +1653,26 @@ impl TeamsCalls {
         muted: bool,
     ) -> Result<()> {
         let callbacks = Callbacks::new(session);
-        self.post_link(url, &endpoint_state_body(caller, &callbacks, muted))
+        let body = endpoint_state_body(caller, &callbacks, muted);
+        self.post_link(&Outgoing::post(url, &body, Some(&caller.chain_id)))
             .await?;
+        Ok(())
+    }
+
+    /// Tells the conversation a call joined what our endpoint can do.
+    pub async fn update_endpoint_metadata(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        url: &Url,
+    ) -> Result<()> {
+        let callbacks = Callbacks::new(session);
+        let body = endpoint_metadata_body(caller, &callbacks);
+        self.post_link(&Outgoing {
+            method: reqwest::Method::PUT,
+            ..Outgoing::post(url, &body, Some(&caller.chain_id))
+        })
+        .await?;
         Ok(())
     }
 
@@ -1476,7 +1695,9 @@ impl TeamsCalls {
             })?;
         let callbacks = Callbacks::new(session);
         let body = call_acceptance_body(caller, &callbacks, sdp_offer, video);
-        let answer = self.post_link(acceptance, &body).await?;
+        let answer = self
+            .post_link(&Outgoing::post(acceptance, &body, Some(&caller.chain_id)))
+            .await?;
         let leg = parse_accepted_leg(&answer);
         tracing::debug!(?leg, "call: accepted here");
         Ok(leg)
@@ -1493,7 +1714,8 @@ impl TeamsCalls {
     ) -> Result<()> {
         let callbacks = Callbacks::new(session);
         let body = negotiation_answer_body(caller, &callbacks, sdp_answer, video);
-        self.post_link(media_answer, &body).await?;
+        self.post_link(&Outgoing::post(media_answer, &body, Some(&caller.chain_id)))
+            .await?;
         Ok(())
     }
 
@@ -1505,27 +1727,33 @@ impl TeamsCalls {
         progress: &Url,
     ) -> Result<()> {
         let callbacks = Callbacks::new(session);
-        self.post_link(progress, &progress_body(caller, &callbacks))
+        let body = progress_body(caller, &callbacks);
+        self.post_link(&Outgoing::post(progress, &body, Some(&caller.chain_id)))
             .await?;
         Ok(())
     }
 
     /// Tells Teams an active call is still up.
-    pub async fn keep_alive(&self, keep_alive: &KeepAlive) -> Result<()> {
-        self.post_link(&keep_alive.call_leg, &keep_alive_body())
+    pub async fn keep_alive(&self, keep_alive: &KeepAlive, chain: &str) -> Result<()> {
+        let body = keep_alive_body();
+        self.post_link(&Outgoing::post(&keep_alive.call_leg, &body, Some(chain)))
             .await?;
         Ok(())
     }
 
     /// Turns a ringing call down through its `reject` link.
-    pub async fn reject(&self, reject: &Url) -> Result<()> {
-        self.post_link(reject, &rejection_body()).await?;
+    pub async fn reject(&self, reject: &Url, chain: &str) -> Result<()> {
+        let body = rejection_body();
+        self.post_link(&Outgoing::post(reject, &body, Some(chain)))
+            .await?;
         Ok(())
     }
 
     /// Hangs up through an `end` link.
-    pub async fn hang_up(&self, end: &Url) -> Result<()> {
-        self.post_link(end, &json!({})).await?;
+    pub async fn hang_up(&self, end: &Url, chain: &str) -> Result<()> {
+        let body = json!({});
+        self.post_link(&Outgoing::post(end, &body, Some(chain)))
+            .await?;
         Ok(())
     }
 
@@ -1553,6 +1781,8 @@ mod tests {
             mri: "8:orgid:00000000-0000-0000-0000-00000000000a".into(),
             display_name: "Test User".into(),
             participant_id: "participant-1".into(),
+            chain_id: "call-1".into(),
+            media_leg_id: "0123456789ABCDEF0123456789ABCDEF".into(),
         }
     }
 
@@ -2151,6 +2381,98 @@ mod tests {
                 .is_some_and(|l| l.ends_with("/call/mediaAcknowledgement/"))
         );
         assert_eq!(rejection_body()["sessionRejection"]["code"], DECLINE_CODE);
+        assert_eq!(body["debugContent"]["callId"], "call-1");
+        assert_eq!(body["debugContent"]["endpointId"], "endpoint-1");
+    }
+
+    #[test]
+    fn acceptances_and_answers_name_our_media_leg_and_channel_parameters() {
+        let accept = call_acceptance_body(&caller(), &callbacks(), "v=0 ours", false);
+        let answer = negotiation_answer_body(&caller(), &callbacks(), "v=0 answer", false);
+        for media in [
+            &accept["callAcceptance"]["mediaContent"],
+            &answer["mediaAnswer"]["mediaContent"],
+        ] {
+            assert_eq!(media["mediaLegId"], "0123456789ABCDEF0123456789ABCDEF");
+            assert!(
+                media["clientLocation"]
+                    .as_str()
+                    .is_some_and(|c| c.len() == 2)
+            );
+            let channel = &media["applyChannelParameters"]["multiChannelParameter"];
+            assert_eq!(channel["mids"], json!(["*"]));
+            let parameter: Value = channel["mediaParameter"]
+                .as_str()
+                .and_then(|p| serde_json::from_str(p).ok())
+                .expect("a JSON document");
+            assert!(parameter["sendSideBWSeed"]["seedValueBitsPerSec"].is_u64());
+        }
+    }
+
+    #[test]
+    fn a_new_caller_has_a_fresh_media_leg_of_32_upper_case_hex_digits() {
+        let one = Caller::new("8:orgid:a".into(), String::new());
+        let two = Caller::new("8:orgid:a".into(), String::new());
+        assert_eq!(one.media_leg_id.len(), 32);
+        assert!(
+            one.media_leg_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        );
+        assert_ne!(one.media_leg_id, two.media_leg_id);
+        assert_ne!(one.chain_id, two.chain_id);
+    }
+
+    #[test]
+    fn the_client_location_is_the_locale_country() {
+        assert_eq!(locale_country("fr_FR.UTF-8").as_deref(), Some("FR"));
+        assert_eq!(locale_country("en-gb").as_deref(), Some("GB"));
+        assert_eq!(locale_country("sr_RS@latin").as_deref(), Some("RS"));
+        assert_eq!(locale_country("C"), None);
+        assert_eq!(locale_country("C.UTF-8"), None);
+        assert_eq!(locale_country("zh_Hans_CN"), None);
+    }
+
+    #[test]
+    fn the_first_locale_variable_set_decides_even_without_a_country() {
+        let set = |values: &[Option<&str>]| {
+            values
+                .iter()
+                .map(|v| v.map(str::to_string))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let no_system = || -> Option<String> { panic!("the system locale isn't asked") };
+        assert_eq!(
+            location_from(set(&[Some("C"), None, Some("fr_FR.UTF-8")]), no_system),
+            "US"
+        );
+        assert_eq!(
+            location_from(set(&[Some(""), Some("de_AT"), Some("pt_BR")]), no_system),
+            "AT"
+        );
+        assert_eq!(
+            location_from(set(&[None, None, Some("pt_BR")]), no_system),
+            "BR"
+        );
+        assert_eq!(
+            location_from(set(&[None, None, None]), || Some("en_NZ".into())),
+            "NZ"
+        );
+        assert_eq!(location_from(set(&[None, None, None]), || None), "US");
+    }
+
+    #[test]
+    fn endpoint_metadata_names_us_and_what_we_can_do() {
+        let body = endpoint_metadata_body(&caller(), &callbacks());
+        assert_eq!(
+            body["participants"]["from"]["participantId"],
+            "participant-1"
+        );
+        assert_eq!(
+            body["endpointMetadata"]["holographicCapabilities"],
+            HOLOGRAPHIC_CAPABILITIES
+        );
     }
 
     #[test]

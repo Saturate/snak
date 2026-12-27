@@ -651,6 +651,20 @@ pub fn generate_sdp_offer(
     }
 }
 
+/// `offer` with a video m-line that offers no video (port 0, inactive), so
+/// an audio-only offer keeps the audio-then-video layout clients that
+/// always offer video expect.
+pub fn with_refused_video(offer: &str) -> String {
+    let mut sdp = offer.to_string();
+    if !sdp.ends_with("\r\n") {
+        sdp.push_str("\r\n");
+    }
+    sdp.push_str("m=video 0 RTP/SAVP 107\r\n");
+    sdp.push_str("a=rtpmap:107 H264/90000\r\n");
+    sdp.push_str("a=inactive\r\n");
+    sdp
+}
+
 /// Result of audio+video SDP generation (used for both offer and answer).
 #[derive(Debug, Clone)]
 pub struct AvSdpResult {
@@ -1319,6 +1333,17 @@ pub fn get_local_ip() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_video_m_line_follows_audio_and_offers_no_video() {
+        let offer = generate_sdp_offer("10.0.0.1", 5000, "u", "p", &[], None).sdp;
+        let sdp = with_refused_video(&offer);
+        assert!(sdp.starts_with(&offer));
+        assert!(sdp.contains("\r\nm=video 0 RTP/SAVP 107\r\na=rtpmap:107 H264/90000\r\n"));
+        assert!(!accepts_video(&sdp));
+        let info = parse_sdp_offer(&sdp).expect("parses");
+        assert!(info.video.is_none_or(|v| v.port == 0));
+    }
 
     #[test]
     fn test_parse_sdp_offer_basic() {

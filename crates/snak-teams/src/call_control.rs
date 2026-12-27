@@ -3427,6 +3427,14 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_dtls_handshake_gives_up_before_the_call_stops_waiting_for_its_keys() {
+        assert!(
+            snak_calls::dtls::HANDSHAKE_TIMEOUT < DTLS_TIMEOUT,
+            "the handshake's own timeout reports why; the call's wait only says it took too long"
+        );
+    }
+
+    #[test]
     fn acceptance_of_a_ringing_call_connects_it() {
         assert_eq!(
             step(Some((Stage::Ringing, Direction::Placed)), &accepted()),

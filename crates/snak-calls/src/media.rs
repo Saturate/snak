@@ -197,23 +197,36 @@ impl std::fmt::Debug for SessionConfig {
     }
 }
 
+/// Where one stream's SRTP keys are.
+enum KeyState {
+    /// Not agreed yet, or the handshake that would have given them failed;
+    /// a newer handshake can still key the stream.
+    Waiting,
+    Keyed(Box<SrtpContext>),
+    /// The stream was given up: only a handshake asked for this stream on
+    /// its own path keys it again, never one on a path it shares with audio.
+    GivenUp,
+}
+
 /// One stream's SRTP context, empty until its keys are agreed.
-#[derive(Default)]
-struct StreamKeys(Mutex<Option<SrtpContext>>);
+struct StreamKeys(Mutex<KeyState>);
 
 impl StreamKeys {
     fn new(keying: &Keying) -> Self {
-        match keying {
+        Self(Mutex::new(match keying {
             Keying::Sdes { local, remote } => {
-                Self(Mutex::new(Some(srtp::create_context(local, remote))))
+                KeyState::Keyed(Box::new(srtp::create_context(local, remote)))
             }
-            Keying::Dtls(_) => Self::default(),
-        }
+            Keying::Dtls(_) => KeyState::Waiting,
+        }))
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut SrtpContext) -> Result<T>) -> Result<T> {
-        let mut ctx = lock(&self.0);
-        f(ctx.as_mut().context("no SRTP keys yet")?)
+        match &mut *lock(&self.0) {
+            KeyState::Keyed(ctx) => f(ctx),
+            KeyState::Waiting => bail!("no SRTP keys yet"),
+            KeyState::GivenUp => bail!("the stream was given up"),
+        }
     }
 
     fn protect(&self, packet: &[u8]) -> Result<Vec<u8>> {
@@ -239,22 +252,46 @@ impl StreamKeys {
         })
     }
 
-    /// Drops the keys: nothing goes out or comes in until new ones arrive.
+    /// Drops the keys after a failed handshake: nothing goes out or comes
+    /// in until a newer handshake gives new ones.
     fn clear(&self) {
-        lock(&self.0).take();
+        let mut state = lock(&self.0);
+        if matches!(*state, KeyState::Keyed(_)) {
+            *state = KeyState::Waiting;
+        }
+    }
+
+    /// Drops the keys until a handshake asked for this stream revives it.
+    fn give_up(&self) {
+        *lock(&self.0) = KeyState::GivenUp;
+    }
+
+    /// Lets a handshake key a given-up stream again.
+    fn revive(&self) {
+        let mut state = lock(&self.0);
+        if matches!(*state, KeyState::GivenUp) {
+            *state = KeyState::Waiting;
+        }
+    }
+
+    fn given_up(&self) -> bool {
+        matches!(*lock(&self.0), KeyState::GivenUp)
     }
 
     /// Keys a finished handshake gave: the first set starts the context;
     /// a later one replaces ours, and the peer's goes in next to its last
-    /// proven key until it proves itself.
+    /// proven key until it proves itself. A stream given up stays so.
     fn install(&self, keys: &ExportedKeys) {
-        let mut ctx = lock(&self.0);
-        match ctx.as_mut() {
-            Some(ctx) => {
+        let mut state = lock(&self.0);
+        match &mut *state {
+            KeyState::Keyed(ctx) => {
                 srtp::rekey_local(ctx, &keys.local);
                 srtp::rekey_remote(ctx, &keys.remote);
             }
-            None => *ctx = Some(srtp::create_context(&keys.local, &keys.remote)),
+            KeyState::Waiting => {
+                *state = KeyState::Keyed(Box::new(srtp::create_context(&keys.local, &keys.remote)));
+            }
+            KeyState::GivenUp => {}
         }
     }
 }
@@ -671,40 +708,50 @@ impl FarEnd {
         if self.carrier(stream)?.dtls.is_some() {
             bail!("this stream's keys come from DTLS, not the SDP");
         }
-        match (stream, &self.video) {
-            (Stream::Audio, _) => self.shared.srtp.rekey_remote(remote_key),
-            (Stream::Video, Some((_, video))) => video.srtp.rekey_remote(remote_key),
-            (Stream::Video, None) => bail!("the session has no video"),
-        }
+        self.keys(stream)?.rekey_remote(remote_key)
     }
 
     /// Drops `stream`'s keys and stops its DTLS, so nothing goes out or
     /// comes in on it and no handshake still running brings keys back, as
     /// when a renegotiation asks for keys the stream can't switch to.
     /// Video on audio's socket only loses its own keys; audio's handshake
-    /// goes on.
+    /// goes on, and its keys never reach video again. Otherwise only
+    /// [`Self::rehandshake`] on the stream brings keys back.
     pub fn drop_keys(&self, stream: Stream) -> Result<()> {
+        let keys = self.keys(stream)?;
         if let Some(link) = self.own_carrier(stream).and_then(|path| path.dtls.as_ref()) {
             link.stop();
         }
+        keys.give_up();
+        Ok(())
+    }
+
+    fn keys(&self, stream: Stream) -> Result<&StreamKeys> {
         match (stream, &self.video) {
-            (Stream::Audio, _) => self.shared.srtp.clear(),
-            (Stream::Video, Some((_, video))) => video.srtp.clear(),
+            (Stream::Audio, _) => Ok(&self.shared.srtp),
+            (Stream::Video, Some((_, video))) => Ok(&video.srtp),
             (Stream::Video, None) => bail!("the session has no video"),
         }
-        Ok(())
     }
 
     /// Starts a new DTLS association on `stream`'s path, as a renegotiation
     /// with a new fingerprint or role asks. Media goes on under the current
     /// keys until the new handshake gives new ones; if it fails, the path's
-    /// keys are dropped. [`Self::secured`] tells how it went.
+    /// keys are dropped. [`Self::secured`] tells how it went. Refused for
+    /// video on audio's socket once [`Self::drop_keys`] gave it up.
     pub fn rehandshake(&self, stream: Stream, params: DtlsParams) -> Result<()> {
-        self.carrier(stream)?
+        let keys = self.keys(stream)?;
+        let link = self
+            .carrier(stream)?
             .dtls
             .as_ref()
-            .context("this stream's keys came in the SDP, not from DTLS")?
-            .start(params)
+            .context("this stream's keys came in the SDP, not from DTLS")?;
+        match self.own_carrier(stream) {
+            Some(_) => keys.revive(),
+            None if keys.given_up() => bail!("video on audio's socket was given up"),
+            None => {}
+        }
+        link.start(params)
     }
 
     /// Where `stream`'s keys are now.
@@ -2119,6 +2166,14 @@ mod tests {
     /// and a lost first flight waits a second for its retransmit.
     const HANDSHAKE_WAIT: Duration = Duration::from_secs(20);
 
+    #[test]
+    fn the_test_handshake_timeout_runs_out_before_the_tests_stop_waiting_for_keys() {
+        assert!(
+            crate::dtls::HANDSHAKE_TIMEOUT < HANDSHAKE_WAIT,
+            "tests that wait out a stalled handshake must see it fail, not their own wait"
+        );
+    }
+
     fn identity() -> Arc<DtlsIdentity> {
         Arc::new(DtlsIdentity::generate().expect("certificate"))
     }
@@ -2451,6 +2506,36 @@ mod tests {
             .expect("b's keys are lost in time");
         assert!(reason.contains("longer than"), "{reason}");
         assert!(started.elapsed() >= crate::dtls::HANDSHAKE_TIMEOUT);
+        a.session.stop().await;
+        b.session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_renegotiation_keeps_audio_on_the_old_keys_only_until_its_timeout() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (mut a, b) = dtls_pair((&one, &two), DtlsRole::Client).await;
+        secured(&a).await.expect("a's handshake");
+        secured(&b).await.expect("b's handshake");
+        let far_b = b.session.far_end();
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        time::sleep(crate::dtls::HANDSHAKE_TIMEOUT / 2).await;
+        assert_eq!(
+            far_b.security(Stream::Audio).expect("audio"),
+            Security::Handshaking
+        );
+        hears_tone(&mut a.heard).await;
+        time::timeout(HANDSHAKE_WAIT, far_b.lost(Stream::Audio))
+            .await
+            .expect("b's keys are lost in time");
+        let sent = b.session.stats().packets_sent;
+        time::sleep(FRAME_INTERVAL * 10).await;
+        assert_eq!(
+            b.session.stats().packets_sent,
+            sent,
+            "nothing goes out under the old keys once the new handshake gave up"
+        );
         a.session.stop().await;
         b.session.stop().await;
     }
@@ -2844,6 +2929,84 @@ mod tests {
 
     impl VideoSink for NullVideo {
         fn show(&mut self, _unit: AccessUnit) {}
+    }
+
+    /// One end whose video shares the audio socket, both keyed by one DTLS
+    /// handshake, sending scripted video.
+    fn bundled_dtls_end(
+        socket: Arc<UdpSocket>,
+        remote: SocketAddr,
+        (ours, theirs): (&Arc<DtlsIdentity>, &DtlsIdentity),
+        role: DtlsRole,
+    ) -> MediaSession {
+        let source = ScriptedVideo {
+            index: 0,
+            keyframe_next: true,
+            sent: Arc::new(Mutex::new(Vec::new())),
+            keyframe_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        MediaSession::start(
+            SessionConfig {
+                socket,
+                remote_addr: remote,
+                keying: dtls(ours, theirs, role),
+                ice: None,
+                video: Some(VideoConfig {
+                    keying: dtls(ours, theirs, role),
+                    ..video_config(0, 0, Box::new(source), Box::new(NullVideo), None)
+                }),
+                ssrc: None,
+            },
+            Box::new(ToneSource::default()),
+            Box::new(NullSink),
+        )
+        .expect("starts")
+    }
+
+    async fn settles(far: &FarEnd) {
+        time::timeout(HANDSHAKE_WAIT, far.secured(Stream::Audio))
+            .await
+            .expect("settles in time")
+            .expect("secured");
+    }
+
+    #[tokio::test]
+    async fn video_given_up_on_the_audio_socket_stays_dark_when_audio_rekeys() {
+        let (one, two, renewed) = (identity(), identity(), identity());
+        let (sock_a, sock_b) = (bind().await, bind().await);
+        let (addr_a, addr_b) = (
+            sock_a.local_addr().expect("a"),
+            sock_b.local_addr().expect("b"),
+        );
+        let b = bundled_dtls_end(sock_b, addr_a, (&two, &one), DtlsRole::Server);
+        let a = bundled_dtls_end(sock_a, addr_b, (&one, &two), DtlsRole::Client);
+        let (far_a, far_b) = (a.far_end(), b.far_end());
+        settles(&far_a).await;
+        settles(&far_b).await;
+        time::sleep(FRAME_INTERVAL * 5).await;
+        assert!(a.stats().video_packets_sent > 0, "video ran before");
+        far_a.drop_keys(Stream::Video).expect("video given up");
+        far_b
+            .rehandshake(Stream::Audio, dtls_params(&renewed, &one, DtlsRole::Server))
+            .expect("b starts over");
+        far_a
+            .rehandshake(Stream::Audio, dtls_params(&one, &renewed, DtlsRole::Client))
+            .expect("a starts over");
+        settles(&far_a).await;
+        settles(&far_b).await;
+        let (audio, video) = (a.stats().packets_sent, a.stats().video_packets_sent);
+        time::sleep(FRAME_INTERVAL * 10).await;
+        assert!(
+            a.stats().packets_sent > audio,
+            "audio goes on under its new keys"
+        );
+        assert_eq!(
+            a.stats().video_packets_sent,
+            video,
+            "audio's new keys don't bring video back"
+        );
+        a.stop().await;
+        b.stop().await;
     }
 
     #[test]

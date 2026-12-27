@@ -38,12 +38,12 @@ use tokio::sync::mpsc;
 
 use crate::call_audio::{AnyMicrophone, CallSource, LiveSink, MicSlot};
 use crate::calls::{
-    Acceptance, AttachedCall, CallSignal, Callbacks, Callee, Caller, IncomingOffer, KeepAlive,
-    Leave, Negotiation, TeamsCalls,
+    AttachedCall, CallSignal, Callbacks, Callee, Caller, IncomingOffer, KeepAlive, Leave,
+    Negotiation, PlacedCall, TeamsCalls, acceptance_acknowledgement_body,
 };
 use crate::client::TeamsClient;
 use crate::error::CoreError;
-use crate::trouter::{CallStopReason, PushSession, random_uuid};
+use crate::trouter::{AcceptanceReply, CallStopReason, PushSession, random_uuid};
 
 /// How long a placed call may go unanswered, or an answered one wait for
 /// the caller's media, before Snak gives up.
@@ -147,6 +147,17 @@ struct Active {
     /// Us as this call's participant: one participant id for every
     /// request about the call.
     caller: Option<Caller>,
+    /// What a placed call does once Teams accepts it.
+    on_acceptance: Option<OnAcceptance>,
+    /// Teams accepted this placed call before placing it had finished, so
+    /// what it does once accepted runs as soon as placing hands it over.
+    accepted_early: bool,
+    /// Adding the callee and reporting our endpoint once Teams accepted;
+    /// stopped when the call ends.
+    joining: Option<tokio::task::AbortHandle>,
+    /// Where the push loop finds its reply to Teams' acceptance of this
+    /// placed call; cleared when the call ends.
+    acceptance_reply: Option<Arc<AcceptanceReply>>,
     /// Answered from an inline offer: no participant of ours joined its
     /// conversation, so the leg's `end` goes first.
     end_first: bool,
@@ -191,6 +202,16 @@ struct Active {
     video_watch: Option<tokio::task::AbortHandle>,
     /// Video lost its keys for good: answers refuse it from then on.
     video_dropped: bool,
+}
+
+/// A placed call's conversation, and the callee still to add to it, for
+/// what the web client does once Teams accepts its call: add the sound
+/// test bot, then tell the conversation what its endpoint can do.
+#[derive(Debug, Clone)]
+struct OnAcceptance {
+    placed: PlacedCall,
+    add: Option<Callee>,
+    session: PushSession,
 }
 
 impl Active {
@@ -1110,6 +1131,10 @@ impl Gathered {
             reject: None,
             leave: None,
             caller: None,
+            on_acceptance: None,
+            accepted_early: false,
+            joining: None,
+            acceptance_reply: None,
             end_first: false,
             answers: Arc::default(),
             generation: 0,
@@ -1441,6 +1466,7 @@ impl CallControl {
         let gathered = gather(&calls, self.video && !tone, self.media_ip).await?;
         let (offer_sdp, crypto) = gathered.offer(PLACING_SETUP)?;
         let id = CallId(random_uuid());
+        let callee_name = with.clone();
         let mut active = gathered.into_active(
             id.clone(),
             with,
@@ -1451,14 +1477,18 @@ impl CallControl {
         )?;
         let caller = calls.caller();
         active.caller = Some(caller.clone());
+        active.acceptance_reply = Some(client.acceptance_reply.clone());
         self.install(active)?;
+        client
+            .acceptance_reply
+            .expect(acceptance_acknowledgement_body(&Callbacks::new(&session)));
         tracing::debug!(
             sound_test = tone,
             video = self.video && !tone,
             "call: placing"
         );
         let placed = match calls
-            .place_call(&caller, &session, &callee, &offer_sdp)
+            .place_call(&caller, &session, &callee, &callee_name, &offer_sdp)
             .await
         {
             Ok(placed) => placed,
@@ -1475,16 +1505,30 @@ impl CallControl {
         if leave.is_none() {
             tracing::debug!("call: no leave link; a hang-up before the answer stays local");
         }
-        let hung_up_meanwhile = {
+        let on_acceptance = OnAcceptance {
+            add: callee.added_once_accepted().then(|| callee.clone()),
+            placed,
+            session: session.clone(),
+        };
+        let (hung_up_meanwhile, accepted_early) = {
             let mut active = lock(&self.active);
             match active.as_mut().filter(|a| a.id == id) {
+                Some(active) if active.accepted_early => {
+                    active.leave.clone_from(&leave);
+                    (false, Some(on_acceptance))
+                }
                 Some(active) => {
                     active.leave.clone_from(&leave);
-                    false
+                    active.on_acceptance = Some(on_acceptance);
+                    (false, None)
                 }
-                None => true,
+                None => (true, None),
             }
         };
+        if let Some(on_acceptance) = accepted_early {
+            tracing::debug!("call: Teams accepted while placing");
+            self.join_accepted(client, &id, on_acceptance);
+        }
         if hung_up_meanwhile {
             tracing::debug!("call: hung up while placing; calling it off");
             if let Some(leave) = &leave
@@ -1515,9 +1559,17 @@ impl CallControl {
         if active.as_ref().is_some_and(|a| &a.id == id)
             && let Some(gone) = active.take()
         {
-            let tasks = [gone.keep_alive, gone.audio_watch, gone.video_watch];
+            let tasks = [
+                gone.keep_alive,
+                gone.audio_watch,
+                gone.video_watch,
+                gone.joining,
+            ];
             for task in tasks.into_iter().flatten() {
                 task.abort();
+            }
+            if let Some(reply) = &gone.acceptance_reply {
+                reply.clear();
             }
         }
     }
@@ -2104,15 +2156,20 @@ impl CallControl {
             (Step::Ignore, _) => tracing::debug!(?stage, "call: signal ignored"),
             (Step::Connect, CallSignal::Accepted(acceptance)) => {
                 tracing::debug!("call: accepted");
-                if let Some(active) = lock(&self.active).as_mut().filter(|a| a.id == id) {
-                    active.end = acceptance.end_url();
-                }
-                if let Some(session) = &session
-                    && let Err(e) = self.confirm(client, session, &id, &acceptance).await
-                {
-                    tracing::warn!(error = %e, "call: connecting failed");
-                    self.hang_up(client, &id).await.ok();
-                    return;
+                let on_acceptance =
+                    lock(&self.active)
+                        .as_mut()
+                        .filter(|a| a.id == id)
+                        .and_then(|active| {
+                            active.end = acceptance.end_url();
+                            let then = active.on_acceptance.take();
+                            if then.is_none() && active.direction == Direction::Placed {
+                                active.accepted_early = true;
+                            }
+                            then
+                        });
+                if let Some(on_acceptance) = on_acceptance {
+                    self.join_accepted(client, &id, on_acceptance);
                 }
                 let Some(answer) = acceptance.sdp_answer.clone() else {
                     tracing::warn!("call: connecting failed: acceptance carried no SDP answer");
@@ -2424,20 +2481,55 @@ impl CallControl {
         }
     }
 
-    async fn confirm(
-        &self,
-        client: &Arc<TeamsClient>,
-        session: &PushSession,
-        id: &CallId,
-        acceptance: &Acceptance,
-    ) -> Result<(), String> {
-        let calls = self.teams_calls(client).map_err(|e| e.to_string())?;
-        calls
-            .confirm(session, acceptance, &self.chain_of(id))
-            .await
-            .map_err(|e| format!("confirming failed: {}", kind(&e)))?;
-        tracing::debug!("call: acceptance confirmed");
-        Ok(())
+    /// Adds the callee a placed call still waits to add, then reports our
+    /// endpoint's metadata, in the background as media connects. A callee
+    /// that can't be added hangs the call up: nobody would ever join it.
+    fn join_accepted(self: &Arc<Self>, client: &Arc<TeamsClient>, id: &CallId, then: OnAcceptance) {
+        let (control, client, task_id) = (self.clone(), client.clone(), id.clone());
+        let mut active = lock(&self.active);
+        let Some(call) = active.as_mut().filter(|a| &a.id == id) else {
+            return;
+        };
+        let task = tokio::spawn(async move {
+            let id = task_id;
+            let Ok(calls) = control.teams_calls(&client) else {
+                return;
+            };
+            let Some(caller) = lock(&control.active)
+                .as_ref()
+                .filter(|a| a.id == id)
+                .and_then(|a| a.caller.clone())
+            else {
+                return;
+            };
+            if let Some(callee) = &then.add {
+                if let Err(e) = calls
+                    .invite(&caller, &then.session, &then.placed, callee)
+                    .await
+                {
+                    tracing::warn!(error = %kind(&e), "call: adding the callee failed");
+                    if let Some(call) = lock(&control.active).as_mut().filter(|a| a.id == id) {
+                        call.joining = None;
+                    }
+                    control.hang_up(&client, &id).await.ok();
+                    return;
+                }
+                tracing::debug!("call: callee added");
+            }
+            let Some(url) = &then.placed.update_endpoint_metadata else {
+                return;
+            };
+            if !lock(&control.active).as_ref().is_some_and(|a| a.id == id) {
+                return;
+            }
+            if let Err(e) = calls
+                .update_endpoint_metadata(&caller, &then.session, url)
+                .await
+            {
+                tracing::debug!(error = %kind(&e), "call: reporting endpoint metadata failed");
+            }
+        });
+        call.joining = Some(task.abort_handle());
     }
 
     /// Answers the far end's media with ours, unchanged.
@@ -2695,11 +2787,14 @@ impl CallControl {
         if let Some(keep_alive) = &active.keep_alive {
             keep_alive.abort();
         }
-        for watch in [&active.audio_watch, &active.video_watch]
+        for task in [&active.audio_watch, &active.video_watch, &active.joining]
             .into_iter()
             .flatten()
         {
-            watch.abort();
+            task.abort();
+        }
+        if let Some(reply) = &active.acceptance_reply {
+            reply.clear();
         }
         if let Some(restart) = &active.restart {
             restart.abort();
@@ -3713,7 +3808,6 @@ mod tests {
     fn accepted() -> CallSignal {
         CallSignal::Accepted(Box::new(Acceptance {
             sdp_answer: None,
-            acknowledgement: None,
             call_leg: None,
             end: None,
             keep_alive: None,

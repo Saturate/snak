@@ -10,12 +10,14 @@ mod capture;
 mod fake_teams;
 mod far_end;
 mod replay;
+mod replay_placed;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use snak_calls::dtls::DtlsRole;
 use snak_calls::media::ToneSource;
 use snak_chat::{CallId, DeviceKind, Event};
 use tokio::sync::mpsc;
@@ -26,7 +28,7 @@ use crate::calls::{Callee, Reroute, TeamsCalls};
 use crate::client::TeamsClient;
 use crate::trouter::{
     EVT_ANSWERED_ELSEWHERE, EVT_CALL_ENDED, EVT_INCOMING_CALL, PushEvent, PushSession,
-    call_push_for_tests, relayed_for_tests,
+    call_push_for_tests, relayed_with_replies_for_tests,
 };
 use fake_teams::{
     CONTROLLER_HOST, CONVERSATION_PATH, EPCONV_PATH, FLIGHTPROXY_HOST, FakeTeams, LEAVE_PATH,
@@ -173,8 +175,28 @@ impl Snak {
 
     /// Teams POSTs `body` to one of our callback links.
     async fn signal(&self, link: &str, body: Value) {
+        self.signal_replied(link, body).await;
+    }
+
+    /// [`Self::signal`], returning the body of Snak's reply to the push.
+    async fn signal_replied(&self, link: &str, body: Value) -> Value {
         assert!(link.starts_with(SURL), "not one of our callbacks");
-        self.deliver(relayed_for_tests(link, &body, true)).await;
+        self.push(link, &json!({}), body).await["body"].take()
+    }
+
+    /// Trouter relays `body` with `headers` to `url`, which may be any
+    /// form of a callback link, as recorded pushes have them; returns
+    /// Snak's whole `3:::` reply, its body parsed.
+    async fn push(&self, url: &str, headers: &Value, body: Value) -> Value {
+        let (events, replies) = relayed_with_replies_for_tests(
+            url,
+            headers,
+            &body,
+            true,
+            &self.client.acceptance_reply,
+        );
+        self.deliver(events).await;
+        replies.into_iter().next().unwrap_or(Value::Null)
     }
 
     async fn ring(&self, call_id: &str, payload: &Value) -> Vec<Event> {
@@ -296,7 +318,6 @@ async fn place(snak: &Snak, teams: &FakeTeams) -> (CallId, fake_teams::Request) 
         .await
         .expect("the call is placed");
     let epconv = teams.wait_for(EPCONV_PATH).await;
-    teams.wait_for(&format!("{CONVERSATION_PATH}/add")).await;
     (id, epconv)
 }
 
@@ -310,26 +331,35 @@ async fn accept_placed(
 ) -> FarCall {
     let offer = epconv.sdp("/callInvitation/mediaContent/blob");
     let answer = far.answer(&offer);
-    snak.signal(
-        &epconv.link("/callInvitation/links/acceptance"),
-        json!({
-            "callAcceptance": {
-                "mediaContent": { "blob": answer, "contentType": "application/sdp" },
-                "links": {
-                    "acknowledgement": flightproxy("/cc/v1/active/placed/ack"),
-                    "callLeg": flightproxy("/cc/v1/active/placed/leg"),
+    let reply = snak
+        .signal_replied(
+            &epconv.link("/callInvitation/links/acceptance"),
+            json!({
+                "callAcceptance": {
+                    "mediaContent": { "blob": answer, "contentType": "application/sdp" },
+                    "links": {
+                        "acknowledgement": flightproxy("/cc/v1/active/placed/ack"),
+                        "callLeg": flightproxy("/cc/v1/active/placed/leg"),
+                    },
                 },
-            },
-        }),
-    )
-    .await;
+            }),
+        )
+        .await;
+    let links = &reply["callAcceptanceAcknowledgement"]["links"];
+    assert!(
+        links["mediaRenegotiation"]
+            .as_str()
+            .is_some_and(|l| l.starts_with(SURL)),
+        "the acceptance is acknowledged in the reply to its push"
+    );
     let far_call = far.connect(&offer, false).await;
     let (connected, with) = snak.connected().await;
     assert_eq!(&connected, id);
     assert_eq!(with, "Maja");
-    let ack = teams.wait_for("/cc/v1/active/placed/ack").await;
-    assert!(ack.body["callAcceptanceAcknowledgement"]["links"]["end"].is_string());
-    teams.wait_for("/cc/v1/active/placed/leg").await;
+    assert!(
+        teams.find("/cc/v1/active/placed/ack").is_none(),
+        "the web client posts nothing to the acknowledgement link"
+    );
     far_call
 }
 
@@ -1056,7 +1086,12 @@ async fn a_placed_call_the_callee_declines_ends_without_a_hang_up() {
     .await;
     snak.ended(&id).await;
     assert!(!snak.has_call());
-    assert_eq!(teams.paths().len(), 3, "{:?}", teams.paths());
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        teams.paths().iter().all(|p| !p.starts_with("/conv/")),
+        "nothing more goes to the conversation: {:?}",
+        teams.paths()
+    );
     teams.assert_tokens_stayed_put();
 }
 
@@ -1454,6 +1489,355 @@ async fn a_placed_call_answered_dtls_only_runs_the_handshake_as_the_server() {
         .expect("hung up");
     snak.ended(&id).await;
     far_call.media.stop().await;
+}
+
+/// Places a call that `far` answers, hangs up once both sides hear each
+/// other, and returns the `a=setup` lines of the far end's answer.
+async fn placed_call_answered_by(far: FarEnd) -> Vec<String> {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = far;
+    let (id, epconv) = place(&snak, &teams).await;
+    let offer = epconv.sdp("/callInvitation/mediaContent/blob");
+    assert!(offer.contains("a=crypto:"), "our offer carries SDES");
+    assert_eq!(fingerprint_and_setup(&offer), (1, vec!["actpass"]));
+    let setups = fingerprint_and_setup(&far.answer(&offer))
+        .1
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let far_call = accept_placed(&mut snak, &teams, &mut far, &id, &epconv).await;
+    hear_each_other_within(CONNECT_WAIT, &snak, &far_call).await;
+    snak.control
+        .hang_up(&snak.client, &id)
+        .await
+        .expect("hung up");
+    snak.ended(&id).await;
+    teams.assert_tokens_stayed_put();
+    far_call.media.stop().await;
+    setups
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_call_teams_answers_passive_runs_the_handshake_as_the_client() {
+    let far = FarEnd::keyed(false, Keys::DtlsOnly)
+        .await
+        .answering_as(DtlsRole::Server);
+    assert_eq!(placed_call_answered_by(far).await, ["passive"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_call_answered_active_runs_the_handshake_as_the_server() {
+    let far = FarEnd::keyed(false, Keys::DtlsOnly)
+        .await
+        .answering_as(DtlsRole::Client);
+    assert_eq!(placed_call_answered_by(far).await, ["active"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_call_answered_with_sdes_only_keys_media_with_sdes() {
+    let far = FarEnd::new(false).await;
+    assert!(placed_call_answered_by(far).await.is_empty());
+}
+
+const SOUND_TEST_ADD: &str = "/conv/c1/add";
+const SOUND_TEST_METADATA: &str = "/conv/c1/updateEndpointMetadata";
+
+/// Teams for a sound test: an epconv answer with the links the web
+/// client's had, held for `epconv_stall`, then `add` if given.
+fn sound_test_service(epconv_stall: Duration, add: Option<Scripted>) -> Service {
+    let mut script = vec![Scripted {
+        method: "POST".into(),
+        path: EPCONV_PATH.into(),
+        status: 201,
+        body: json!({
+            "conversationController": flightproxy(CONVERSATION_PATH),
+            "links": {
+                "leave": flightproxy(LEAVE_PATH),
+                "addParticipantAndModality": flightproxy(SOUND_TEST_ADD),
+                "updateEndpointMetadata": flightproxy(SOUND_TEST_METADATA),
+            },
+        }),
+        stall: epconv_stall,
+    }];
+    script.extend(add);
+    Service {
+        leave: true,
+        script: Arc::new(Mutex::new(script)),
+    }
+}
+
+/// Teams' acceptance of a placed call, carrying `answer`.
+fn placed_acceptance(answer: &str) -> Value {
+    json!({ "callAcceptance": {
+        "mediaContent": { "blob": answer, "contentType": "application/sdp" },
+        "links": { "callLeg": flightproxy("/cc/v1/active/echo/leg") },
+        "callKeepAliveInterval": 2700,
+    } })
+}
+
+/// Our acceptance link as recorded pushes name it: no scheme.
+fn recorded_form(link: &str) -> String {
+    link.split_once(':')
+        .map_or(link, |(_, rest)| rest)
+        .to_string()
+}
+
+/// Headers Trouter relays a push with.
+fn push_headers() -> Value {
+    json!({
+        "X-Microsoft-Skype-Chain-ID": "chain-1",
+        "X-Microsoft-Skype-Message-ID": "message-1",
+        "MS-CV": "cv-1",
+        "trouter-request": "request-1",
+    })
+}
+
+async fn place_sound_test(snak: &Snak) -> Result<CallId, snak_chat::ChatError> {
+    snak.control
+        .place(
+            &snak.client,
+            Some(snak.session.clone()),
+            Callee::EchoBot,
+            "Sound test".into(),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sound_test_call_adds_the_bot_once_teams_accepts_and_then_reports_its_endpoint() {
+    let teams = FakeTeams::start_with(sound_test_service(Duration::ZERO, None));
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly)
+        .await
+        .answering_as(DtlsRole::Server);
+    let id = place_sound_test(&snak).await.expect("placed");
+    let epconv = teams.wait_for(EPCONV_PATH).await;
+    assert_eq!(
+        epconv.body["conversationRequest"]["scenario"],
+        "UserInitiatedTestCall"
+    );
+    assert!(epconv.body["groupChat"].is_null());
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        teams.find(SOUND_TEST_ADD).is_none(),
+        "the bot waits for Teams to accept our leg"
+    );
+    let offer = epconv.sdp("/callInvitation/mediaContent/blob");
+    let answer = far.answer(&offer);
+    let reply = snak
+        .push(
+            &recorded_form(&epconv.link("/callInvitation/links/acceptance")),
+            &push_headers(),
+            placed_acceptance(&answer),
+        )
+        .await;
+    let links = reply["body"]["callAcceptanceAcknowledgement"]["links"]
+        .as_object()
+        .expect("the acceptance is acknowledged");
+    assert!(
+        links
+            .values()
+            .all(|l| l.as_str().is_some_and(|l| l.starts_with(SURL))),
+        "the links are the session's, whatever form the push's URL took"
+    );
+    assert_eq!(reply["headers"], push_headers());
+    let add = teams.wait_for(SOUND_TEST_ADD).await;
+    assert_eq!(
+        add.body["participants"]["to"][0]["id"],
+        crate::calls::ECHO_BOT_MRI
+    );
+    assert!(add.body["groupChat"]["threadId"].is_string());
+    let put = teams.wait_for(SOUND_TEST_METADATA).await;
+    assert_eq!(put.method, "PUT");
+    assert!(
+        put.at >= add.at,
+        "the endpoint is reported after the bot is added"
+    );
+    let far_call = far.connect(&offer, false).await;
+    let (connected, _) = snak.connected().await;
+    assert_eq!(connected, id);
+    hear_each_other_within(CONNECT_WAIT, &snak, &far_call).await;
+
+    snak.control
+        .hang_up(&snak.client, &id)
+        .await
+        .expect("hung up");
+    snak.ended(&id).await;
+    let leave = teams.wait_for(LEAVE_PATH).await;
+    assert_eq!(leave.body["callTransactionEnd"]["code"], 0);
+    assert_eq!(
+        teams
+            .paths()
+            .iter()
+            .filter(|p| p.starts_with("/cc/v1/"))
+            .count(),
+        0,
+        "nothing goes to the call leg in a call this short"
+    );
+    teams.assert_tokens_stayed_put();
+    far_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn teams_accepting_a_sound_test_before_its_epconv_answer_still_adds_the_bot() {
+    let teams = FakeTeams::start_with(sound_test_service(Duration::from_millis(800), None));
+    let snak = Arc::new(snak(&teams, Setup::default()));
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly)
+        .await
+        .answering_as(DtlsRole::Server);
+    let placing = {
+        let snak = snak.clone();
+        tokio::spawn(async move { place_sound_test(&snak).await })
+    };
+    teams.wait_arrived(EPCONV_PATH).await;
+    let epconv = teams.arrival(EPCONV_PATH).expect("arrived");
+    let offer = epconv.sdp("/callInvitation/mediaContent/blob");
+    let reply = snak
+        .push(
+            &epconv.link("/callInvitation/links/acceptance"),
+            &push_headers(),
+            placed_acceptance(&far.answer(&offer)),
+        )
+        .await;
+    assert!(reply["body"]["callAcceptanceAcknowledgement"].is_object());
+    assert!(
+        teams.find(EPCONV_PATH).is_none(),
+        "Teams accepted while the epconv was still unanswered"
+    );
+    let id = placing.await.expect("placing ran").expect("placed");
+    teams.wait_for(SOUND_TEST_ADD).await;
+    teams.wait_for(SOUND_TEST_METADATA).await;
+    let far_call = far.connect(&offer, false).await;
+    let Ok(mut snak) = Arc::try_unwrap(snak) else {
+        panic!("the placing task let go of Snak");
+    };
+    snak.connected().await;
+    snak.control
+        .hang_up(&snak.client, &id)
+        .await
+        .expect("hung up");
+    snak.ended(&id).await;
+    far_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hanging_up_while_the_bot_is_added_reports_no_endpoint_after_leaving() {
+    let add = Scripted {
+        method: "POST".into(),
+        path: SOUND_TEST_ADD.into(),
+        status: 202,
+        body: Value::Null,
+        stall: Duration::from_millis(800),
+    };
+    let teams = FakeTeams::start_with(sound_test_service(Duration::ZERO, Some(add)));
+    let snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly)
+        .await
+        .answering_as(DtlsRole::Server);
+    let id = place_sound_test(&snak).await.expect("placed");
+    let epconv = teams.wait_for(EPCONV_PATH).await;
+    let offer = epconv.sdp("/callInvitation/mediaContent/blob");
+    snak.signal(
+        &epconv.link("/callInvitation/links/acceptance"),
+        placed_acceptance(&far.answer(&offer)),
+    )
+    .await;
+    teams.wait_arrived(SOUND_TEST_ADD).await;
+    snak.control
+        .hang_up(&snak.client, &id)
+        .await
+        .expect("hung up");
+    teams.wait_for(LEAVE_PATH).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(
+        teams.arrival(SOUND_TEST_METADATA).is_none(),
+        "a call that ended reports no endpoint"
+    );
+    assert!(!snak.has_call());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sound_test_whose_bot_cannot_be_added_is_hung_up() {
+    let add = Scripted {
+        method: "POST".into(),
+        path: SOUND_TEST_ADD.into(),
+        status: 403,
+        body: json!({ "message": "refused" }),
+        stall: Duration::ZERO,
+    };
+    let teams = FakeTeams::start_with(sound_test_service(Duration::ZERO, Some(add)));
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly)
+        .await
+        .answering_as(DtlsRole::Server);
+    let id = place_sound_test(&snak).await.expect("placed");
+    let epconv = teams.wait_for(EPCONV_PATH).await;
+    let offer = epconv.sdp("/callInvitation/mediaContent/blob");
+    snak.signal(
+        &epconv.link("/callInvitation/links/acceptance"),
+        placed_acceptance(&far.answer(&offer)),
+    )
+    .await;
+    let started = Instant::now();
+    loop {
+        match tokio::time::timeout(CONNECT_WAIT, snak.events.recv()).await {
+            Ok(Some(Event::CallEnded(ended))) => {
+                assert_eq!(ended, id);
+                break;
+            }
+            Ok(Some(_)) => assert!(started.elapsed() < CONNECT_WAIT, "the call never ended"),
+            other => panic!("the call never ended: {other:?}"),
+        }
+    }
+    teams.wait_for(LEAVE_PATH).await;
+    assert!(teams.arrival(SOUND_TEST_METADATA).is_none());
+    assert!(!snak.has_call());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acceptance_after_a_ringing_call_was_hung_up_gets_a_bare_reply() {
+    let teams = FakeTeams::start_with(Service {
+        leave: true,
+        ..Service::default()
+    });
+    let mut snak = snak(&teams, Setup::default());
+    let (id, epconv) = place(&snak, &teams).await;
+    snak.control
+        .hang_up(&snak.client, &id)
+        .await
+        .expect("hung up");
+    snak.ended(&id).await;
+    let reply = snak
+        .push(
+            &epconv.link("/callInvitation/links/acceptance"),
+            &push_headers(),
+            placed_acceptance("v=0\r\n"),
+        )
+        .await;
+    assert_eq!(reply, json!({ "id": 1, "status": 200, "body": null }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acceptance_pushed_during_an_answered_call_gets_a_bare_reply() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::new(false).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-ack").await;
+    let reply = snak
+        .push(
+            &crate::calls::Callbacks::new(&snak.session).link("call/acceptance/"),
+            &push_headers(),
+            placed_acceptance("v=0\r\n"),
+        )
+        .await;
+    assert_eq!(reply, json!({ "id": 1, "status": 200, "body": null }));
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    call.far.media.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

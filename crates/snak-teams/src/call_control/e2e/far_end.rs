@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use snak_calls::camera::{CameraSource, FrameGrabber, Grab};
 use snak_calls::decode::{DecodingSink, LatestPicture};
-use snak_calls::dtls::{DtlsIdentity, DtlsParams, Setup};
+use snak_calls::dtls::{DtlsIdentity, DtlsParams, DtlsRole, Setup};
 use snak_calls::encode::{EncoderSettings, PixelFormat, RawFrame};
 use snak_calls::ice::{self, IceAgent, IceCredentials};
 use snak_calls::media::{
@@ -204,6 +204,9 @@ pub(crate) struct FarEnd {
     video: Option<Transport>,
     keys: Keys,
     identity: Arc<DtlsIdentity>,
+    /// The DTLS role a DTLS-only far end takes when it answers an offer
+    /// that leaves the role open; `None` takes the client role.
+    answer_role: Option<DtlsRole>,
     /// The last SDP exchange started from our offer, so Snak's SDP is an
     /// answer.
     offered: bool,
@@ -226,8 +229,16 @@ impl FarEnd {
             video,
             keys,
             identity: Arc::new(DtlsIdentity::generate().expect("a DTLS certificate")),
+            answer_role: None,
             offered: false,
         }
+    }
+
+    /// Answers offers that leave the DTLS role open as `role`: the server
+    /// (`a=setup:passive`) is how Teams answers a placed call.
+    pub(crate) fn answering_as(mut self, role: DtlsRole) -> Self {
+        self.answer_role = Some(role);
+        self
     }
 
     /// The far end's certificate, whose fingerprint its SDP carries.
@@ -292,7 +303,7 @@ impl FarEnd {
                 false,
                 Some(sdp::LocalDtls {
                     fingerprint: self.identity.fingerprint(),
-                    role: None,
+                    role: self.answer_role,
                 }),
             ),
         };
@@ -337,7 +348,9 @@ impl FarEnd {
         if self.offered {
             FarSdp::Answer
         } else {
-            FarSdp::Offer { current: None }
+            FarSdp::Offer {
+                current: self.answer_role,
+            }
         }
     }
 

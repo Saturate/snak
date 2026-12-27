@@ -9,8 +9,9 @@
 //! Teams call signalling: placing a call through the conversation service
 //! (`epconv`), answering, acknowledging, hanging up, and fetching TURN
 //! credentials. Media lives in `snak-calls`; this module only speaks to
-//! Teams. Answering is checked against one recorded web client call
-//! (`call_control/e2e/replay.rs`), never against a live one (#64).
+//! Teams. Answering and placing are each checked against one recorded web
+//! client call (`call_control/e2e/replay.rs` and `replay_placed.rs`), never
+//! against a live one (#64).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,6 @@ pub const SDP_CONTENT_TYPE: &str = "application/sdp";
 
 /// Teams' "Echo / Sound Test Service" bot.
 pub const ECHO_BOT_MRI: &str = "28:cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
-const ECHO_BOT_OID: &str = "cf28171e-fcfd-47e4-a1d6-79460b0b3ca0";
 
 const SKYPE_CLIENT: &str = "SkypeSpaces/1415/teams-cli/TsCallingVersion=2025.49.01.15";
 const TEAMS_RING: &str = "general";
@@ -40,9 +40,16 @@ const LANGUAGE: &str = "en-US";
 const ENDPOINT_CAPABILITIES: u64 = 73_463;
 const CLIENT_ENDPOINT_CAPABILITIES: u64 = 9_336_554;
 const HOLOGRAPHIC_CAPABILITIES: u64 = 3;
-const CAUSE_ID_LEN: usize = 8;
 const PARTICIPANT_ID_MAX: usize = 64;
 const REPORT_MODE: &str = "FullInformation";
+/// What makes a placed call the sound test, in its `conversationRequest`.
+const TEST_CALL_SCENARIO: &str = "UserInitiatedTestCall";
+/// The id of the first `mediaDescriptions` a call sends: the web client's
+/// offer describes its extra video m-lines there, and Snak's offer has
+/// none to describe.
+const FIRST_MEDIA_DESCRIPTIONS_REQUEST: u64 = 1;
+/// The sequence number of the first endpoint state a call reports.
+const FIRST_ENDPOINT_STATE: u64 = 1;
 /// The web client's `x-ms-migration` on every call request.
 const MIGRATION: &str = "True";
 /// `mids` of the web client's channel parameters: every m-line.
@@ -106,31 +113,6 @@ const ACCEPTANCE_LINKS: [&str; 6] = [
     "controlVideoStreaming",
 ];
 
-const CALL_LEG_LINKS: [&str; 22] = [
-    "mediaAcknowledgement",
-    "rejection",
-    "acknowledgement",
-    "mediaRenegotiation",
-    "replacement",
-    "progress",
-    "mediaAnswer",
-    "newMediaOffer",
-    "redirection",
-    "balanceUpdate",
-    "acceptance",
-    "controlVideoStreaming",
-    "dominantSpeakerInfo",
-    "csrcInfo",
-    "end",
-    "retargetCompletion",
-    "transfer",
-    "transferAcceptance",
-    "transferCompletion",
-    "holdCompletion",
-    "resumeCompletion",
-    "monitorCompletion",
-];
-
 /// The signed-in user as a call participant.
 #[derive(Debug, Clone)]
 pub struct Caller {
@@ -157,10 +139,6 @@ impl Caller {
             chain_id: random_uuid(),
             media_leg_id: random_uuid().replace('-', "").to_ascii_uppercase(),
         }
-    }
-
-    fn object_id(&self) -> &str {
-        self.mri.rsplit(':').next().unwrap_or(&self.mri)
     }
 
     fn as_participant(&self, endpoint_id: &str) -> Value {
@@ -216,23 +194,6 @@ impl Callbacks {
     fn conversation_links(&self) -> Value {
         named_links(self, "conversation", &CONVERSATION_LINKS)
     }
-
-    fn call_leg_links(&self) -> Value {
-        let mut links = named_links(self, "call", &CALL_LEG_LINKS);
-        if let Some(map) = links.as_object_mut() {
-            map.insert(
-                "call".into(),
-                Value::String(self.link("call/updateMediaDescriptions")),
-            );
-        }
-        json!({
-            "links": links,
-            "clientContentForMediaController": {
-                "controlVideoStreaming": self.link("call/controlVideoStreaming/"),
-                "csrcInfo": self.link("call/csrcInfo/"),
-            },
-        })
-    }
 }
 
 fn named_links(callbacks: &Callbacks, prefix: &str, names: &[&str]) -> Value {
@@ -263,9 +224,9 @@ pub enum Callee {
 }
 
 impl Callee {
-    fn thread_id(&self, caller: &Caller) -> String {
+    fn thread_id(&self) -> String {
         match self {
-            Self::EchoBot => echo_thread_id(caller.object_id()),
+            Self::EchoBot => preview_thread_id(),
             Self::Person { thread_id, .. } => thread_id.clone(),
         }
     }
@@ -276,11 +237,19 @@ impl Callee {
             Self::Person { mri, .. } => mri,
         }
     }
+
+    /// The callee is added once Teams accepted our own leg, as the web
+    /// client adds the sound test bot; a person is invited in the epconv
+    /// itself.
+    pub fn added_once_accepted(&self) -> bool {
+        matches!(self, Self::EchoBot)
+    }
 }
 
-/// The one-on-one thread between a user and the echo bot.
-pub fn echo_thread_id(caller_object_id: &str) -> String {
-    format!("19:{caller_object_id}_{ECHO_BOT_OID}@unq.gbl.spaces")
+/// The chat the web client names when it adds the sound test bot: a
+/// fresh `19:preview-<uuid>` per call, a thread nobody created first.
+fn preview_thread_id() -> String {
+    format!("19:preview-{}", random_uuid())
 }
 
 fn modalities(video: bool) -> Vec<&'static str> {
@@ -291,24 +260,36 @@ fn modalities(video: bool) -> Vec<&'static str> {
     }
 }
 
-fn cause_id(message_id: &str) -> &str {
-    message_id.get(..CAUSE_ID_LEN).unwrap_or(message_id)
-}
-
 /// Body of the single `epconv` POST that creates the conversation and
-/// joins it with our SDP offer.
+/// joins it with our SDP offer, in the web client's shape. A sound test
+/// names no chat and nobody to call, as the web client's doesn't: the bot
+/// is added once Teams accepts. A person, whom no capture shows the web
+/// client calling, is invited here by name in their chat, as rusty-teams
+/// invites people to a call Teams' conference service runs.
 pub fn place_call_body(
     caller: &Caller,
     callbacks: &Callbacks,
     callee: &Callee,
+    callee_name: &str,
     sdp_offer: &str,
-    message_id: &str,
 ) -> Value {
     let echo = matches!(callee, Callee::EchoBot);
+    let (to, group_chat, call_modalities) = match callee {
+        Callee::EchoBot => (
+            json!([]),
+            Value::Null,
+            json!(["Audio", "Video", "ScreenViewer"]),
+        ),
+        Callee::Person { mri, video, .. } => (
+            json!([{ "id": mri, "displayName": callee_name }]),
+            json!({ "threadId": callee.thread_id(), "messageId": null }),
+            json!(modalities(*video)),
+        ),
+    };
     let mut body = json!({
         "conversationRequest": {
             "conversationType": null,
-            "subject": "",
+            "subject": null,
             "suppressDialout": echo,
             "roster": {
                 "type": "Delta",
@@ -322,27 +303,31 @@ pub fn place_call_body(
             },
             "links": callbacks.conversation_links(),
         },
-        "groupContext": null,
-        "groupChat": { "threadId": callee.thread_id(caller), "messageId": null },
+        "contentSharing": null,
         "participants": {
             "from": caller.as_participant(&callbacks.endpoint_id),
-            "to": [],
+            "to": to,
         },
         "capabilities": null,
         "endpointCapabilities": ENDPOINT_CAPABILITIES,
         "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
         "endpointMetadata": { "holographicCapabilities": HOLOGRAPHIC_CAPABILITIES },
+        "groupContext": null,
+        "groupChat": group_chat,
         "meetingInfo": null,
+        "meetingData": null,
         "endpointState": {
-            "endpointStateSequenceNumber": 0,
+            "endpointStateSequenceNumber": FIRST_ENDPOINT_STATE,
             "endpointProperties": {
-                "additionalEndpointProperties": { "infoShownInReportMode": "FullInformation" },
+                "additionalEndpointProperties": { "infoShownInReportMode": REPORT_MODE },
             },
         },
         "callInvitation": {
-            "callModalities": ["Audio", "Video", "ScreenViewer"],
+            "callModalities": call_modalities,
             "replaces": null,
             "transferor": null,
+            "clientTransferContext": null,
+            "customContext": null,
             "links": {
                 "progress": callbacks.link("call/progress/"),
                 "mediaAnswer": callbacks.link("call/mediaAnswer/"),
@@ -350,32 +335,37 @@ pub fn place_call_body(
                 "redirection": callbacks.link("call/redirection/"),
                 "end": callbacks.link("call/end/"),
             },
-            "clientContentForMediaController": {
-                "controlVideoStreaming": callbacks.link("call/controlVideoStreaming/"),
-                "csrcInfo": callbacks.link("call/csrcInfo/"),
-                "dominantSpeakerInfo": callbacks.link("call/dominantSpeakerInfo/"),
-            },
+            "clientContentForMediaController": media_controller_links(callbacks),
             "pstnContent": {
                 "emergencyCallCountry": "",
                 "platformName": "teams-cli",
                 "publicApiCall": false,
             },
-            "mediaContent": { "contentType": SDP_CONTENT_TYPE, "blob": sdp_offer },
+            "emergencyContent": null,
+            "mediaContent": media_content(caller, sdp_offer),
+            "voicemailSettings": {},
+            "locationContent": null,
+            "networkContent": null,
+            "areaContent": null,
         },
-        "debugContent": { "ecsEtag": "\"0\"", "causeId": cause_id(message_id) },
+        "debugContent": { "ecsEtag": "\"0\"" },
     });
-    if echo && let Some(map) = body.as_object_mut() {
-        map.insert(
-            "scenario".into(),
-            Value::String("UserInitiatedTestCall".into()),
+    if echo && let Some(request) = body["conversationRequest"].as_object_mut() {
+        request.insert("scenario".into(), Value::String(TEST_CALL_SCENARIO.into()));
+    }
+    if let Some(media) = body["callInvitation"]["mediaContent"].as_object_mut() {
+        media.insert(
+            "mediaDescriptions".into(),
+            json!({ "descriptions": [], "requestId": FIRST_MEDIA_DESCRIPTIONS_REQUEST }),
         );
     }
     body
 }
 
-/// Body of the `/add` POST that brings the callee into the conversation.
+/// Body of the `/add` POST that brings the sound test bot into the
+/// conversation, in the web client's shape.
 pub fn invite_body(caller: &Caller, callbacks: &Callbacks, callee: &Callee) -> Value {
-    let mut body = json!({
+    json!({
         "disableUnmute": false,
         "participants": {
             "from": caller.as_participant(&callbacks.endpoint_id),
@@ -384,40 +374,33 @@ pub fn invite_body(caller: &Caller, callbacks: &Callbacks, callee: &Callee) -> V
         "participantInvitationData": {},
         "replacementDetails": null,
         "groupContext": null,
-        "groupChat": { "threadId": callee.thread_id(caller), "messageId": null },
+        "groupChat": { "threadId": callee.thread_id(), "messageId": null },
         "links": {
             "addParticipantSuccess": callbacks.link("conversation/addParticipantSuccess/"),
             "addParticipantFailure": callbacks.link("conversation/addParticipantFailure/"),
         },
-    });
-    if let Callee::Person { video, .. } = callee
-        && let Some(map) = body.as_object_mut()
-    {
-        let modalities = modalities(*video);
+    })
+}
+
+/// The links Teams sends a call's later events to once it is accepted,
+/// on either side: the same names in our acceptances and in our answers
+/// to Teams' acceptances.
+fn acceptance_links(callbacks: &Callbacks) -> Value {
+    let mut links = named_links(callbacks, "call", &ACCEPTANCE_LINKS);
+    if let Some(map) = links.as_object_mut() {
         map.insert(
-            "participantInvitationData".into(),
-            json!({ "callModalities": modalities, "callDirection": "Outgoing" }),
-        );
-        map.insert(
-            "callInvitation".into(),
-            json!({ "callModalities": modalities, "replaces": null, "transferor": null }),
+            "updateMediaDescriptions".into(),
+            Value::String(callbacks.link("call/updateMediaDescriptions")),
         );
     }
-    body
+    links
 }
 
-/// Body that tells the call controller we got its acceptance; without it
-/// the call ends with 430/10065 (per ost).
-pub fn acknowledgement_body(callbacks: &Callbacks) -> Value {
-    json!({ "callAcceptanceAcknowledgement": callbacks.call_leg_links() })
-}
-
-/// Body that registers our callbacks on the call leg.
-pub fn callback_registration_body(callbacks: &Callbacks) -> Value {
-    json!({
-        "callAcceptanceAcknowledgement": callbacks.call_leg_links(),
-        "callParticipantUpdate": callbacks.call_leg_links(),
-    })
+/// What the web client answers Teams' acceptance of a call it placed with,
+/// as the body of its reply to that push: the call's callbacks. It sends
+/// no request to the acceptance's `acknowledgement` link.
+pub fn acceptance_acknowledgement_body(callbacks: &Callbacks) -> Value {
+    json!({ "callAcceptanceAcknowledgement": { "links": acceptance_links(callbacks) } })
 }
 
 pub fn media_answer_body(sdp_answer: &str) -> Value {
@@ -584,7 +567,10 @@ fn link(value: &Value, pointer: &str) -> Option<Url> {
 #[derive(Clone)]
 pub struct PlacedCall {
     pub conversation_controller: Url,
+    /// Where the callee is added, from the epconv answer's `links`.
     pub add_participant: Option<Url>,
+    /// Where to tell the conversation what our endpoint can do.
+    pub update_endpoint_metadata: Option<Url>,
     /// Where to leave the conversation, from the epconv answer's `links`.
     pub leave: Option<Url>,
 }
@@ -652,7 +638,8 @@ fn parse_placed_call(body: &Value, location: Option<&str>) -> Result<PlacedCall>
         })?;
     Ok(PlacedCall {
         conversation_controller: trusted(controller)?,
-        add_participant: link(body, "/links/addParticipant"),
+        add_participant: link(body, "/links/addParticipantAndModality"),
+        update_endpoint_metadata: link(body, "/links/updateEndpointMetadata"),
         leave: link(body, "/links/leave")
             .or_else(|| link(body, "/conversationResponse/links/leave")),
     })
@@ -684,7 +671,6 @@ impl CallEnd {
 #[derive(Clone)]
 pub struct Acceptance {
     pub sdp_answer: Option<String>,
-    pub acknowledgement: Option<Url>,
     pub call_leg: Option<Url>,
     pub end: Option<Url>,
     /// How often the leg wants a keep-alive, from `callKeepAliveInterval`.
@@ -1005,7 +991,7 @@ pub fn endpoint_state_body(caller: &Caller, callbacks: &Callbacks, muted: bool) 
             "endpointProperties": {
                 "additionalEndpointProperties": { "infoShownInReportMode": REPORT_MODE },
             },
-            "endpointStateSequenceNumber": 1,
+            "endpointStateSequenceNumber": FIRST_ENDPOINT_STATE,
         },
     })
 }
@@ -1028,13 +1014,7 @@ pub fn call_acceptance_body(
     sdp_offer: &str,
     video: bool,
 ) -> Value {
-    let mut links = named_links(callbacks, "call", &ACCEPTANCE_LINKS);
-    if let Some(map) = links.as_object_mut() {
-        map.insert(
-            "updateMediaDescriptions".into(),
-            Value::String(callbacks.link("call/updateMediaDescriptions")),
-        );
-    }
+    let links = acceptance_links(callbacks);
     json!({
         "callAcceptance": {
             "acceptedBy": caller.as_participant(&callbacks.endpoint_id),
@@ -1198,7 +1178,6 @@ pub fn parse_call_signal(body: &Value) -> Option<CallSignal> {
         };
         return Some(CallSignal::Accepted(Box::new(Acceptance {
             sdp_answer: sdp.map(str::to_string),
-            acknowledgement: link(body, &format!("{base}/acknowledgement")),
             call_leg: link(body, &format!("{base}/callLeg")),
             end: link(body, &format!("{base}/end")),
             keep_alive: keep_alive_interval(body.get("callAcceptance").unwrap_or(body)),
@@ -1464,13 +1443,16 @@ impl TeamsCalls {
         Ok(())
     }
 
-    /// Places a call: one `epconv` POST that joins with `sdp_offer`, then
-    /// an `/add` for the callee. Events arrive as [`CallSignal`]s.
+    /// Places a call: one `epconv` POST that joins with `sdp_offer` and,
+    /// for a person, invites them. The sound test bot is added with
+    /// [`Self::invite`] once Teams accepts. Events arrive as
+    /// [`CallSignal`]s.
     pub async fn place_call(
         &self,
         caller: &Caller,
         session: &PushSession,
         callee: &Callee,
+        callee_name: &str,
         sdp_offer: &str,
     ) -> Result<PlacedCall> {
         let gtms = self.region_gtms().await?;
@@ -1480,7 +1462,7 @@ impl TeamsCalls {
         })?;
         let epconv = trusted(&epconv)?;
         let callbacks = Callbacks::new(session);
-        let body = place_call_body(caller, &callbacks, callee, sdp_offer, &random_uuid());
+        let body = place_call_body(caller, &callbacks, callee, callee_name, sdp_offer);
         let res = self
             .request(
                 &Outgoing::post(&epconv, &body, Some(&caller.chain_id)),
@@ -1494,27 +1476,30 @@ impl TeamsCalls {
             .map(str::to_string);
         let answer: Value = decode(res, epconv.path()).await?;
         let placed = parse_placed_call(&answer, location.as_deref())?;
-        tracing::debug!("call placed; inviting the callee");
-        let add = add_url(&placed.conversation_controller);
-        let invite = invite_body(caller, &callbacks, callee);
-        if let Err(e) = self
-            .post_ok(
-                &Outgoing::post(&add, &invite, Some(&caller.chain_id)),
-                Auth::Bearer,
-            )
-            .await
-        {
-            if let Some(url) = placed.leave.clone()
-                && self
-                    .leave(&Leave::new(url, caller, &callbacks), true)
-                    .await
-                    .is_err()
-            {
-                tracing::debug!("call: leaving the conversation failed too");
-            }
-            return Err(e);
-        }
+        tracing::debug!("call placed");
         Ok(placed)
+    }
+
+    /// Adds `callee` to a placed call's conversation: the epconv answer's
+    /// `addParticipantAndModality` link, else the controller's `/add`, which
+    /// the web client's link is.
+    pub async fn invite(
+        &self,
+        caller: &Caller,
+        session: &PushSession,
+        placed: &PlacedCall,
+        callee: &Callee,
+    ) -> Result<()> {
+        let add = placed
+            .add_participant
+            .clone()
+            .unwrap_or_else(|| add_url(&placed.conversation_controller));
+        let body = invite_body(caller, &Callbacks::new(session), callee);
+        self.post_ok(
+            &Outgoing::post(&add, &body, Some(&caller.chain_id)),
+            Auth::Bearer,
+        )
+        .await
     }
 
     /// Leaves a call's conversation: `cancelled` calls off a placed call
@@ -1523,27 +1508,6 @@ impl TeamsCalls {
         let body = leave.body(cancelled);
         self.post_link(&Outgoing::post(&leave.url, &body, Some(&leave.chain_id)))
             .await?;
-        Ok(())
-    }
-
-    /// Confirms an [`Acceptance`] and registers our callbacks on its leg.
-    pub async fn confirm(
-        &self,
-        session: &PushSession,
-        acceptance: &Acceptance,
-        chain: &str,
-    ) -> Result<()> {
-        let callbacks = Callbacks::new(session);
-        if let Some(url) = &acceptance.acknowledgement {
-            let body = acknowledgement_body(&callbacks);
-            self.post_ok(&Outgoing::post(url, &body, Some(chain)), Auth::Bearer)
-                .await?;
-        }
-        if let Some(url) = &acceptance.call_leg {
-            let body = callback_registration_body(&callbacks);
-            self.post_ok(&Outgoing::post(url, &body, Some(chain)), Auth::Bearer)
-                .await?;
-        }
         Ok(())
     }
 
@@ -1814,22 +1778,68 @@ mod tests {
             &caller(),
             &callbacks(),
             &Callee::EchoBot,
+            "Sound test",
             "v=0",
-            "abcdef1234",
         );
-        assert_eq!(body["scenario"], "UserInitiatedTestCall");
-        assert_eq!(body["conversationRequest"]["suppressDialout"], true);
         assert_eq!(
-            body["groupChat"]["threadId"],
-            "19:00000000-0000-0000-0000-00000000000a_cf28171e-fcfd-47e4-a1d6-79460b0b3ca0@unq.gbl.spaces"
+            body["conversationRequest"]["scenario"],
+            "UserInitiatedTestCall"
         );
-        assert_eq!(body["debugContent"]["causeId"], "abcdef12");
+        assert!(body.get("scenario").is_none());
+        assert_eq!(body["conversationRequest"]["suppressDialout"], true);
+        assert!(
+            body["groupChat"].is_null(),
+            "the bot's thread goes with /add"
+        );
+        let thread = |add: Value| add["groupChat"]["threadId"].as_str().map(str::to_string);
+        let first = thread(invite_body(&caller(), &callbacks(), &Callee::EchoBot));
+        let second = thread(invite_body(&caller(), &callbacks(), &Callee::EchoBot));
+        assert!(
+            first.as_deref().is_some_and(
+                |t| t.starts_with("19:preview-") && t.len() == "19:preview-".len() + 36
+            )
+        );
+        assert_ne!(first, second, "each sound test names a fresh preview chat");
+        assert!(Callee::EchoBot.added_once_accepted());
+        assert!(!person(false).added_once_accepted());
+    }
+
+    #[test]
+    fn a_placed_calls_offer_names_our_media_leg_like_an_acceptance_does() {
+        let body = place_call_body(
+            &caller(),
+            &callbacks(),
+            &Callee::EchoBot,
+            "Sound test",
+            "v=0",
+        );
+        let media = &body["callInvitation"]["mediaContent"];
+        assert_eq!(media["mediaLegId"], caller().media_leg_id);
+        assert!(media["clientLocation"].is_string());
+        assert_eq!(
+            media["applyChannelParameters"]["multiChannelParameter"]["mids"],
+            json!(["*"])
+        );
+        assert_eq!(body["endpointState"]["endpointStateSequenceNumber"], 1);
+        assert_eq!(body["debugContent"], json!({ "ecsEtag": "\"0\"" }));
+        assert!(body.get("participantPropertyBag").is_none());
     }
 
     #[test]
     fn call_to_a_person_rings_and_carries_the_offer() {
-        let body = place_call_body(&caller(), &callbacks(), &person(false), "v=0 offer", "m");
-        assert!(body.get("scenario").is_none());
+        let body = place_call_body(&caller(), &callbacks(), &person(false), "Maja", "v=0 offer");
+        assert!(body["conversationRequest"].get("scenario").is_none());
+        assert_eq!(
+            body["participants"]["to"],
+            json!([{ "id": "8:orgid:00000000-0000-0000-0000-00000000000b", "displayName": "Maja" }]),
+            "a person is invited in the epconv, with no /add"
+        );
+        assert_eq!(body["callInvitation"]["callModalities"], json!(["Audio"]));
+        let video = place_call_body(&caller(), &callbacks(), &person(true), "Maja", "v=0");
+        assert_eq!(
+            video["callInvitation"]["callModalities"],
+            json!(["Audio", "Video"])
+        );
         assert_eq!(body["conversationRequest"]["suppressDialout"], false);
         assert_eq!(body["groupChat"]["threadId"], "19:a_b@unq.gbl.spaces");
         assert_eq!(body["callInvitation"]["mediaContent"]["blob"], "v=0 offer");
@@ -1838,7 +1848,6 @@ mod tests {
             SDP_CONTENT_TYPE
         );
         assert_eq!(body["participants"]["from"]["endpointId"], "endpoint-1");
-        assert_eq!(body["debugContent"]["causeId"], "m");
         for name in CONVERSATION_LINKS {
             assert!(
                 body["conversationRequest"]["links"][name].is_string(),
@@ -1848,33 +1857,27 @@ mod tests {
     }
 
     #[test]
-    fn invite_asks_for_video_only_when_wanted() {
-        let audio = invite_body(&caller(), &callbacks(), &person(false));
-        assert_eq!(audio["callInvitation"]["callModalities"], json!(["Audio"]));
-        let video = invite_body(&caller(), &callbacks(), &person(true));
-        assert_eq!(
-            video["participantInvitationData"]["callModalities"],
-            json!(["Audio", "Video"])
-        );
+    fn the_sound_test_bot_is_added_by_its_id() {
         let echo = invite_body(&caller(), &callbacks(), &Callee::EchoBot);
         assert_eq!(echo["participants"]["to"][0]["id"], ECHO_BOT_MRI);
-        assert!(echo.get("callInvitation").is_none());
+        assert_eq!(echo["participantInvitationData"], json!({}));
     }
 
     #[test]
-    fn acknowledgement_lists_every_call_leg_link() {
-        let body = acknowledgement_body(&callbacks());
+    fn an_acceptance_is_acknowledged_with_the_calls_callbacks() {
+        let body = acceptance_acknowledgement_body(&callbacks());
         let links = &body["callAcceptanceAcknowledgement"]["links"];
-        for name in CALL_LEG_LINKS {
-            assert!(links[name].is_string(), "{name}");
+        for name in ACCEPTANCE_LINKS {
+            assert_eq!(
+                links[name],
+                callbacks().link(&format!("call/{name}/")),
+                "{name}"
+            );
         }
-        assert!(
-            links["call"]
-                .as_str()
-                .is_some_and(|l| l.ends_with("call/updateMediaDescriptions"))
+        assert_eq!(
+            links["updateMediaDescriptions"],
+            callbacks().link("call/updateMediaDescriptions")
         );
-        let registration = callback_registration_body(&callbacks());
-        assert!(registration["callParticipantUpdate"]["links"]["end"].is_string());
     }
 
     #[test]
@@ -1923,7 +1926,10 @@ mod tests {
     fn placed_call_comes_from_the_body_or_the_location_header() {
         let body = json!({
             "conversationController": "https://cc.skype.com/conv/1",
-            "links": { "addParticipant": "https://cc.skype.com/conv/1/add" }
+            "links": {
+                "addParticipantAndModality": "https://cc.skype.com/conv/1/add",
+                "updateEndpointMetadata": "https://cc.skype.com/conv/1/updateEndpointMetadata",
+            }
         });
         let placed = parse_placed_call(&body, None).unwrap();
         assert_eq!(
@@ -1931,6 +1937,7 @@ mod tests {
             "https://cc.skype.com/conv/1"
         );
         assert!(placed.add_participant.is_some());
+        assert!(placed.update_endpoint_metadata.is_some());
         let from_header =
             parse_placed_call(&json!({}), Some("https://cc.skype.com/conv/2")).unwrap();
         assert_eq!(
@@ -2034,7 +2041,6 @@ mod tests {
             panic!("acceptance");
         };
         assert_eq!(acceptance.sdp_answer.as_deref(), Some("v=0 answer"));
-        assert!(acceptance.acknowledgement.is_some());
         assert_eq!(
             acceptance.end_url().map(|u| u.to_string()).as_deref(),
             Some("https://api.cc.skype.com/leg/1/end")

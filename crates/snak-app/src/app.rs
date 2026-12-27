@@ -42,6 +42,9 @@ use crate::sidebar;
 use crate::timeline::{self, Timeline};
 use crate::*;
 
+#[cfg(feature = "devtools")]
+mod devtools;
+
 // Push is the main update path; polling is the fallback when push is down
 // or a backend doesn't have it.
 /// How long a typing indicator lives without a fresh "typing" from Teams,

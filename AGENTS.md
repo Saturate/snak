@@ -18,6 +18,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Capture incoming-call pushes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_CALL_DUMP=<abs dir> SNAK_LOG=snak_teams=debug`; shapes go to the log as `call push`, full bodies to owner-only files in the dir, never into the repo |
 | Offer video in Teams calls and send the camera once turned on (unproven live), real account only | `SNAK_CALL_VIDEO=1 cargo run -p snak-app --features calls` |
 | MCP server over the user's Teams session | `snak --stdio` (`crates/snak-mcp`) |
+| See and drive a running demo (state, view tree, screenshot, log, allow-listed actions) | `cargo run -p snak-app --features devtools -- --demo`, then the `snak-devtools` MCP server (`cargo run -p snak-devtools`); see `docs/decisions/0002-devtools-endpoint.md` |
 | Changeset | `changesetter add --package default --bump patch\|minor -m "..."`; `--no-bump` for CI, tooling and docs |
 
 The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`, `images`, `shape`) talk to a real Teams account. Never run them unless the user asks.

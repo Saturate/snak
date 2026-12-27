@@ -6,6 +6,8 @@
 mod app;
 mod call_devices;
 mod code_blocks;
+#[cfg(feature = "devtools")]
+mod devtools;
 mod image_cache;
 mod log;
 mod new_message;
@@ -82,9 +84,13 @@ pub fn io<T: Send + 'static>(
     }
 }
 
+fn is_demo() -> bool {
+    std::env::args().any(|arg| arg == "--demo")
+}
+
 /// The only place that knows which service backs the UI.
 fn connector() -> Arc<dyn Connector> {
-    if std::env::args().any(|arg| arg == "--demo") {
+    if is_demo() {
         Arc::new(snak_demo::DemoConnector)
     } else {
         Arc::new(snak_teams::TeamsConnector::new())
@@ -201,11 +207,17 @@ fn main() {
                 }),
                 ..gpui_kit::component::TitleBar::window_options()
             };
-            if let Err(e) = gpui_kit::open_window(options, cx, |window, cx| {
+            match gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| app::Snak::new(connector.clone(), window, cx))
             }) {
-                eprintln!("snak: cannot open window: {e}");
-                cx.quit();
+                #[cfg(feature = "devtools")]
+                Ok((window, snak)) => devtools::start(is_demo(), window, snak.downgrade(), cx),
+                #[cfg(not(feature = "devtools"))]
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("snak: cannot open window: {e}");
+                    cx.quit();
+                }
             }
         });
 }

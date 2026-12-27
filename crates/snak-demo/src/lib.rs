@@ -82,7 +82,11 @@ fn find_message<'a>(messages: &'a mut [Message], id: &MessageId) -> Option<&'a m
     None
 }
 
+/// Emoji picked outside the quick reactions are their own key here.
 fn quick_emoji(key: &str) -> String {
+    if !key.is_ascii() {
+        return key.to_string();
+    }
     QUICK_REACTIONS
         .iter()
         .find(|q| q.key == key)
@@ -285,6 +289,10 @@ impl ChatBackend for DemoBackend {
 
     fn quick_reactions(&self) -> &'static [QuickReaction] {
         QUICK_REACTIONS
+    }
+
+    fn emoji_reaction_key(&self, emoji: &str, _name: &str) -> Option<String> {
+        Some(emoji.to_string())
     }
 
     fn react<'a>(

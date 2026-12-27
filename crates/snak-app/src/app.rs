@@ -17,6 +17,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     message_scroller::{MessageScroller, MessageScrollerState},
+    popover::Popover,
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
     text::{TextView, TextViewStyle},
@@ -27,6 +28,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::code_blocks;
+use crate::composer_emoji::ComposerEmoji;
+use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use snak_chat::{
     Body, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
     ConversationKind, DeviceKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message,
@@ -68,6 +71,11 @@ const DEFAULT_THREAD_WIDTH: f32 = 400.;
 const MIN_THREAD_WIDTH: f32 = 280.;
 const MAX_THREAD_WIDTH: f32 = 600.;
 const SNAK_OPEN: &str = "SNAK_OPEN";
+/// Unsent text for the `SNAK_OPEN` conversation in the demo, so a screenshot
+/// can show what typing it brings up (`:thu` and its suggestions).
+const SNAK_DEMO_DRAFT: &str = "SNAK_DEMO_DRAFT";
+/// Starts the demo with the composer's emoji picker open, for screenshots.
+const SNAK_DEMO_EMOJI_PICKER: &str = "SNAK_DEMO_EMOJI_PICKER";
 const OPEN_TIMELINE: &str = "timeline";
 const TIMELINE_CONVERSATIONS: usize = 20;
 const TIMELINE_FETCHES_AT_ONCE: usize = 4;
@@ -165,10 +173,32 @@ type OnDelete = Rc<dyn Fn(MessageId, &mut Window, &mut App)>;
 /// Toggles the user's reaction: message, reaction key, its emoji, and on/off.
 type OnReact = Rc<dyn Fn(MessageId, String, String, bool, &mut Window, &mut App)>;
 
+/// Puts a saved draft back with the cursor at its end, ready to go on typing.
+fn restore_draft(
+    state: &mut TextareaState,
+    draft: String,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let end = draft.len();
+    state.set_value(draft, window, cx);
+    state.set_selected_range(end..end, cx);
+}
+
+/// Asked of the backend to learn whether it takes reactions beyond the quick row.
+const PROBE_EMOJI: (&str, &str) = ("🙂", "slightly smiling face");
+
+/// Opens the emoji picker for a message's reactions, or closes it with `None`.
+type OnPickReaction = Rc<dyn Fn(Option<MessageId>, &mut Window, &mut App)>;
+
 #[derive(Clone)]
 struct Reacting {
     quick: &'static [QuickReaction],
     on_react: OnReact,
+    /// Set when the backend takes any emoji, so the picker sits by the quick row.
+    picker: Option<Entity<EmojiPicker>>,
+    picking: Option<MessageId>,
+    on_pick: OnPickReaction,
 }
 type OpenProfile = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 /// Opens the image viewer over a message's images, starting at `index`.
@@ -419,6 +449,11 @@ pub struct Snak {
     rows: Rc<Vec<Message>>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
+    composer_emoji: Entity<ComposerEmoji>,
+    thread_composer_emoji: Entity<ComposerEmoji>,
+    reaction_picker: Entity<EmojiPicker>,
+    /// The message whose reaction picker is open.
+    reaction_target: Option<MessageId>,
 
     images: ImageCache,
     gif_toggles: GifToggles,
@@ -510,6 +545,14 @@ impl Snak {
                 .placeholder("Reply")
         });
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search messages…"));
+        let composer_emoji = cx.new(|cx| ComposerEmoji::new(composer.clone(), window, cx));
+        let thread_composer_emoji =
+            cx.new(|cx| ComposerEmoji::new(thread_composer.clone(), window, cx));
+        let reaction_picker = cx.new(|cx| EmojiPicker::new(window, cx));
+        let demo = std::env::args().any(|arg| arg == "--demo");
+        if demo && std::env::var_os(SNAK_DEMO_EMOJI_PICKER).is_some() {
+            composer_emoji.update(cx, |this, _| this.open_picker());
+        }
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let thread_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let profile_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
@@ -564,6 +607,21 @@ impl Snak {
                 if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.send(true, window, cx);
                 }
+            }),
+            cx.subscribe(&reaction_picker, |this, _, event: &PickerEvent, cx| {
+                let Some(id) = this.reaction_target.take() else {
+                    return;
+                };
+                if let PickerEvent::Picked(emoji) = event
+                    && let Some(key) = this.chip_key(&id, &emoji.glyph).or_else(|| {
+                        this.backend
+                            .as_ref()
+                            .and_then(|b| b.emoji_reaction_key(&emoji.glyph, emoji.label()))
+                    })
+                {
+                    this.set_reaction(id, key, emoji.glyph.clone(), true, cx);
+                }
+                cx.notify();
             }),
         ];
 
@@ -620,6 +678,10 @@ impl Snak {
             rows: Rc::default(),
             scroller,
             composer,
+            composer_emoji,
+            thread_composer_emoji,
+            reaction_picker,
+            reaction_target: None,
             images: ImageCache::default(),
             gif_toggles: GifToggles::default(),
             pending: Vec::new(),
@@ -633,7 +695,12 @@ impl Snak {
             thread_drafts: HashMap::new(),
             sidebar_loading: false,
             sidebar_dirty: false,
-            drafts: HashMap::new(),
+            drafts: std::env::var(SNAK_OPEN)
+                .ok()
+                .zip(std::env::var(SNAK_DEMO_DRAFT).ok().filter(|_| demo))
+                .map(|(id, draft)| (ConversationId(id), draft))
+                .into_iter()
+                .collect(),
             presences: HashMap::new(),
             image_viewer: None,
             avatars: HashMap::new(),
@@ -2413,7 +2480,7 @@ impl Snak {
             }
             let draft = self.drafts.remove(&id).unwrap_or_default();
             self.composer
-                .update(cx, |state, cx| state.set_value(draft, window, cx));
+                .update(cx, |state, cx| restore_draft(state, draft, window, cx));
             self.selected = Some(id);
             self.thread_root = None;
             self.older = None;
@@ -2776,7 +2843,7 @@ impl Snak {
                 && let Some(draft) = self.thread_drafts.remove(&(conversation, root_id.clone()))
             {
                 self.thread_composer
-                    .update(cx, |state, cx| state.set_value(draft, window, cx));
+                    .update(cx, |state, cx| restore_draft(state, draft, window, cx));
             }
         }
         let thread = self
@@ -3667,10 +3734,27 @@ impl Snak {
     }
 
     fn reacting(&self, cx: &Context<Self>) -> Option<Reacting> {
-        let quick = self.backend.as_ref()?.quick_reactions();
+        let backend = self.backend.as_ref()?;
+        let quick = backend.quick_reactions();
+        let any_emoji = backend
+            .emoji_reaction_key(PROBE_EMOJI.0, PROBE_EMOJI.1)
+            .is_some();
         let weak = cx.entity().downgrade();
+        let picking_weak = weak.clone();
         Some(Reacting {
             quick,
+            picker: any_emoji.then(|| self.reaction_picker.clone()),
+            picking: self.reaction_target.clone(),
+            on_pick: Rc::new(
+                move |target: Option<MessageId>, _: &mut Window, cx: &mut App| {
+                    picking_weak
+                        .update(cx, |this, cx| {
+                            this.reaction_target = target;
+                            cx.notify();
+                        })
+                        .ok();
+                },
+            ),
             on_react: Rc::new(
                 move |id: MessageId,
                       key: String,
@@ -3683,6 +3767,20 @@ impl Snak {
                 },
             ),
         })
+    }
+
+    /// The key of a chip already showing `glyph` on the message, so picking
+    /// that emoji joins it rather than adding a second chip under another key.
+    fn chip_key(&self, id: &MessageId, glyph: &str) -> Option<String> {
+        [&self.rows, &self.thread_rows]
+            .into_iter()
+            .flat_map(|rows| rows.iter())
+            .flat_map(|row| std::iter::once(row).chain(row.replies.iter()))
+            .find(|m| &m.id == id)?
+            .reactions
+            .iter()
+            .find(|r| same_emoji(&r.emoji, glyph))
+            .map(|r| r.key.clone())
     }
 
     fn set_reaction(
@@ -3918,6 +4016,11 @@ fn thread_rows(root: &Message) -> Vec<Message> {
 
 // A refetch returns the whole page; only touch the scroller when rows changed,
 // so the reader's position survives.
+fn same_emoji(a: &str, b: &str) -> bool {
+    let bare = |s: &str| s.chars().filter(|&c| c != '\u{fe0f}').collect::<String>();
+    bare(a) == bare(b)
+}
+
 fn find_row<'a>(rows: &'a mut [Message], id: &MessageId) -> Option<&'a mut Message> {
     for row in rows {
         if &row.id == id {
@@ -4413,6 +4516,31 @@ fn render_row(
             _ => String::new(),
         };
         let copy_text = plain_text.clone();
+        let picking_here = reacting
+            .as_ref()
+            .is_some_and(|r| r.picking.as_ref() == Some(&row.id));
+        let more_reactions = reacting.as_ref().and_then(|reacting| {
+            let picker = reacting.picker.clone()?;
+            let picker_focus = picker.focus_handle(cx);
+            let on_pick = reacting.on_pick.clone();
+            let id = row.id.clone();
+            Popover::new(("more-reactions", index))
+                .anchor(Anchor::TopRight)
+                .open(picking_here)
+                .on_open_change(move |open, window, cx| {
+                    on_pick(open.then(|| id.clone()), window, cx)
+                })
+                .track_focus(&picker_focus)
+                .trigger(
+                    Button::new(("more-reactions-button", index))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip("More reactions"),
+                )
+                .content(move |_, _, _| picker.clone())
+                .into()
+        });
         let mut bar = h_flex()
             .id(("toolbar", index))
             .absolute()
@@ -4425,7 +4553,7 @@ fn render_row(
             .border_color(theme.border)
             .bg(theme.background)
             .shadow_sm()
-            .opacity(0.)
+            .opacity(if picking_here { 1. } else { 0. })
             .group_hover("msg", |s| s.opacity(1.))
             .children(reacting.iter().flat_map(|reacting| {
                 reacting.quick.iter().enumerate().map(|(i, quick)| {
@@ -4450,6 +4578,7 @@ fn render_row(
                         })
                 })
             }))
+            .children(more_reactions)
             .child(
                 Button::new(("copy", index))
                     .xsmall()
@@ -5986,7 +6115,7 @@ impl Snak {
                     .px_4()
                     .pb_4()
                     .pt_1()
-                    .child(Textarea::new(&self.composer)),
+                    .child(self.composer_emoji.clone()),
             )
             .when_some(self.typing_in(&selected.id), |el, user| {
                 // Unknown people still type; they just go without a name.
@@ -6083,7 +6212,7 @@ impl Snak {
                     .px_4()
                     .pb_4()
                     .pt_1()
-                    .child(Textarea::new(&self.thread_composer)),
+                    .child(self.thread_composer_emoji.clone()),
             )
     }
 
@@ -7212,7 +7341,7 @@ mod ui_tests {
 
     use gpui_kit::TestAppContext;
 
-    use super::{Body, ConversationId, Screen, Snak};
+    use super::{Body, ConversationId, Screen, Snak, same_emoji};
     use crate::{settings::Settings, theme};
 
     const DEMO_READY_WITHIN: Duration = Duration::from_secs(10);
@@ -7551,6 +7680,62 @@ mod ui_tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(wait_for(cx, window, |snak| reaction(snak, "heart")
             == Some((1, true))));
+    }
+
+    #[gpui_kit::test]
+    fn an_emoji_from_the_picker_becomes_my_reaction(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-releases");
+        assert!(wait_for(cx, window, |snak| releases_post(snak).is_some()));
+        window
+            .update(cx, |snak, _, cx| {
+                snak.reaction_target = releases_post(snak).map(|m| m.id.clone());
+                let duck = crate::emoji::by_shortcode("duck").expect("bundled");
+                snak.reaction_picker.update(cx, |_, cx| {
+                    cx.emit(crate::emoji_picker::PickerEvent::Picked(duck))
+                });
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| reaction(snak, "🦆") == Some((1, true))));
+        let closed = window
+            .read_with(cx, |snak, _| snak.reaction_target.is_none())
+            .expect("window open");
+        assert!(closed);
+    }
+
+    #[gpui_kit::test]
+    fn picking_an_emoji_that_already_has_a_chip_joins_that_chip(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "eng-releases");
+        assert!(wait_for(cx, window, |snak| reaction(snak, "like") == Some((2, true))));
+        react(cx, window, "like", "👍", false);
+        assert!(wait_for(cx, window, |snak| reaction(snak, "like")
+            == Some((1, false))));
+        window
+            .update(cx, |snak, _, cx| {
+                snak.reaction_target = releases_post(snak).map(|m| m.id.clone());
+                let thumbs = crate::emoji::by_shortcode("+1").expect("bundled");
+                snak.reaction_picker.update(cx, |_, cx| {
+                    cx.emit(crate::emoji_picker::PickerEvent::Picked(thumbs))
+                });
+            })
+            .expect("window open");
+        let chips = |snak: &Snak| {
+            releases_post(snak).map(|m| {
+                m.reactions
+                    .iter()
+                    .filter(|r| same_emoji(&r.emoji, "👍"))
+                    .map(|r| (r.key.clone(), r.count, r.mine))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let at_once = window
+            .read_with(cx, |snak, _| chips(snak))
+            .expect("window open");
+        assert_eq!(at_once, Some(vec![("like".to_string(), 2, true)]));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(wait_for(cx, window, |snak| chips(snak)
+            == Some(vec![("like".to_string(), 2, true)])));
     }
 
     #[gpui_kit::test]

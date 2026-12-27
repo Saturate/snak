@@ -6,8 +6,11 @@
 mod app;
 mod call_devices;
 mod code_blocks;
+mod composer_emoji;
 #[cfg(feature = "devtools")]
 mod devtools;
+mod emoji;
+mod emoji_picker;
 mod image_cache;
 mod log;
 mod new_message;

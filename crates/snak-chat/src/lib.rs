@@ -560,6 +560,12 @@ pub trait ChatBackend: Send + Sync {
         &[]
     }
 
+    /// The reaction key that sends `emoji` (whose Unicode name is `name`,
+    /// e.g. "thumbs up"), or `None` when only the quick reactions can be sent.
+    fn emoji_reaction_key(&self, _emoji: &str, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Adds the user's reaction `key` (a [`Reaction::key`] or [`QuickReaction::key`]).
     fn react<'a>(
         &'a self,

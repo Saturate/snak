@@ -49,6 +49,9 @@ jobs:
       - name: Call signalling tests, whole calls against a fake Teams on loopback
         run: cargo test -p snak-teams --features calls
 
+      - name: Devtools endpoint and its MCP server
+        run: cargo test -p snak-app --features devtools && cargo test -p snak-devtools
+
   # Keeps the rust-version in Cargo.toml honest.
   msrv:
     runs-on: macos-latest

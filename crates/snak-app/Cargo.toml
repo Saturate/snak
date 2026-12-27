@@ -50,10 +50,12 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Calls inside Snak (#28), see docs/decisions/0001-calls.md. Off by default
 # until answering a 1:1 audio call works (#66).
 calls = ["snak-teams/calls"]
+devtools = ["tokio/net", "tokio/io-util", "tokio/sync"]
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "sync"] }
 
 [lints]
 workspace = true

@@ -426,38 +426,10 @@ fn medias(sdp: &str) -> Vec<String> {
 /// committed capture, down to SDP m-lines; attribute names are left to the
 /// real capture's report. A change here is a change in what Snak sends.
 const KNOWN_DIFFERENCES: &[&str] = &[
-    "Progress: missing header ms-teams-partition",
-    "Progress: missing header x-ms-migration",
-    "Attach: missing header ms-teams-partition",
-    "Attach: missing header x-ms-migration",
-    "EndpointState: missing header ms-teams-partition",
-    "EndpointState: missing header x-ms-migration",
-    "Accept: missing header ms-teams-partition",
-    "Accept: missing header x-ms-migration",
-    "Accept: missing key callAcceptance.mediaContent.applyChannelParameters",
-    "Accept: missing key callAcceptance.mediaContent.applyChannelParameters.multiChannelParameter",
-    "Accept: missing key callAcceptance.mediaContent.applyChannelParameters.multiChannelParameter.mediaParameter",
-    "Accept: missing key callAcceptance.mediaContent.applyChannelParameters.multiChannelParameter.mids",
-    "Accept: missing key callAcceptance.mediaContent.clientLocation",
-    "Accept: missing key callAcceptance.mediaContent.mediaLegId",
-    "Accept sdp: section 2 is video RTP/SAVP where Snak has -",
-    "EndpointMetadata: Snak never sends this step",
     "ParticipantProperties: Snak never sends this step",
-    "Answer: missing header ms-teams-partition",
-    "Answer: missing header x-ms-migration",
-    "Answer: missing key debugContent",
-    "Answer: missing key debugContent.callId",
-    "Answer: missing key debugContent.endpointId",
-    "Answer: missing key mediaAnswer.mediaContent.applyChannelParameters",
-    "Answer: missing key mediaAnswer.mediaContent.applyChannelParameters.multiChannelParameter",
-    "Answer: missing key mediaAnswer.mediaContent.applyChannelParameters.multiChannelParameter.mediaParameter",
-    "Answer: missing key mediaAnswer.mediaContent.applyChannelParameters.multiChannelParameter.mids",
-    "Answer: missing key mediaAnswer.mediaContent.clientLocation",
-    "Answer: missing key mediaAnswer.mediaContent.mediaLegId",
-    "Answer sdp: section 2 (video RTP/SAVP) is live where Snak's is refused",
     "Answer sdp: section 3 (x-data RTP/SAVP) is live where Snak's is refused",
     "order: web client [(Attach, 1), (Progress, 1), (EndpointState, 1), (Accept, 1), (EndpointMetadata, 1), (ParticipantProperties, 1), (Answer, 10)]",
-    "order: Snak       [(Progress, 1), (Attach, 1), (EndpointState, 1), (Accept, 1), (Answer, 10)]",
+    "order: Snak       [(Attach, 1), (Progress, 1), (EndpointState, 1), (Accept, 1), (EndpointMetadata, 1), (Answer, 10)]",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -469,10 +441,11 @@ async fn the_recorded_call_is_answered_step_for_step_and_every_offer_gets_an_ans
     assert_eq!(
         collapse(&outcome.order),
         [
-            (Kind::Progress, 1),
             (Kind::Attach, 1),
+            (Kind::Progress, 1),
             (Kind::EndpointState, 1),
             (Kind::Accept, 1),
+            (Kind::EndpointMetadata, 1),
             (Kind::Answer, offers),
         ]
     );

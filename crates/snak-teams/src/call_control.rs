@@ -644,12 +644,81 @@ pub(crate) struct Offers {
     stopped: VecDeque<(String, Instant)>,
 }
 
+/// Our attachment to a ringing call. Attaches go one at a time, so ringing
+/// and answering share one made as the same participant. Declining, the
+/// caller hanging up, or another device answering abandons it at once,
+/// without waiting for an attach under way: that attach releases its own
+/// leg when it lands.
+#[derive(Default)]
+pub(crate) struct Attachment {
+    attaching: tokio::sync::Mutex<()>,
+    state: Mutex<AttachState>,
+}
+
+#[derive(Default)]
+struct AttachState {
+    /// How to let go of a leg attached from now on, once abandoned.
+    abandoned: Option<Release>,
+    attached: Option<Held>,
+}
+
+/// An attached leg, with the participant id it was attached as and how to
+/// leave the conversation it joined.
+#[derive(Clone)]
+struct Held {
+    call: AttachedCall,
+    participant_id: String,
+    leave: Option<Leave>,
+}
+
+/// How to let go of an attached leg nobody will answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// Turn the leg down: the call was declined, or its caller hung up.
+    Reject,
+    /// Leave the joined conversation: the leg is no longer ours to turn
+    /// down, as another device answered or we joined again as another
+    /// participant, and rejecting it could end the call.
+    Leave,
+}
+
+impl Attachment {
+    /// Nobody attaches from now on. Hands back the leg already attached,
+    /// for the caller to let go of as `release` says.
+    fn abandon(&self, release: Release) -> Option<Held> {
+        let mut state = lock(&self.state);
+        state.abandoned.get_or_insert(release);
+        state.attached.take()
+    }
+
+    fn is_abandoned(&self) -> bool {
+        lock(&self.state).abandoned.is_some()
+    }
+}
+
+type AttachSlot = Arc<Attachment>;
+
+/// How to tell the caller this endpoint rings.
+pub(crate) enum Ringing {
+    /// Through the ring's own `progress` link.
+    Progress(Url),
+    /// Attach first, as the web client does, then through the `progress`
+    /// link the attach answer gives, else the ring's.
+    Attach {
+        offer: Box<IncomingOffer>,
+        slot: AttachSlot,
+    },
+}
+
 struct RingingCall {
     call_id: String,
     offer: Option<IncomingOffer>,
     rang: bool,
     /// The caller was told this endpoint rings.
     progress_sent: bool,
+    attached: AttachSlot,
+    /// The user answered it here.
+    answering: bool,
     /// Us as this call's participant, once a request about it was made.
     caller: Option<Caller>,
     since: Instant,
@@ -669,6 +738,8 @@ impl Offers {
                     offer: None,
                     rang: false,
                     progress_sent: false,
+                    attached: AttachSlot::default(),
+                    answering: false,
                     caller: None,
                     since: now,
                 });
@@ -702,22 +773,55 @@ impl Offers {
             .clone()
     }
 
-    /// The offer's `progress` link, once per call: the first ask gets it,
-    /// later ones `None`, so the caller hears "ringing" once.
-    pub(crate) fn progress_once(&mut self, call_id: &str, now: Instant) -> Option<Url> {
+    /// How to tell the caller `call_id` rings, once per call: the first ask
+    /// gets it, later ones `None`, so the caller hears "ringing" once. A
+    /// ring that can be attached to is attached to first.
+    pub(crate) fn ringing_once(&mut self, call_id: &str, now: Instant) -> Option<Ringing> {
         self.expire(now);
         let entry = self.entries.iter_mut().find(|e| e.call_id == call_id)?;
         if entry.progress_sent {
             return None;
         }
-        let link = entry.offer.as_ref()?.links.progress.clone()?;
+        let offer = entry.offer.as_ref()?;
+        let ringing = if offer.sdp_offer.is_none() && offer.links.attach.is_some() {
+            Ringing::Attach {
+                offer: Box::new(offer.clone()),
+                slot: entry.attached.clone(),
+            }
+        } else {
+            Ringing::Progress(offer.links.progress.clone()?)
+        };
         entry.progress_sent = true;
-        Some(link)
+        Some(ringing)
+    }
+
+    pub(crate) fn mark_answering(&mut self, call_id: &str, now: Instant) {
+        self.expire(now);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.call_id == call_id) {
+            entry.answering = true;
+        }
+    }
+
+    fn answering(&mut self, call_id: &str, now: Instant) -> bool {
+        self.expire(now);
+        self.entries
+            .iter()
+            .any(|e| e.call_id == call_id && e.answering)
+    }
+
+    /// Where ringing `call_id`'s attachment is kept.
+    fn attach_slot(&mut self, call_id: &str, now: Instant) -> Option<AttachSlot> {
+        self.expire(now);
+        self.entries
+            .iter()
+            .find(|e| e.call_id == call_id)
+            .map(|e| e.attached.clone())
     }
 
     /// Us as the participant of ringing call `call_id`: the one made for
     /// its first request, or a new one from `make` kept for the next. It
-    /// takes the participant id the latest ring named, when it named one.
+    /// takes the participant id the latest ring named, when it named one,
+    /// and the call id as its chain id, as the web client does.
     pub(crate) fn caller(
         &mut self,
         call_id: &str,
@@ -729,7 +833,10 @@ impl Offers {
             return make();
         };
         let named = entry.offer.as_ref().and_then(|o| o.participant_id.clone());
-        let caller = entry.caller.get_or_insert_with(make);
+        let caller = entry.caller.get_or_insert_with(|| Caller {
+            chain_id: call_id.to_string(),
+            ..make()
+        });
         if let Some(id) = named {
             caller.participant_id = id;
         }
@@ -783,6 +890,8 @@ struct Farewell {
     cancelled: bool,
     /// Try the leg's `end` before leaving.
     end_first: bool,
+    /// The call's chain id.
+    chain: String,
 }
 
 /// One way to tell Teams a call is over.
@@ -1434,10 +1543,11 @@ impl CallControl {
             })
     }
 
-    /// Tells the caller this endpoint rings, once per call, when its offer
-    /// carried a `progress` link and Snak can answer it: not a group call,
-    /// and no call already running. Failing only costs the caller's
-    /// "ringing" hint, so it is logged and otherwise ignored.
+    /// Tells the caller this endpoint rings, once per call, when Snak can
+    /// answer it: not a group call, and no call already running. A ring in
+    /// the web client's shape is attached to first, as the web client does,
+    /// and the answer reuses that attachment. Failing only costs the
+    /// caller's "ringing" hint, so it is logged and otherwise ignored.
     pub(crate) fn tell_caller_ringing(
         self: &Arc<Self>,
         client: &Arc<TeamsClient>,
@@ -1451,10 +1561,43 @@ impl CallControl {
         let Ok(calls) = self.teams_calls(client) else {
             return;
         };
-        let Some((link, caller)) = self.ringing_report(call_id, || calls.caller()) else {
+        let Some((ringing, caller)) = self.ringing_report(call_id, || calls.caller()) else {
             return;
         };
+        let control = self.clone();
+        let call_id = call_id.to_string();
         tokio::spawn(async move {
+            let caller = lock(&control.offers).caller(&call_id, Instant::now(), || caller);
+            let (link, slot) = match ringing {
+                Ringing::Progress(link) => (Some(link), None),
+                Ringing::Attach { offer, slot } => {
+                    match attach_once(&calls, &caller, &session, &offer, &slot).await {
+                        Ok(Some(attached)) => (
+                            attached.progress.or_else(|| offer.links.progress.clone()),
+                            Some(slot),
+                        ),
+                        Ok(None) => {
+                            tracing::debug!("call: stopped ringing before it was attached");
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %kind(&e), "call: attaching while ringing failed");
+                            (offer.links.progress.clone(), Some(slot))
+                        }
+                    }
+                }
+            };
+            let Some(link) = link else {
+                tracing::debug!("call: no progress link; ringing not reported");
+                return;
+            };
+            let gone = lock(&control.offers)
+                .peek(&call_id, Instant::now())
+                .is_none();
+            if gone || slot.is_some_and(|s| s.is_abandoned()) {
+                tracing::debug!("call: stopped ringing; ringing not reported");
+                return;
+            }
             match calls.ringing(&caller, &session, &link).await {
                 Ok(()) => tracing::debug!("call: told the caller it rings here"),
                 Err(e) => tracing::debug!(error = %kind(&e), "call: ringing not reported"),
@@ -1468,7 +1611,7 @@ impl CallControl {
         &self,
         call_id: &str,
         make: impl FnOnce() -> Caller,
-    ) -> Option<(Url, Caller)> {
+    ) -> Option<(Ringing, Caller)> {
         if lock(&self.active).is_some() {
             tracing::debug!("call: busy; ringing not reported");
             return None;
@@ -1478,8 +1621,17 @@ impl CallControl {
         if offers.peek(call_id, now).is_none_or(|o| o.group) {
             return None;
         }
-        let link = offers.progress_once(call_id, now)?;
-        Some((link, offers.caller(call_id, now, make)))
+        let ringing = offers.ringing_once(call_id, now)?;
+        Some((ringing, offers.caller(call_id, now, make)))
+    }
+
+    /// The chain id of call `id`'s requests: its caller's, else the call id.
+    fn chain_of(&self, id: &CallId) -> String {
+        lock(&self.active)
+            .as_ref()
+            .filter(|a| &a.id == id)
+            .and_then(|a| a.caller.as_ref())
+            .map_or_else(|| id.0.clone(), |caller| caller.chain_id.clone())
     }
 
     /// Keeps the active call `id` alive with Teams until it ends.
@@ -1498,9 +1650,10 @@ impl CallControl {
         };
         let every = self.keep_alive_every.unwrap_or(keep_alive.every);
         tracing::debug!(every_secs = every.as_secs(), "call: keep-alive scheduled");
+        let chain = self.chain_of(id);
         self.spawn_keep_alive(id, every, move || {
-            let (calls, keep_alive) = (calls.clone(), keep_alive.clone());
-            async move { calls.keep_alive(&keep_alive).await }
+            let (calls, keep_alive, chain) = (calls.clone(), keep_alive.clone(), chain.clone());
+            async move { calls.keep_alive(&keep_alive, &chain).await }
         });
     }
 
@@ -1544,15 +1697,42 @@ impl CallControl {
     }
 
     /// A call stopped ringing here. If it ended while Snak was answering
-    /// it, that call is over too.
+    /// it, that call is over too. A leg attached while it rang is let go of:
+    /// turned down when the caller hung up, left when another device
+    /// answered a call Snak wasn't answering. When Snak was answering,
+    /// "answered elsewhere" may be Teams confirming that very answer, so
+    /// the leg is kept.
     pub(crate) async fn on_call_stopped(&self, call_id: &str, reason: CallStopReason) {
-        lock(&self.offers).stop(call_id, reason == CallStopReason::Ended, Instant::now());
+        let ended = reason == CallStopReason::Ended;
+        let (slot, answering) = {
+            let mut offers = lock(&self.offers);
+            let now = Instant::now();
+            let found = (
+                offers.attach_slot(call_id, now),
+                offers.answering(call_id, now),
+            );
+            offers.stop(call_id, ended, now);
+            found
+        };
         let ours = lock(&self.active)
             .as_ref()
             .is_some_and(|a| a.id.0 == call_id);
-        if ours && reason == CallStopReason::Ended {
+        let release = if ended {
+            Some(Release::Reject)
+        } else {
+            (!answering && !ours).then_some(Release::Leave)
+        };
+        let held = slot
+            .zip(release)
+            .and_then(|(slot, release)| slot.abandon(release).zip(Some(release)));
+        if ours && ended {
             tracing::debug!("call: ended by the caller");
             self.finish(&CallId(call_id.to_string())).await;
+            return;
+        }
+        let calls = lock(&self.calls).clone();
+        if let (Some((held, release)), Some(calls)) = (held, calls) {
+            let_go(&calls, &held, release, call_id).await;
         }
     }
 
@@ -1583,7 +1763,11 @@ impl CallControl {
             ));
         }
         let calls = self.teams_calls(client)?;
-        let caller = lock(&self.offers).caller(&call.0, Instant::now(), || calls.caller());
+        let caller = {
+            let mut offers = lock(&self.offers);
+            offers.mark_answering(&call.0, Instant::now());
+            offers.caller(&call.0, Instant::now(), || calls.caller())
+        };
         let mut reject = offer.links.reject.clone();
         let result = self
             .answer_offer(
@@ -1598,7 +1782,7 @@ impl CallControl {
         lock(&self.offers).forget(&call.0);
         if result.is_err() && !self.stopped_meanwhile(call) {
             match reject {
-                Some(reject) => match calls.reject(&reject).await {
+                Some(reject) => match calls.reject(&reject, &caller.chain_id).await {
                     Ok(()) => tracing::debug!("call: turned down after answering failed"),
                     Err(e) => {
                         tracing::warn!(error = %kind(&e), "call: turning down failed too");
@@ -1633,10 +1817,16 @@ impl CallControl {
                 leave: leave_for(None),
             }),
             None => {
-                let attached = calls.attach(caller, session, offer).await.map_err(|e| {
-                    tracing::warn!(error = %kind(&e), "call: attaching failed");
-                    ChatError::from(e)
-                })?;
+                let slot = lock(&self.offers)
+                    .attach_slot(&call.0, Instant::now())
+                    .unwrap_or_default();
+                let attached = attach_once(calls, caller, session, offer, &slot)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(error = %kind(&e), "call: attaching failed");
+                        ChatError::from(e)
+                    })?
+                    .ok_or_else(|| other("this call stopped ringing"))?;
                 if attached.reject.is_some() {
                     reject.clone_from(&attached.reject);
                 }
@@ -1661,15 +1851,8 @@ impl CallControl {
             }
             Route::Attached(attached) => {
                 let leave = leave_for(attached.leave.as_ref());
-                self.accept_attached(
-                    client,
-                    session,
-                    call,
-                    calls,
-                    &attached,
-                    (caller, leave, offer.video),
-                )
-                .await
+                self.accept_attached(client, session, call, calls, &attached, (caller, leave))
+                    .await
             }
         }
     }
@@ -1720,6 +1903,7 @@ impl CallControl {
                 offer.acceptance.as_ref(),
                 &answer,
                 video,
+                &caller.chain_id,
             )
             .await
         {
@@ -1762,15 +1946,15 @@ impl CallControl {
         id: &CallId,
         calls: &TeamsCalls,
         attached: &AttachedCall,
-        (caller, leave, video_offered): (&Caller, Option<Leave>, bool),
+        (caller, leave): (&Caller, Option<Leave>),
     ) -> Result<(), ChatError> {
-        let gathered = gather(
-            calls,
-            self.video && (attached.video || video_offered),
-            self.media_ip,
-        )
-        .await?;
+        let gathered = gather(calls, self.video, self.media_ip).await?;
         let (offer_sdp, crypto) = gathered.offer(ACCEPTING_SETUP)?;
+        let offer_sdp = if gathered.video.is_some() {
+            offer_sdp
+        } else {
+            sdp::with_refused_video(&offer_sdp)
+        };
         let mut active = gathered.into_active(
             id.clone(),
             String::new(),
@@ -1797,6 +1981,7 @@ impl CallControl {
                     active.end = leg.end_url();
                 }
                 self.keep_alive(client, id, leg.keep_alive());
+                report_endpoint_metadata(calls, session, caller, attached).await;
             }
             Err(e) => {
                 tracing::warn!(error = %kind(&e), "call: accepting failed");
@@ -1844,13 +2029,22 @@ impl CallControl {
         client: &Arc<TeamsClient>,
         call: &CallId,
     ) -> Result<(), ChatError> {
-        let offer = lock(&self.offers).take(&call.0, Instant::now());
-        let Some(reject) = offer.and_then(|o| o.links.reject) else {
+        let (slot, offer) = {
+            let mut offers = lock(&self.offers);
+            let now = Instant::now();
+            let found = (offers.attach_slot(&call.0, now), offers.take(&call.0, now));
+            offers.stop(&call.0, true, now);
+            found
+        };
+        let attached_reject = slot
+            .and_then(|slot| slot.abandon(Release::Reject))
+            .and_then(|held| held.call.reject);
+        let Some(reject) = attached_reject.or_else(|| offer.and_then(|o| o.links.reject)) else {
             tracing::debug!("call: no reject link; declined here only");
             return Ok(());
         };
         let calls = self.teams_calls(client)?;
-        match calls.reject(&reject).await {
+        match calls.reject(&reject, &call.0).await {
             Ok(()) => tracing::debug!("call: declined"),
             Err(e) => {
                 tracing::warn!(error = %kind(&e), "call: declining failed; declined here only");
@@ -1914,7 +2108,7 @@ impl CallControl {
                     active.end = acceptance.end_url();
                 }
                 if let Some(session) = &session
-                    && let Err(e) = self.confirm(client, session, &acceptance).await
+                    && let Err(e) = self.confirm(client, session, &id, &acceptance).await
                 {
                     tracing::warn!(error = %e, "call: connecting failed");
                     self.hang_up(client, &id).await.ok();
@@ -2234,11 +2428,12 @@ impl CallControl {
         &self,
         client: &Arc<TeamsClient>,
         session: &PushSession,
+        id: &CallId,
         acceptance: &Acceptance,
     ) -> Result<(), String> {
         let calls = self.teams_calls(client).map_err(|e| e.to_string())?;
         calls
-            .confirm(session, acceptance)
+            .confirm(session, acceptance, &self.chain_of(id))
             .await
             .map_err(|e| format!("confirming failed: {}", kind(&e)))?;
         tracing::debug!("call: acceptance confirmed");
@@ -2538,7 +2733,12 @@ impl CallControl {
             }
         }
         self.emit(Event::CallEnded(id.clone())).await;
+        let chain = active
+            .caller
+            .as_ref()
+            .map_or_else(|| id.0.clone(), |caller| caller.chain_id.clone());
         Some(Farewell {
+            chain,
             cancelled: active.direction == Direction::Placed && active.stage == Stage::Ringing,
             end_first: active.end_first,
             end: active.end,
@@ -2558,6 +2758,7 @@ impl CallControl {
             return Ok(());
         };
         let calls = self.teams_calls(client)?;
+        let chain = farewell.chain.clone();
         let mut result = None;
         for goodbye in farewell.goodbyes() {
             let sent = match &goodbye {
@@ -2565,10 +2766,10 @@ impl CallControl {
                     tracing::debug!(cancelled, "call: leaving the conversation");
                     calls.leave(leave, *cancelled).await
                 }
-                Goodbye::End(end) => calls.hang_up(end).await,
+                Goodbye::End(end) => calls.hang_up(end, &chain).await,
                 Goodbye::Reject(reject) => {
                     tracing::debug!("call: no end link; turning the leg down instead");
-                    calls.reject(reject).await
+                    calls.reject(reject, &chain).await
                 }
             };
             match sent {
@@ -3146,6 +3347,115 @@ fn prepare_stream(
 /// How long the mute report may hold up accepting, while the caller hears
 /// ringing.
 const MUTE_REPORT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Attaches to a ringing call as `caller`, once: the attachment `slot`
+/// holds when it was made as the same participant, else a new one kept
+/// there, so a ring that moved us to another participant id gets a leg
+/// joined as that id. The old leg leaves its conversation first, briefly
+/// waited for, so a leave Teams matched by endpoint rather than
+/// participant can't drop the new leg. `None`
+/// once the attachment was abandoned; an attach that lands after that lets
+/// its leg go.
+async fn attach_once(
+    calls: &TeamsCalls,
+    caller: &Caller,
+    session: &PushSession,
+    offer: &IncomingOffer,
+    slot: &AttachSlot,
+) -> Result<Option<AttachedCall>, CoreError> {
+    let _turn = slot.attaching.lock().await;
+    let old = {
+        let mut state = lock(&slot.state);
+        if state.abandoned.is_some() {
+            return Ok(None);
+        }
+        if let Some(held) = &state.attached
+            && held.participant_id == caller.participant_id
+        {
+            return Ok(Some(held.call.clone()));
+        }
+        state.attached.take()
+    };
+    if let Some(old) = old {
+        tracing::debug!("call: attaching again as another participant; leaving the old leg first");
+        let leaving = let_go(calls, &old, Release::Leave, &caller.chain_id);
+        if tokio::time::timeout(MUTE_REPORT_TIMEOUT, leaving)
+            .await
+            .is_err()
+        {
+            tracing::debug!("call: leaving the old leg timed out; attaching anyway");
+        }
+    }
+    let attached = calls.attach(caller, session, offer).await?;
+    let callbacks = Callbacks::new(session);
+    let held = Held {
+        leave: attached
+            .leave
+            .as_ref()
+            .map(|url| Leave::new(url.clone(), caller, &callbacks)),
+        call: attached.clone(),
+        participant_id: caller.participant_id.clone(),
+    };
+    let abandoned = {
+        let mut state = lock(&slot.state);
+        if state.abandoned.is_none() {
+            state.attached = Some(held.clone());
+        }
+        state.abandoned
+    };
+    if let Some(release) = abandoned {
+        let_go(calls, &held, release, &caller.chain_id).await;
+        return Ok(None);
+    }
+    Ok(Some(attached))
+}
+
+/// Lets go of a leg attached for a call Snak won't answer, as `release`
+/// says.
+async fn let_go(calls: &TeamsCalls, held: &Held, release: Release, chain: &str) {
+    let sent = match release {
+        Release::Reject => match &held.call.reject {
+            Some(reject) => calls.reject(reject, chain).await,
+            None => {
+                tracing::debug!("call: no reject link for the attached leg");
+                return;
+            }
+        },
+        Release::Leave => match &held.leave {
+            Some(leave) => calls.leave(leave, false).await,
+            None => {
+                tracing::debug!("call: no leave link for the attached leg");
+                return;
+            }
+        },
+    };
+    match sent {
+        Ok(()) => tracing::debug!(?release, "call: attached leg let go"),
+        Err(e) => {
+            tracing::debug!(?release, error = %kind(&e), "call: letting the attached leg go failed")
+        }
+    }
+}
+
+/// Tells the joined conversation what our endpoint can do after accepting,
+/// as the web client does. Best effort, and as brief as the mute report:
+/// the call goes on without it.
+async fn report_endpoint_metadata(
+    calls: &TeamsCalls,
+    session: &PushSession,
+    caller: &Caller,
+    attached: &AttachedCall,
+) {
+    let Some(url) = &attached.update_endpoint_metadata else {
+        return;
+    };
+    let report = calls.update_endpoint_metadata(caller, session, url);
+    match tokio::time::timeout(MUTE_REPORT_TIMEOUT, report).await {
+        Ok(Ok(())) => tracing::debug!("call: endpoint metadata reported"),
+        Ok(Err(e)) => tracing::debug!(error = %kind(&e), "call: endpoint metadata not reported"),
+        Err(_) => tracing::debug!("call: endpoint metadata report timed out"),
+    }
+}
 
 /// How long one answer to the far end's media may take; later answers
 /// wait behind it.
@@ -4078,6 +4388,7 @@ m=x-data 3480 RTP/SAVP 127\r\n"
             leave: leave.then(test_leave),
             cancelled: false,
             end_first: false,
+            chain: "c1".into(),
         };
         assert_eq!(
             leaves(&farewell(true, true, true).goodbyes()),
@@ -4121,6 +4432,21 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         assert_eq!(
             offers.caller("c1", now, make).participant_id,
             "given-by-teams"
+        );
+    }
+
+    #[test]
+    fn a_ringing_calls_requests_chain_on_its_call_id() {
+        let now = Instant::now();
+        let mut offers = Offers::default();
+        offers.keep(offer("c1"), now);
+        let make = || Caller::new("8:orgid:a".into(), String::new());
+        let first = offers.caller("c1", now, make);
+        assert_eq!(first.chain_id, "c1");
+        assert_eq!(
+            offers.caller("c1", now, make).media_leg_id,
+            first.media_leg_id,
+            "one media leg for the whole call"
         );
     }
 
@@ -4663,15 +4989,29 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         let now = Instant::now();
         let mut offers = Offers::default();
         offers.keep(offer_with_progress("c1"), now);
-        assert!(
-            offers
-                .progress_once("c1", now)
-                .is_some_and(|l| l.path().ends_with("/progress"))
-        );
-        assert!(offers.progress_once("c1", now).is_none());
+        assert!(matches!(
+            offers.ringing_once("c1", now),
+            Some(Ringing::Progress(l)) if l.path().ends_with("/progress")
+        ));
+        assert!(offers.ringing_once("c1", now).is_none());
         offers.keep(offer("c2"), now);
-        assert!(offers.progress_once("c2", now).is_none());
-        assert!(offers.progress_once("unknown", now).is_none());
+        assert!(offers.ringing_once("c2", now).is_none());
+        assert!(offers.ringing_once("unknown", now).is_none());
+        let attachable = crate::calls::parse_incoming_offer(
+            "c3",
+            &serde_json::json!({
+                "callNotification": { "links": {
+                    "attach": "https://api.flightproxy.teams.microsoft.com/cc/v1/forked/3/attach",
+                } }
+            }),
+        )
+        .expect("offer");
+        offers.keep(attachable, now);
+        assert!(matches!(
+            offers.ringing_once("c3", now),
+            Some(Ringing::Attach { .. })
+        ));
+        assert!(offers.ringing_once("c3", now).is_none());
         assert!(offers.peek("c1", now).is_some(), "still answerable");
     }
 

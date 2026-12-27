@@ -38,6 +38,8 @@ pub struct TeamsClient {
     refresh_token: Mutex<String>,
     tokens: Mutex<HashMap<&'static str, AccessToken>>,
     region: String,
+    /// The tenant's partition from authz; empty when authz named none.
+    partition: String,
     me: Me,
     /// Sign-out epoch this client started under; see `store::epoch`.
     store_epoch: u64,
@@ -51,6 +53,7 @@ impl TeamsClient {
             refresh_token: Mutex::new(login.token),
             tokens: Mutex::new(HashMap::new()),
             region: String::new(),
+            partition: String::new(),
             store_epoch: login.epoch,
             me: Me {
                 id: String::new(),
@@ -59,7 +62,11 @@ impl TeamsClient {
                 user_principal_name: None,
             },
         };
-        client.region = client.discover_region().await?;
+        (client.region, client.partition) = client.discover_region().await?;
+        tracing::debug!(
+            partition = !client.partition.is_empty(),
+            "authz: whether it named a partition"
+        );
         client.me = client
             .get_json(scope::GRAPH, "https://graph.microsoft.com/v1.0/me")
             .await?;
@@ -83,6 +90,7 @@ impl TeamsClient {
             refresh_token: Mutex::new(String::new()),
             tokens: Mutex::new(tokens),
             region: "emea".into(),
+            partition: "test01".into(),
             me: Me {
                 id: id.to_string(),
                 display_name: Some(display_name.to_string()),
@@ -93,12 +101,25 @@ impl TeamsClient {
         }
     }
 
+    /// This client as if authz had named no partition.
+    #[cfg(all(test, feature = "calls"))]
+    pub(crate) fn without_partition(mut self) -> Self {
+        self.partition.clear();
+        self
+    }
+
     pub fn me(&self) -> &Me {
         &self.me
     }
 
     pub fn region(&self) -> &str {
         &self.region
+    }
+
+    /// The tenant's partition, which the web client sends with every call
+    /// request; `None` when authz named none.
+    pub fn partition(&self) -> Option<&str> {
+        Some(self.partition.as_str()).filter(|p| !p.is_empty())
     }
 
     pub(crate) async fn token(&self, scope: &'static str) -> Result<String> {
@@ -220,12 +241,17 @@ impl TeamsClient {
 
     // Squads hardcodes `emea`. The authz response says which regional chat
     // service this tenant lives on, e.g. https://emea.ng.msg.teams.microsoft.com.
-    async fn discover_region(&self) -> Result<String> {
+    async fn discover_region(&self) -> Result<(String, String)> {
         let (body, _) = self.authz().await?;
         self.cache_skype_token(&body).await;
-
+        let partition = body
+            .get("partition")
+            .and_then(Value::as_str)
+            .filter(|p| p.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or_default()
+            .to_string();
         if let Some(region) = body.get("region").and_then(Value::as_str) {
-            return Ok(region.to_string());
+            return Ok((region.to_string(), partition));
         }
         let from_chat_service = body
             .pointer("/regionGtms/chatService")
@@ -233,7 +259,10 @@ impl TeamsClient {
             .and_then(|url| url.strip_prefix("https://"))
             .and_then(|host| host.split('.').next())
             .map(str::to_string);
-        Ok(from_chat_service.unwrap_or_else(|| "emea".to_string()))
+        Ok((
+            from_chat_service.unwrap_or_else(|| "emea".to_string()),
+            partition,
+        ))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, scope: &'static str, url: &str) -> Result<T> {

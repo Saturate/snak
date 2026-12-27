@@ -47,7 +47,7 @@ A capture of the web client (2026-12-04) shows Teams keying calls with DTLS-SRTP
 - Media code can be tested without an account: SDP, SRTP and RTP tests run on fixed vectors, and a loopback call between two media sessions needs no Teams at all.
 - When Teams changes its signalling, the change stays inside `snak-teams`; the media stack and the UI don't move.
 - Building without `calls` keeps today's binary size and dependency set, so chat-only users and CI jobs that skip calls pay nothing.
-- The camera (`snak-media`'s `camera` feature) opens only when the user turns it on, and only joins a call whose answer took video. Adding video to an audio-only call needs a new offer and answer (renegotiation), which isn't built.
+- The camera (`snak-media`'s `camera` feature) opens only when the user turns it on, and only joins a call whose answer took video. Adding video to an audio-only call needs a new offer and answer (renegotiation), which isn't built; with video on (`SNAK_CALL_VIDEO`), Snak accepts every call with a video m-line, as the web client does, so an answered audio call can take the camera later. With video off the acceptance carries the m-line refused (port 0).
 - The cost is a trait boundary between `snak-teams` and `snak-calls` that ost doesn't have, so ported signalling code needs reshaping, not just copying.
 
 Revisit if Teams' media stack turns out to need Microsoft-specific transport that can't be kept apart from signalling, or if a second backend never appears and the trait in `snak-chat` only adds indirection.

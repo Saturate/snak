@@ -25,8 +25,8 @@ use crate::call_audio::{AnyMicrophone, LiveSink};
 use crate::calls::{Callee, Reroute, TeamsCalls};
 use crate::client::TeamsClient;
 use crate::trouter::{
-    EVT_CALL_ENDED, EVT_INCOMING_CALL, PushEvent, PushSession, call_push_for_tests,
-    relayed_for_tests,
+    EVT_ANSWERED_ELSEWHERE, EVT_CALL_ENDED, EVT_INCOMING_CALL, PushEvent, PushSession,
+    call_push_for_tests, relayed_for_tests,
 };
 use fake_teams::{
     CONTROLLER_HOST, CONVERSATION_PATH, EPCONV_PATH, FLIGHTPROXY_HOST, FakeTeams, LEAVE_PATH,
@@ -37,6 +37,8 @@ use far_end::{
     synthetic_camera,
 };
 
+/// The partition `TeamsClient::signed_in_for_tests` has.
+const TEST_PARTITION: &str = "test01";
 const SURL: &str = "https://pub.trouter.teams.microsoft.com:3443/v4/f/test-session/";
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a call may take to connect: a DTLS handshake whose first flight
@@ -70,6 +72,8 @@ struct Setup {
     video: bool,
     answer_timeout: Duration,
     keep_alive: Option<Duration>,
+    /// Authz named a partition.
+    partition: bool,
 }
 
 impl Default for Setup {
@@ -78,6 +82,7 @@ impl Default for Setup {
             video: false,
             answer_timeout: WAIT * 4,
             keep_alive: None,
+            partition: true,
         }
     }
 }
@@ -105,10 +110,13 @@ fn snak(teams: &FakeTeams, setup: Setup) -> Snak {
     control.video = setup.video;
     control.answer_timeout = setup.answer_timeout;
     control.keep_alive_every = setup.keep_alive;
-    let client = Arc::new(TeamsClient::signed_in_for_tests(
-        "00000000-0000-0000-0000-00000000000a",
-        "Test User",
-    ));
+    let client =
+        TeamsClient::signed_in_for_tests("00000000-0000-0000-0000-00000000000a", "Test User");
+    let client = Arc::new(if setup.partition {
+        client
+    } else {
+        client.without_partition()
+    });
     let calls = TeamsCalls::rerouted(
         client.clone(),
         Reroute {
@@ -416,6 +424,21 @@ async fn answer_attached(
             .sdp("/callAcceptance/mediaContent/blob")
             .contains("m=audio")
     );
+    let metadata = teams
+        .wait_for(&format!("/conv/{call_id}/updateEndpointMetadata"))
+        .await;
+    assert_eq!(metadata.method, "PUT");
+    for request in [&attach, &accept, &metadata] {
+        assert_eq!(request.header("ms-teams-partition"), Some(TEST_PARTITION));
+        assert_eq!(request.header("x-ms-migration"), Some("True"));
+        assert_eq!(request.header("x-microsoft-skype-chain-id"), Some(call_id));
+    }
+    let offered = accept.sdp("/callAcceptance/mediaContent/blob");
+    assert!(
+        offered.contains("m=video"),
+        "the acceptance always lays out video"
+    );
+    assert_eq!(snak_calls::sdp::accepts_video(&offered), video);
     let renegotiation = accept.link("/callAcceptance/links/mediaRenegotiation");
     let far_offer = far.offer();
     snak.signal(
@@ -424,6 +447,7 @@ async fn answer_attached(
     )
     .await;
     let answered = teams.wait_for("/cc/v1/negotiations/1/answer").await;
+    assert_eq!(answered.header("x-microsoft-skype-chain-id"), Some(call_id));
     let answer = answered.sdp("/mediaAnswer/mediaContent/blob");
     let far_call = far.connect(&answer, true).await;
     let (id, _) = snak.connected().await;
@@ -549,7 +573,7 @@ async fn an_inline_offer_is_answered_then_accepted_and_hangs_up_through_its_end_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn declining_posts_the_rejection_with_the_skype_token_off_flightproxy() {
+async fn declining_rejects_the_leg_attached_while_ringing() {
     let teams = FakeTeams::start();
     let snak = snak(&teams, Setup::default());
     assert!(
@@ -557,39 +581,265 @@ async fn declining_posts_the_rejection_with_the_skype_token_off_flightproxy() {
             .await
             .is_empty()
     );
+    let attach = teams.wait_for("/cc/v1/forked/in-3/attach").await;
+    assert_eq!(attach.host, CONTROLLER_HOST);
+    assert_eq!(
+        attach.token,
+        Token::Skype,
+        "off FlightProxy only the Skype token goes"
+    );
+    teams.wait_for("/cc/v1/incoming/in-3/progress").await;
     snak.control
         .decline(&snak.client, &CallId("in-3".into()))
         .await
         .expect("declined");
-    let reject = teams.wait_for("/cc/v1/forked/in-3/reject").await;
-    assert_eq!(reject.host, CONTROLLER_HOST);
-    assert_eq!(reject.token, Token::Skype);
+    let reject = teams.wait_for("/cc/v1/incoming/in-3/reject").await;
     assert_eq!(reject.body["sessionRejection"]["code"], 603);
+    assert!(teams.find("/cc/v1/forked/in-3/reject").is_none());
     assert!(
         snak.answer("in-3").await.is_err(),
         "a declined call stops ringing"
     );
-    assert!(teams.find("/cc/v1/forked/in-3/attach").is_none());
+    tokio::time::sleep(QUIET).await;
+    let rejects = teams
+        .paths()
+        .into_iter()
+        .filter(|p| p.ends_with("/reject"))
+        .count();
+    assert_eq!(
+        rejects, 1,
+        "declined once, and the answer after it sent nothing"
+    );
+    assert_eq!(teams.all("/cc/v1/forked/in-3/attach").len(), 1);
     teams.assert_tokens_stayed_put();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_the_caller_hangs_up_while_ringing_can_no_longer_be_answered() {
-    let teams = FakeTeams::start();
+    let teams = FakeTeams::start_with(stalled_attach("in-4", 200, ATTACH_STALL));
     let snak = snak(&teams, Setup::default());
     snak.ring("in-4", &web_invite("in-4", flightproxy, false))
         .await;
+    teams.wait_arrived("/cc/v1/forked/in-4/attach").await;
     snak.stop_ringing("in-4").await;
     let error = snak.answer("in-4").await.expect_err("stopped ringing");
     assert!(error.to_string().contains("stopped ringing"), "{error}");
     assert!(!snak.has_call());
-    teams.wait_for("/cc/v1/forked/in-4/progress").await;
+    teams.wait_for("/cc/v1/incoming/in-4/reject").await;
     tokio::time::sleep(QUIET).await;
     assert_eq!(
         teams.paths(),
-        ["/cc/v1/forked/in-4/progress"],
-        "only the ringing went to Teams"
+        ["/cc/v1/forked/in-4/attach", "/cc/v1/incoming/in-4/reject"],
+        "the attach that landed after the hang-up is turned down, and no ringing is reported"
     );
+}
+
+/// How long the fake service sits on a ring's attach in the tests that
+/// act while it is under way.
+const ATTACH_STALL: Duration = Duration::from_millis(600);
+
+/// A service that answers `call`'s first attach with `status` after `stall`.
+fn stalled_attach(call: &str, status: u16, stall: Duration) -> Service {
+    let body = if status == 200 {
+        fake_teams::attach_answer(call)
+    } else {
+        json!({ "message": "attach failed" })
+    };
+    Service {
+        script: Arc::new(Mutex::new(vec![Scripted {
+            method: "POST".into(),
+            path: format!("/cc/v1/forked/{call}/attach"),
+            status,
+            body,
+            stall,
+        }])),
+        ..Service::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declining_while_the_ring_is_attached_answers_at_once_and_turns_the_late_leg_down() {
+    let teams = FakeTeams::start_with(stalled_attach("in-3b", 200, ATTACH_STALL));
+    let snak = snak(&teams, Setup::default());
+    snak.ring("in-3b", &web_invite("in-3b", flightproxy, false))
+        .await;
+    teams.wait_arrived("/cc/v1/forked/in-3b/attach").await;
+    let started = Instant::now();
+    snak.control
+        .decline(&snak.client, &CallId("in-3b".into()))
+        .await
+        .expect("declined");
+    assert!(
+        started.elapsed() < ATTACH_STALL / 2,
+        "declining didn't wait for the attach"
+    );
+    let reject = teams.wait_for("/cc/v1/forked/in-3b/reject").await;
+    assert_eq!(reject.header("x-microsoft-skype-chain-id"), Some("in-3b"));
+    teams.wait_for("/cc/v1/incoming/in-3b/reject").await;
+    tokio::time::sleep(QUIET).await;
+    assert!(teams.find("/cc/v1/incoming/in-3b/progress").is_none());
+    teams.assert_tokens_stayed_put();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answering_while_the_rings_attach_is_under_way_reuses_it() {
+    let teams = FakeTeams::start_with(stalled_attach("in-a1", 200, ATTACH_STALL));
+    let snak = snak(&teams, Setup::default());
+    snak.ring("in-a1", &web_invite("in-a1", flightproxy, false))
+        .await;
+    teams.wait_arrived("/cc/v1/forked/in-a1/attach").await;
+    snak.answer("in-a1").await.expect("answered");
+    teams.wait_for("/cc/v1/incoming/in-a1/accept").await;
+    assert_eq!(teams.all("/cc/v1/forked/in-a1/attach").len(), 1);
+    snak.control
+        .hang_up(&snak.client, &CallId("in-a1".into()))
+        .await
+        .expect("hung up");
+    teams.assert_tokens_stayed_put();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_whose_attach_failed_is_attached_again_when_answered() {
+    let teams = FakeTeams::start_with(stalled_attach("in-a2", 500, Duration::ZERO));
+    let snak = snak(&teams, Setup::default());
+    snak.ring("in-a2", &web_invite("in-a2", flightproxy, false))
+        .await;
+    teams.wait_for("/cc/v1/forked/in-a2/progress").await;
+    snak.answer("in-a2").await.expect("answered");
+    teams.wait_for("/cc/v1/incoming/in-a2/accept").await;
+    assert_eq!(teams.all("/cc/v1/forked/in-a2/attach").len(), 2);
+    snak.control
+        .hang_up(&snak.client, &CallId("in-a2".into()))
+        .await
+        .expect("hung up");
+    teams.assert_tokens_stayed_put();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_that_moves_us_to_another_participant_id_is_attached_again_as_it() {
+    let teams = FakeTeams::start_with(attach_with_leave("in-p1"));
+    let snak = snak(&teams, Setup::default());
+    let mut invite = web_invite("in-p1", flightproxy, false);
+    snak.ring("in-p1", &invite).await;
+    teams.wait_for("/cc/v1/incoming/in-p1/progress").await;
+    invite["callNotification"]["to"] = json!({ "participantId": "named-by-teams" });
+    snak.ring("in-p1", &invite).await;
+    snak.answer("in-p1").await.expect("answered");
+    teams.wait_for("/cc/v1/incoming/in-p1/accept").await;
+    teams.wait_for("/conv/in-p1/updateEndpointMetadata").await;
+    let attaches = teams.all("/cc/v1/forked/in-p1/attach");
+    assert_eq!(attaches.len(), 2, "attached again as the new participant");
+    let after_the_move = teams
+        .requests()
+        .into_iter()
+        .skip_while(|r| r.at < attaches[1].at)
+        .filter(|r| r.path != leave_path("in-p1"))
+        .collect::<Vec<_>>();
+    assert!(after_the_move.len() >= 4);
+    for request in &after_the_move {
+        let ids = our_participant_ids(&request.body);
+        assert!(
+            ids.iter().all(|id| id == "named-by-teams"),
+            "{} spoke as another participant",
+            request.path
+        );
+    }
+    assert_eq!(our_participant_ids(&attaches[1].body), ["named-by-teams"]);
+    let left = teams.wait_for(&leave_path("in-p1")).await;
+    assert_eq!(
+        our_participant_ids(&left.body),
+        our_participant_ids(&attaches[0].body),
+        "the leg attached as the old participant left"
+    );
+    assert!(our_participant_ids(&left.body) != ["named-by-teams"]);
+    assert!(
+        left.at < attaches[1].at,
+        "the old leg left before the new one attached"
+    );
+    assert!(teams.find("/cc/v1/incoming/in-p1/reject").is_none());
+    snak.control
+        .hang_up(&snak.client, &CallId("in-p1".into()))
+        .await
+        .expect("hung up");
+}
+
+fn leave_path(call: &str) -> String {
+    format!("/conv/{call}/leave")
+}
+
+/// A service whose first attach to `call` also hands back the joined
+/// conversation's `leave` link.
+fn attach_with_leave(call: &str) -> Service {
+    let mut body = fake_teams::attach_answer(call);
+    body["additionalActionResponses"][0]["output"]["links"]["leave"] =
+        json!(flightproxy(&leave_path(call)));
+    Service {
+        script: Arc::new(Mutex::new(vec![Scripted {
+            method: "POST".into(),
+            path: format!("/cc/v1/forked/{call}/attach"),
+            status: 200,
+            body,
+            stall: Duration::ZERO,
+        }])),
+        ..Service::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_answered_on_another_device_leaves_the_conversation_it_joined() {
+    let teams = FakeTeams::start_with(attach_with_leave("in-e1"));
+    let snak = snak(&teams, Setup::default());
+    snak.ring("in-e1", &web_invite("in-e1", flightproxy, false))
+        .await;
+    let attach = teams.wait_for("/cc/v1/forked/in-e1/attach").await;
+    snak.deliver(call_push_for_tests(
+        &snak.session,
+        EVT_ANSWERED_ELSEWHERE,
+        "in-e1",
+        &json!({ "correlationId": "in-e1" }),
+    ))
+    .await;
+    let left = teams.wait_for(&leave_path("in-e1")).await;
+    assert_eq!(
+        our_participant_ids(&left.body),
+        our_participant_ids(&attach.body)
+    );
+    assert!(teams.find("/cc/v1/incoming/in-e1/reject").is_none());
+    assert!(
+        snak.answer("in-e1").await.is_err(),
+        "it stopped ringing here"
+    );
+    teams.assert_tokens_stayed_put();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_partition_from_authz_no_partition_header_is_sent() {
+    let teams = FakeTeams::start();
+    let snak = snak(
+        &teams,
+        Setup {
+            partition: false,
+            ..Setup::default()
+        },
+    );
+    snak.ring("in-n1", &web_invite("in-n1", flightproxy, false))
+        .await;
+    snak.answer("in-n1").await.expect("answered");
+    teams.wait_for("/cc/v1/incoming/in-n1/accept").await;
+    let requests = teams.requests();
+    assert!(requests.len() >= 3);
+    for request in &requests {
+        assert!(
+            !request.headers.contains("ms-teams-partition"),
+            "{}",
+            request.path
+        );
+        assert_eq!(request.header("x-ms-migration"), Some("True"));
+    }
+    snak.control
+        .hang_up(&snak.client, &CallId("in-n1".into()))
+        .await
+        .expect("hung up");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -966,8 +1216,8 @@ async fn one_participant_id_carries_a_call_from_ringing_to_its_renegotiations() 
 
     let mut ids = Vec::new();
     for path in [
-        "/cc/v1/forked/in-8/progress",
         "/cc/v1/forked/in-8/attach",
+        "/cc/v1/incoming/in-8/progress",
         "/cc/v1/incoming/in-8/accept",
         "/cc/v1/negotiations/1/answer",
         "/cc/v1/negotiations/2/answer",
@@ -979,6 +1229,14 @@ async fn one_participant_id_carries_a_call_from_ringing_to_its_renegotiations() 
     }
     ids.dedup();
     assert_eq!(ids.len(), 1, "more than one participant id: {ids:?}");
+    for path in [
+        "/cc/v1/negotiations/1/answer",
+        "/cc/v1/negotiations/2/answer",
+    ] {
+        let answer = teams.find(path).expect("posted");
+        assert_eq!(answer.body["debugContent"]["callId"], "in-8");
+        assert_eq!(answer.body["debugContent"]["endpointId"], "endpoint-1");
+    }
 
     snak.control
         .hang_up(&snak.client, &call.id)
@@ -1034,16 +1292,27 @@ async fn ringing_is_reported_once_for_a_one_to_one_call_and_never_for_a_group() 
     let invite = web_invite("in-10", flightproxy, false);
     snak.ring("in-10", &invite).await;
     snak.ring("in-10", &invite).await;
-    let progress = teams.wait_for("/cc/v1/forked/in-10/progress").await;
+    let progress = teams.wait_for("/cc/v1/incoming/in-10/progress").await;
     assert_eq!(progress.body["callProgress"]["status"], "ringing");
     assert_eq!(our_participant_ids(&progress.body).len(), 1);
+    assert_eq!(
+        teams.paths()[..2],
+        [
+            "/cc/v1/forked/in-10/attach",
+            "/cc/v1/incoming/in-10/progress"
+        ],
+        "attached first, then told through the link the attach gave"
+    );
 
     snak.ring("grp-1", &group_invite("grp-1")).await;
     tokio::time::sleep(QUIET).await;
-    assert_eq!(teams.all("/cc/v1/forked/in-10/progress").len(), 1);
+    assert_eq!(teams.all("/cc/v1/forked/in-10/attach").len(), 1);
+    assert_eq!(teams.all("/cc/v1/incoming/in-10/progress").len(), 1);
+    assert!(teams.find("/cc/v1/forked/in-10/progress").is_none());
     assert!(
-        teams.find("/cc/v1/forked/grp-1/progress").is_none(),
-        "Snak can't answer a group call, so it doesn't say it rings"
+        teams.find("/cc/v1/forked/grp-1/attach").is_none()
+            && teams.find("/cc/v1/incoming/grp-1/progress").is_none(),
+        "Snak can't answer a group call, so it neither attaches nor says it rings"
     );
     teams.assert_tokens_stayed_put();
 }

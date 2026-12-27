@@ -6,7 +6,7 @@
 //! answers the POSTs [`TeamsCalls`](crate::calls::TeamsCalls) makes once it
 //! is rerouted here, and records each one for the tests to read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -65,6 +65,8 @@ pub(crate) struct Request {
     pub(crate) token: Token,
     /// Every header name, lowercased.
     pub(crate) headers: BTreeSet<String>,
+    /// Header values by lowercased name, tokens left out.
+    pub(crate) header_values: BTreeMap<String, String>,
     pub(crate) content_type: Option<String>,
     pub(crate) body: Value,
     /// When the server read it.
@@ -79,6 +81,10 @@ impl Request {
             .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("{} carries no SDP at {pointer}", self.path))
             .to_string()
+    }
+
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.header_values.get(name).map(String::as_str)
     }
 
     pub(crate) fn link(&self, pointer: &str) -> String {
@@ -114,6 +120,8 @@ pub(crate) struct Service {
 pub(crate) struct FakeTeams {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
+    /// Paths of requests read so far, before any was answered.
+    arrived: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeTeams {
@@ -125,16 +133,21 @@ impl FakeTeams {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
         let addr = listener.local_addr().expect("listener address");
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let log = requests.clone();
+        let arrived = Arc::new(Mutex::new(Vec::new()));
+        let (log, seen) = (requests.clone(), arrived.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let log = log.clone();
+                let (log, seen) = (log.clone(), seen.clone());
                 let service = service.clone();
-                std::thread::spawn(move || serve(stream, &log, &service));
+                std::thread::spawn(move || serve(stream, &log, &seen, &service));
             }
         });
-        Self { addr, requests }
+        Self {
+            addr,
+            requests,
+            arrived,
+        }
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
@@ -160,6 +173,21 @@ impl FakeTeams {
             .into_iter()
             .filter(|r| r.path == path)
             .collect()
+    }
+
+    /// Waits until a request to `path` has been read, answered or not.
+    pub(crate) async fn wait_arrived(&self, path: &str) {
+        let started = Instant::now();
+        while !self
+            .arrived
+            .lock()
+            .expect("arrivals")
+            .iter()
+            .any(|p| p == path)
+        {
+            assert!(started.elapsed() < WAIT, "nothing arrived at {path}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Waits for the first POST to `path`.
@@ -190,7 +218,10 @@ impl FakeTeams {
     pub(crate) fn assert_tokens_stayed_put_naming(&self, name: impl Fn(&Request) -> String) {
         for request in self.requests() {
             let label = name(&request);
-            assert!(request.method == "POST", "{label} was not a POST");
+            assert!(
+                request.method == "POST" || request.method == "PUT",
+                "{label} was neither a POST nor a PUT"
+            );
             assert!(request.token != Token::None, "{label} had no token");
             assert!(
                 request.token != Token::Unexpected,
@@ -236,28 +267,7 @@ fn built_in(path: &str, service: &Service) -> (u16, Value) {
         .strip_prefix("/cc/v1/forked/")
         .and_then(|p| p.strip_suffix("/attach"))
     {
-        let incoming = |end: &str| flightproxy(&format!("/cc/v1/incoming/{call}/{end}"));
-        return (
-            200,
-            json!({
-                "callInvitation": {
-                    "callModalities": ["audio"],
-                    "links": {
-                        "progress": incoming("progress"),
-                        "mediaAnswer": incoming("mediaAnswer"),
-                        "acceptance": incoming("accept"),
-                        "callLeg": incoming("reject"),
-                    },
-                    "mediaContent": null,
-                },
-                "additionalActionResponses": [{
-                    "name": "join",
-                    "output": { "links": {
-                        "updateEndpointState": flightproxy(&endpoint_state_path(call)),
-                    } },
-                }],
-            }),
-        );
+        return (200, attach_answer(call));
     }
     if let Some(call) = path
         .strip_prefix("/cc/v1/incoming/")
@@ -276,7 +286,37 @@ fn built_in(path: &str, service: &Service) -> (u16, Value) {
     (200, json!({}))
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: &Service) {
+/// What attaching to ringing `call` answers: where to accept, refuse and
+/// say it rings, and the joined conversation's links.
+pub(crate) fn attach_answer(call: &str) -> Value {
+    let incoming = |end: &str| flightproxy(&format!("/cc/v1/incoming/{call}/{end}"));
+    json!({
+        "callInvitation": {
+            "callModalities": ["audio"],
+            "links": {
+                "progress": incoming("progress"),
+                "mediaAnswer": incoming("mediaAnswer"),
+                "acceptance": incoming("accept"),
+                "callLeg": incoming("reject"),
+            },
+            "mediaContent": null,
+        },
+        "additionalActionResponses": [{
+            "name": "join",
+            "output": { "links": {
+                "updateEndpointState": flightproxy(&endpoint_state_path(call)),
+                "updateEndpointMetadata": flightproxy(&format!("/conv/{call}/updateEndpointMetadata")),
+            } },
+        }],
+    })
+}
+
+fn serve(
+    stream: TcpStream,
+    log: &Mutex<Vec<Request>>,
+    arrived: &Mutex<Vec<String>>,
+    service: &Service,
+) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -293,6 +333,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: &Service) {
         let mut host = String::new();
         let mut token = Token::None;
         let mut headers = BTreeSet::new();
+        let mut header_values = BTreeMap::new();
         let mut content_type = None;
         loop {
             let mut header = String::new();
@@ -308,6 +349,9 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: &Service) {
             };
             let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
             headers.insert(name.clone());
+            if name != "authorization" && name != "x-skypetoken" {
+                header_values.insert(name.clone(), value.to_string());
+            }
             match name.as_str() {
                 "content-length" => length = value.parse().unwrap_or(0),
                 "content-type" => content_type = Some(value.to_string()),
@@ -326,6 +370,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: &Service) {
         }
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let path_only = path.split('?').next().unwrap_or_default().to_string();
+        arrived.lock().expect("arrivals").push(path_only.clone());
         let (status, answer) = respond(&method, &path_only, service);
         log.lock().expect("request log").push(Request {
             method,
@@ -333,6 +378,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Request>>, service: &Service) {
             host,
             token,
             headers,
+            header_values,
             content_type,
             body,
             at: Instant::now(),

@@ -12,7 +12,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Whole calls end to end without an account: a fake Teams on loopback and a real media session as the far end | `cargo test -p snak-teams --features calls` (`crates/snak-teams/src/call_control/e2e.rs`) |
 | Demo that rings, for call UI work | `SNAK_DEMO_CALL=5 cargo run -p snak-app -- --demo`: Maja calls 5 s after start and stops ringing 30 s later |
 | Demo already in a call, camera on | `SNAK_DEMO_CALL_ACTIVE=1 SNAK_DEMO_CAMERA=1 cargo run -p snak-app --features calls -- --demo` |
-| Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas`, or `timeline`; `SNAK_DEMO_DRAFT=":thu"` types into its composer, `SNAK_DEMO_EMOJI_PICKER=1` opens the emoji picker |
+| Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas`, or `timeline`; `SNAK_DEMO_DRAFT=":thu"` types into its composer (`\n` for a new line), `SNAK_DEMO_EMOJI_PICKER=1` opens the emoji picker |
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |
 | Capture incoming-call pushes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_CALL_DUMP=<abs dir> SNAK_LOG=snak_teams=debug`; shapes go to the log as `call push`, full bodies to owner-only files in the dir, never into the repo |
@@ -25,15 +25,16 @@ The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`
 
 ## Architecture rules
 
-`scripts/check.sh` enforces 1 to 3 and 7.
+`scripts/check.sh` enforces 1 to 3, 7 and 8.
 
 1. `snak-chat` holds the backend-neutral model and the `ChatBackend` / `Connector` traits, and depends on no other crate here.
-2. `snak-teams` and `snak-demo` depend only on `snak-chat`. Only `snak-app` depends on GPUI directly.
+2. `snak-teams` and `snak-demo` depend only on `snak-chat`. Only `snak-app` and `snak-composer` depend on GPUI directly.
 3. Inside `snak-app`, only `main.rs` names a backend crate. Everything else goes through the `snak-chat` traits.
 4. New `ChatBackend` methods get a default body, so `snak-demo` keeps compiling and the demo stays usable for UI work.
 5. `unsafe` is a compile error (`[workspace.lints]`). Ask before changing that.
 6. `snak-teams` is MPL-2.0 and derived from Squads. Code copied from Squads goes there and nowhere else.
 7. Calls: `snak-rtp`, `snak-ice`, `snak-media` and `snak-calls` hold the media and know nothing about Teams; only `snak-teams` depends on `snak-calls`, behind the `calls` feature (`cargo run -p snak-app --features calls`). See `docs/decisions/0001-calls.md`.
+8. `snak-composer` (the Markdown compose box) depends on `gpui-kit` alone and knows nothing about chat or Teams. See `docs/decisions/0003-composer-crate.md`.
 
 ## Security
 

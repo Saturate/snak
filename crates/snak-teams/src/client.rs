@@ -591,12 +591,13 @@ impl TeamsClient {
         Ok(())
     }
 
-    /// Sends to a chat or channel. Pass `reply_to` to reply in a channel thread.
-    pub async fn send_message(
+    /// Sends message HTML to a chat or channel as is: the caller escapes text
+    /// and checks links. Pass `reply_to` to reply in a channel thread.
+    pub async fn send_html(
         &self,
         conversation_id: &str,
         reply_to: Option<&str>,
-        text: &str,
+        html: &str,
     ) -> Result<()> {
         let target = match reply_to {
             Some(root) => format!("{conversation_id};messageid={root}"),
@@ -615,7 +616,7 @@ impl TeamsClient {
             "from": format!("8:orgid:{}", self.me.id),
             "composetime": now,
             "originalarrivaltime": now,
-            "content": crate::html::from_text(text),
+            "content": html,
             "messagetype": "RichText/Html",
             "contenttype": "Text",
             "imdisplayname": self.me.display_name,

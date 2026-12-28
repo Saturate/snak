@@ -1,0 +1,27 @@
+# 0003: The composer is its own crate, built on GPUI Kit's code editor
+
+Status: accepted
+
+## Context
+
+The compose box was a plain `TextareaState` that sent text (#2). It should format Markdown as you type, the way Slack and Zed do, while the `**`, `_` and backticks stay in the text and stay editable. The issue asks for this as a crate other GPUI apps can use, so it can't know about Teams or Snak's chat model.
+
+GPUI Kit 0.7.3 styles ranges of text (`TextDecorationCollection`, `RangeDecorationCollection`) only on `EditorState`, its code-editor input. `TextareaState` has no styling hook, and the mode trait that would add one is sealed. A textarea with styling would mean vendoring and patching `gpui-base`.
+
+The workspace has no Markdown parser of its own. `markdown` 1.0 is in `Cargo.lock` only as a dependency of `gpui-component`.
+
+## Decision
+
+1. **`crates/snak-composer`** holds the composer and depends on `gpui-kit` alone. `scripts/check.sh` fails if it depends on any other workspace crate. Only `snak-app` depends on it.
+2. **Its API is small:** `Composer` (an entity to render), `Composer::new(placeholder, ..)`, `markdown()` and `set_markdown()` for the source, `cursor()`, `insert()` and `replace_range()` for add-ons that edit at the caret (Snak's emoji shortcodes), `focus()`, `Focusable`, and `ComposerEvent::{Submit, Change}`. An add-on that takes keys first, like a suggestion list, captures the input actions (`Enter`, `Escape`, `MoveUp`, ...) on an element around the composer; the composer needs no hook for that. `to_html(source, allow_link)` turns the source into HTML; the caller decides which links are allowed.
+3. **It wraps `EditorState`** with line numbers, folding, auto-close and smart indent off, a prose font, and its own frame. GPUI Kit's editor can't auto-grow, so the composer shapes its text with GPUI's text system at the width of the last layout and sets its own height, up to 8 lines.
+4. **A hand-written parser** in `snak-composer/src/markdown.rs` reads paragraphs, `-`/`*`/`+` and numbered lists, fenced code, `**bold**`, `_italic_`/`*italic*`, `~~strike~~`, inline code, `[label](url)`, bare `http(s)://` links and backslash escapes. Inline spans never cross a line. One parse feeds both the live styling and the HTML, so what the box shows is what gets sent. The parse runs on every keystroke, so it has a budget: past 64 KiB of text or 400,000 steps in one message, the rest stays plain text.
+5. **Sending goes through `ChatBackend::send_html`**, which takes the HTML and the typed text and falls back to `send` with the text. `snak-app` converts with `is_safe_link` as the link filter; `snak-teams` posts the HTML as it is, and `snak-demo` stores it.
+
+## Consequences
+
+- Any GPUI app can take the composer without pulling in Snak.
+- The composer inherits code-editor behaviour: Tab inserts a tab, and a new line keeps the previous line's indent.
+- Bold, italic, strike, colours, underline and backgrounds are all a highlight can change. Inline code can't switch to a monospace font, and nothing can change size (no headings).
+- Editing a sent message still uses a plain textarea and sends text, which flattens its formatting (#116).
+- Revisit if GPUI Kit gives `TextareaState` decorations or auto-grow to the editor, or if the parser grows past the listed constructs; then a full parser (`markdown`, already in the lock file) is the next step.

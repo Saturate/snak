@@ -7927,6 +7927,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snak-chat",
+ "snak-composer",
  "snak-demo",
  "snak-mcp",
  "snak-teams",
@@ -7956,6 +7957,13 @@ dependencies = [
  "chrono",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "snak-composer"
+version = "0.3.0"
+dependencies = [
+ "gpui-kit",
 ]
 
 [[package]]

@@ -26,6 +26,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use snak_composer::{Composer, ComposerEvent};
 
 use crate::code_blocks;
 use crate::composer_emoji::ComposerEmoji;
@@ -179,18 +180,6 @@ type OnEdit = Rc<dyn Fn(MessageId, String, &mut Window, &mut App)>;
 type OnDelete = Rc<dyn Fn(MessageId, &mut Window, &mut App)>;
 /// Toggles the user's reaction: message, reaction key, its emoji, and on/off.
 type OnReact = Rc<dyn Fn(MessageId, String, String, bool, &mut Window, &mut App)>;
-
-/// Puts a saved draft back with the cursor at its end, ready to go on typing.
-fn restore_draft(
-    state: &mut TextareaState,
-    draft: String,
-    window: &mut Window,
-    cx: &mut Context<TextareaState>,
-) {
-    let end = draft.len();
-    state.set_value(draft, window, cx);
-    state.set_selected_range(end..end, cx);
-}
 
 /// Asked of the backend to learn whether it takes reactions beyond the quick row.
 const PROBE_EMOJI: (&str, &str) = ("🙂", "slightly smiling face");
@@ -455,7 +444,7 @@ pub struct Snak {
     open_on_load: Option<ConversationId>,
     rows: Rc<Vec<Message>>,
     scroller: Entity<MessageScrollerState>,
-    composer: Entity<TextareaState>,
+    composer: Entity<Composer>,
     composer_emoji: Entity<ComposerEmoji>,
     thread_composer_emoji: Entity<ComposerEmoji>,
     reaction_picker: Entity<EmojiPicker>,
@@ -490,7 +479,7 @@ pub struct Snak {
     thread_root: Option<MessageId>,
     thread_rows: Rc<Vec<Message>>,
     thread_scroller: Entity<MessageScrollerState>,
-    thread_composer: Entity<TextareaState>,
+    thread_composer: Entity<Composer>,
 
     /// The image viewer, when one is open.
     image_viewer: Option<ImageViewer>,
@@ -547,18 +536,8 @@ pub struct Snak {
 impl Snak {
     pub fn new(connector: Arc<dyn Connector>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let jump = cx.new(|cx| InputState::new(window, cx).placeholder("Jump to…  ⌘K"));
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-                .placeholder("Message")
-        });
-        let thread_composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-                .placeholder("Reply")
-        });
+        let composer = cx.new(|cx| Composer::new("Message", window, cx));
+        let thread_composer = cx.new(|cx| Composer::new("Reply", window, cx));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search messages…"));
         let composer_emoji = cx.new(|cx| ComposerEmoji::new(composer.clone(), window, cx));
         let thread_composer_emoji =
@@ -619,12 +598,12 @@ impl Snak {
                 },
             ),
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
+                if *event == ComposerEvent::Submit {
                     this.send(false, window, cx);
                 }
             }),
             cx.subscribe_in(&thread_composer, window, |this, _, event, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
+                if *event == ComposerEvent::Submit {
                     this.send(true, window, cx);
                 }
             }),
@@ -718,7 +697,7 @@ impl Snak {
             drafts: std::env::var(SNAK_OPEN)
                 .ok()
                 .zip(std::env::var(SNAK_DEMO_DRAFT).ok().filter(|_| demo))
-                .map(|(id, draft)| (ConversationId(id), draft))
+                .map(|(id, draft)| (ConversationId(id), draft.replace("\\n", "\n")))
                 .into_iter()
                 .collect(),
             presences: HashMap::new(),
@@ -978,10 +957,10 @@ impl Snak {
 
     fn stash_drafts(&mut self, cx: &mut Context<Self>) {
         if let Some(conversation) = self.selected.clone() {
-            let typed = self.composer.read(cx).value().to_string();
+            let typed = self.composer.read(cx).markdown(cx);
             put_draft(&mut self.drafts, conversation.clone(), typed);
             if let Some(root) = self.thread_root.clone() {
-                let typed = self.thread_composer.read(cx).value().to_string();
+                let typed = self.thread_composer.read(cx).markdown(cx);
                 put_draft(&mut self.thread_drafts, (conversation, root), typed);
             }
         }
@@ -991,11 +970,11 @@ impl Snak {
     fn put_away_thread_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(conversation), Some(root)) = (self.selected.clone(), self.thread_root.clone())
         {
-            let typed = self.thread_composer.read(cx).value().to_string();
+            let typed = self.thread_composer.read(cx).markdown(cx);
             put_draft(&mut self.thread_drafts, (conversation, root), typed);
         }
         self.thread_composer
-            .update(cx, |state, cx| state.set_value("", window, cx));
+            .update(cx, |composer, cx| composer.set_markdown("", window, cx));
     }
 
     fn new_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2590,7 +2569,7 @@ impl Snak {
         if self.selected.as_ref() != Some(&id) {
             // Each conversation keeps its own unsent text, so switching never
             // carries a half-written message into the wrong place.
-            let typed = self.composer.read(cx).value().to_string();
+            let typed = self.composer.read(cx).markdown(cx);
             let previous_for_thread = self.selected.clone();
             if let Some(previous) = self.selected.take() {
                 put_draft(&mut self.drafts, previous, typed);
@@ -2603,7 +2582,7 @@ impl Snak {
             }
             let draft = self.drafts.remove(&id).unwrap_or_default();
             self.composer
-                .update(cx, |state, cx| restore_draft(state, draft, window, cx));
+                .update(cx, |composer, cx| composer.set_markdown(draft, window, cx));
             self.selected = Some(id);
             self.thread_root = None;
             self.older = None;
@@ -2612,7 +2591,7 @@ impl Snak {
             self.set_rows(Vec::new(), cx);
         }
         self.composer
-            .update(cx, |state, cx| state.focus(window, cx));
+            .update(cx, |composer, cx| composer.focus(window, cx));
         self.load_conversation(cx);
     }
 
@@ -2968,7 +2947,7 @@ impl Snak {
                 && let Some(draft) = self.thread_drafts.remove(&(conversation, root_id.clone()))
             {
                 self.thread_composer
-                    .update(cx, |state, cx| restore_draft(state, draft, window, cx));
+                    .update(cx, |composer, cx| composer.set_markdown(draft, window, cx));
             }
         }
         let thread = self
@@ -2982,7 +2961,7 @@ impl Snak {
         self.thread_rows = Rc::new(thread);
         self.thread_root = Some(root_id);
         self.thread_composer
-            .update(cx, |state, cx| state.focus(window, cx));
+            .update(cx, |composer, cx| composer.focus(window, cx));
         cx.notify();
     }
 
@@ -3528,11 +3507,12 @@ impl Snak {
         } else {
             self.composer.clone()
         };
-        let text = input.read(cx).value().trim().to_string();
+        let text = input.read(cx).markdown(cx).trim().to_string();
         if text.is_empty() {
             return;
         }
-        input.update(cx, |state, cx| state.set_value("", window, cx));
+        let html = snak_composer::to_html(&text, is_safe_link);
+        input.update(cx, |composer, cx| composer.set_markdown("", window, cx));
         let reply_to = if in_thread {
             self.thread_root.clone()
         } else {
@@ -3547,7 +3527,7 @@ impl Snak {
             author: me.display_name.clone(),
             author_id: Some(me.id.clone()),
             sent_at: Some(chrono::Utc::now()),
-            body: Body::Text(text.clone()),
+            body: Body::Html(html.clone()),
             edited: false,
             reactions: Vec::new(),
             images: Vec::new(),
@@ -3578,7 +3558,12 @@ impl Snak {
         let session = self.session;
         cx.spawn_in(window, async move |this, cx| {
             let sent = text.clone();
-            let result = io(async move { backend.send(&id, reply_to.as_ref(), &sent).await }).await;
+            let result = io(async move {
+                backend
+                    .send_html(&id, reply_to.as_ref(), &html, &sent)
+                    .await
+            })
+            .await;
             this.update_in(cx, |this, window, cx| match result {
                 // The session it was sent from is gone. A sign-out threw its
                 // text away; an expiry keeps unsent text, and the composer
@@ -3608,9 +3593,11 @@ impl Snak {
                         } else {
                             this.composer.clone()
                         };
-                        let current = input.read(cx).value().to_string();
+                        let current = input.read(cx).markdown(cx);
                         let restored = join_drafts(&text, &current);
-                        input.update(cx, |state, cx| state.set_value(restored, window, cx));
+                        input.update(cx, |composer, cx| {
+                            composer.set_markdown(restored, window, cx)
+                        });
                     } else {
                         this.keep_unsent(&sent_to, in_thread, sent_in_thread.clone(), &text);
                     }
@@ -3680,7 +3667,7 @@ impl Snak {
         } else {
             &self.composer
         };
-        if !composer.read(cx).value().trim().is_empty() {
+        if !composer.read(cx).markdown(cx).trim().is_empty() {
             return;
         }
         let messages: Vec<&Message> = if in_thread {
@@ -3997,9 +3984,14 @@ fn arrival(
     pending: &Pending,
     claimed: &std::collections::HashSet<MessageId>,
 ) -> Option<MessageId> {
-    let Body::Text(text) = &pending.message.body else {
-        return None;
+    let want = match &pending.message.body {
+        Body::Text(text) => collapse_whitespace(text),
+        Body::Html(html) => visible_text(html),
+        _ => return None,
     };
+    if want.is_empty() {
+        return None;
+    }
     let candidates: Vec<&Message> = match &pending.reply_to {
         None => rows.iter().collect(),
         Some(root) => rows
@@ -4008,7 +4000,6 @@ fn arrival(
             .flat_map(|m| m.replies.iter())
             .collect(),
     };
-    let want = normalise(text);
     candidates
         .into_iter()
         .filter(|m| !m.pending && !pending.seen.contains(&m.id) && !claimed.contains(&m.id))
@@ -4021,8 +4012,8 @@ fn arrival(
                 _ => false,
             }
             && match &m.body {
-                Body::Html(html) => normalise(&strip_tags(html)) == want,
-                Body::Text(t) => normalise(t) == want,
+                Body::Html(html) => visible_text(html) == want,
+                Body::Text(t) => collapse_whitespace(t) == want,
                 _ => false,
             }
         })
@@ -4131,8 +4122,44 @@ fn message_preview(message: &Message) -> Option<String> {
     Some(format!("{}: {line}", message.author))
 }
 
-fn normalise(text: &str) -> String {
+fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn visible_text(html: &str) -> String {
+    const BREAKS: [&str; 10] = [
+        "br",
+        "p",
+        "div",
+        "li",
+        "ul",
+        "ol",
+        "pre",
+        "blockquote",
+        "tr",
+        "td",
+    ];
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let Some(len) = rest[start..].find('>') else {
+            rest = &rest[start..];
+            break;
+        };
+        let tag = &rest[start + 1..start + len];
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if BREAKS.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+            out.push(' ');
+        }
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    collapse_whitespace(&html_escape::decode_html_entities(&out))
 }
 
 fn thread_rows(root: &Message) -> Vec<Message> {
@@ -4328,8 +4355,14 @@ fn upcoming(meetings: &[Meeting], now: chrono::DateTime<chrono::Utc>) -> Vec<&Me
 }
 
 fn is_safe_link(url: &str) -> bool {
-    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
-    matches!(scheme.as_str(), "https" | "http" | "mailto" | "msteams")
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    !rest.is_empty()
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "mailto" | "msteams"
+        )
 }
 
 /// The image viewer: one message's images, the one clicked shown large.
@@ -7138,13 +7171,13 @@ impl Render for Snak {
         if std::mem::take(&mut self.reset_composer) {
             let composer = self.composer.clone();
             window.defer(cx, move |window, cx| {
-                composer.update(cx, |state, cx| state.set_value("", window, cx))
+                composer.update(cx, |composer, cx| composer.set_markdown("", window, cx))
             });
         }
         if std::mem::take(&mut self.reset_thread_composer) {
             let composer = self.thread_composer.clone();
             window.defer(cx, move |window, cx| {
-                composer.update(cx, |state, cx| state.set_value("", window, cx))
+                composer.update(cx, |composer, cx| composer.set_markdown("", window, cx))
             });
         }
         // Only rescue focus if it was in the thread composer that just went
@@ -7620,6 +7653,9 @@ mod tests {
             "x-apple.systempreferences:",
             "javascript:alert(1)",
             "",
+            "https",
+            "https:",
+            "notes.html",
         ] {
             assert!(!super::is_safe_link(bad), "{bad}");
         }
@@ -7644,6 +7680,67 @@ mod tests {
         assert!(arrived(&[root.clone()], &local));
         root.replies[0].author_id = Some("someone else".into());
         assert!(!arrived(&[root], &local));
+    }
+
+    #[test]
+    fn a_formatted_message_is_matched_to_the_services_copy() {
+        let html = snak_composer::to_html("**bold** and `code`\nnext", super::is_safe_link);
+        let local = Pending {
+            conversation: ConversationId("c".into()),
+            reply_to: None,
+            message: message("pending-1", "me", Body::Html(html), true),
+            seen: std::collections::HashSet::default(),
+        };
+        let copy = message(
+            "42",
+            "me",
+            Body::Html("<p><strong>bold</strong> and <code>code</code><br>\nnext</p>".into()),
+            false,
+        );
+        assert!(arrived(&[copy], &local));
+    }
+
+    #[test]
+    fn a_pending_message_needs_its_spaces_to_match() {
+        let local = Pending {
+            conversation: ConversationId("c".into()),
+            reply_to: None,
+            message: message("pending-1", "me", Body::Text("a b".into()), true),
+            seen: std::collections::HashSet::default(),
+        };
+        let joined = message("42", "me", Body::Html("<p>ab</p>".into()), false);
+        assert!(!arrived(&[joined], &local));
+        let spaced = message("43", "me", Body::Html("<p>a  <b></b>b</p>".into()), false);
+        assert!(arrived(&[spaced], &local));
+    }
+
+    #[test]
+    fn a_pending_message_with_no_visible_text_matches_nothing() {
+        let html = snak_composer::to_html("`   `", super::is_safe_link);
+        let local = Pending {
+            conversation: ConversationId("c".into()),
+            reply_to: None,
+            message: message("pending-1", "me", Body::Html(html), true),
+            seen: std::collections::HashSet::default(),
+        };
+        let other = message(
+            "42",
+            "me",
+            Body::Html("<p><code> </code></p>".into()),
+            false,
+        );
+        assert!(!arrived(&[other], &local));
+    }
+
+    #[test]
+    fn sending_turns_markdown_into_safe_html() {
+        assert_eq!(
+            snak_composer::to_html(
+                "[ok](https://a.b) [bad](javascript:x) [app](msteams:/l) <b>",
+                super::is_safe_link
+            ),
+            "<p><a href=\"https://a.b\">ok</a> [bad](javascript:x) <a href=\"msteams:/l\">app</a> &lt;b&gt;</p>"
+        );
     }
 
     fn gif(frames: usize) -> Vec<u8> {
@@ -7992,14 +8089,35 @@ mod ui_tests {
         open(cx, window, "dm-maja");
         window
             .update(cx, |snak, window, cx| {
-                snak.composer
-                    .update(cx, |state, cx| state.set_value("lunch at 12?", window, cx));
+                snak.composer.update(cx, |composer, cx| {
+                    composer.set_markdown("lunch at 12?", window, cx)
+                });
                 snak.send(false, window, cx);
             })
             .expect("window open");
         assert!(wait_for(cx, window, |snak| {
             snak.rows.iter().any(|m| {
                 !m.pending && matches!(&m.body, Body::Html(h) if h.contains("lunch at 12?"))
+            })
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn a_message_typed_in_markdown_is_sent_formatted(cx: &mut TestAppContext) {
+        let window = signed_in(cx);
+        open(cx, window, "dm-maja");
+        window
+            .update(cx, |snak, window, cx| {
+                snak.composer.update(cx, |composer, cx| {
+                    composer.set_markdown("**ship** it\n- today", window, cx)
+                });
+                snak.send(false, window, cx);
+            })
+            .expect("window open");
+        assert!(wait_for(cx, window, |snak| {
+            snak.rows.iter().any(|m| {
+                !m.pending
+                    && matches!(&m.body, Body::Html(h) if h.contains("<p><b>ship</b> it</p><ul><li>today</li></ul>"))
             })
         }));
     }

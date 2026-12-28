@@ -46,6 +46,9 @@ layering() {
       # Calls, per docs/decisions/0001-calls.md: only snak-teams drives the call
       # crates, which stack rtp and ice under media under calls.
       snak-teams:snak-calls | snak-calls:snak-rtp | snak-calls:snak-ice | snak-calls:snak-media | snak-media:snak-rtp) ;;
+      # The composer is a GPUI widget for any app, per docs/decisions/0003-composer-crate.md:
+      # GPUI Kit and nothing from Snak.
+      snak-composer:gpui-kit) ;;
       snak-app:snak-calls | snak-app:snak-rtp | snak-app:snak-ice | snak-app:snak-media) echo "$crate must not depend on $dep"; bad=1 ;;
       snak-app:snak-devtools) echo "$crate must not depend on $dep"; bad=1 ;;
       snak-app:*) ;;

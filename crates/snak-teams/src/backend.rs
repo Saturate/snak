@@ -432,12 +432,25 @@ impl ChatBackend for TeamsBackend {
         text: &'a str,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let html = crate::html::from_text(text);
+            self.send_html(id, reply_to, &html, text).await
+        })
+    }
+
+    fn send_html<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        reply_to: Option<&'a MessageId>,
+        html: &'a str,
+        _text: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
             let target = match self.address(id)? {
                 Address::Channel { channel_id, .. } => channel_id,
                 Address::Chat { id, .. } => id,
             };
             let reply_to = reply_to.map(|m| m.0.as_str());
-            Ok(self.client.send_message(&target, reply_to, text).await?)
+            Ok(self.client.send_html(&target, reply_to, html).await?)
         })
     }
 

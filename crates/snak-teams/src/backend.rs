@@ -456,6 +456,10 @@ impl ChatBackend for TeamsBackend {
         QUICK_REACTIONS
     }
 
+    fn emoji_reaction_key(&self, emoji: &str, name: &str) -> Option<String> {
+        Some(reaction_key(emoji, name))
+    }
+
     fn react<'a>(
         &'a self,
         id: &'a ConversationId,
@@ -1204,16 +1208,18 @@ fn to_message(message: &models::Message, me_id: &str) -> Option<Message> {
         sent_at: message.sent_at(),
         body,
         edited: message.is_edited(),
-        reactions: message
-            .reactions(me_id)
-            .into_iter()
-            .map(|r| Reaction {
-                emoji: reaction_glyph(&r.key),
-                count: r.count,
-                mine: r.mine,
-                key: r.key,
-            })
-            .collect(),
+        reactions: merge_same_emoji(
+            message
+                .reactions(me_id)
+                .into_iter()
+                .map(|r| Reaction {
+                    emoji: reaction_glyph(&r.key),
+                    count: r.count,
+                    mine: r.mine,
+                    key: r.key,
+                })
+                .collect(),
+        ),
         images: if message_type.starts_with("RichText/Html") {
             message_images(message.content.as_deref().unwrap_or(""))
         } else {
@@ -1813,7 +1819,7 @@ const NAMED_GLYPHS: &[(&[&str], &str)] = &[
     (&["penguin"], "🐧"),
     (&["eyes"], "👀"),
     (&["party", "partypopper"], "🎉"),
-    (&["pray", "prayinghands"], "🙏"),
+    (&["pray", "prayinghands", "praying"], "🙏"),
     (&["ok", "okhand"], "👌"),
     (&["victory"], "✌️"),
     (&["wave", "hi"], "👋"),
@@ -1821,15 +1827,91 @@ const NAMED_GLYPHS: &[(&[&str], &str)] = &[
     (&["wink"], "😉"),
     (&["hug"], "🤗"),
     (&["rofl"], "🤣"),
-    (&["thinking"], "🤔"),
+    (&["thinking", "think"], "🤔"),
     (&["facepalm"], "🤦"),
     (&["shrug"], "🤷"),
     (&["100"], "💯"),
     (&["star"], "⭐"),
     (&["coffee"], "☕"),
-    (&["cake"], "🍰"),
+    (&["cake", "cakeslice"], "🍰"),
     (&["check", "checkmark"], "✅"),
 ];
+
+/// The names Teams' emoticon catalog gives these emoji, where it has a name
+/// rather than a code-point id. Checked against rusty-teams' copy of the
+/// catalog; the rest go out as code points.
+const TEAMS_REACTION_NAMES: &[(&str, &str)] = &[
+    ("👏", "clappinghands"),
+    ("🙌", "handsinair"),
+    ("🔥", "fire"),
+    ("💪", "muscle"),
+    ("😎", "cool"),
+    ("🚀", "launch"),
+    ("🫡", "salute"),
+    ("🐧", "penguin"),
+    ("🙏", "praying"),
+    ("👌", "ok"),
+    ("✌️", "victory"),
+    ("👋", "hi"),
+    ("🙂", "smile"),
+    ("😉", "wink"),
+    ("🤣", "rofl"),
+    ("🤔", "think"),
+    ("🤦", "facepalm"),
+    ("🤷", "shrug"),
+    ("⭐", "star"),
+    ("☕", "coffee"),
+    ("🍰", "cakeslice"),
+];
+
+fn without_variation_selector(emoji: &str) -> String {
+    emoji.chars().filter(|&c| c != '\u{fe0f}').collect()
+}
+
+/// The key Teams takes for `emoji`: a quick reaction's key, Teams' own name
+/// for it, or else code points (without U+FE0F, as Teams writes them) and the
+/// Unicode name run together (`1f389_partypopper`).
+fn reaction_key(emoji: &str, name: &str) -> String {
+    let bare = without_variation_selector(emoji);
+    let same = |glyph: &str| without_variation_selector(glyph) == bare;
+    if let Some(quick) = QUICK_REACTIONS.iter().find(|q| same(q.emoji)) {
+        return quick.key.to_string();
+    }
+    if let Some((_, key)) = TEAMS_REACTION_NAMES.iter().find(|(glyph, _)| same(glyph)) {
+        return key.to_string();
+    }
+    let points: Vec<String> = bare.chars().map(|c| format!("{:x}", c as u32)).collect();
+    let name: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    format!("{}_{name}", points.join("-"))
+}
+
+/// One chip per emoji: Teams keeps 🔥 as `fire` and `1f525_fire` apart, but
+/// they read the same. The merged chip keeps the key the user reacted with,
+/// so clicking it takes that reaction back.
+fn merge_same_emoji(reactions: Vec<Reaction>) -> Vec<Reaction> {
+    let mut merged: Vec<Reaction> = Vec::with_capacity(reactions.len());
+    for r in reactions {
+        let bare = without_variation_selector(&r.emoji);
+        match merged
+            .iter_mut()
+            .find(|m| without_variation_selector(&m.emoji) == bare)
+        {
+            Some(m) => {
+                m.count += r.count;
+                if r.mine && !m.mine {
+                    m.key = r.key;
+                    m.mine = true;
+                }
+            }
+            None => merged.push(r),
+        }
+    }
+    merged
+}
 
 fn named_glyph(name: &str) -> Option<&'static str> {
     NAMED_GLYPHS
@@ -2041,6 +2123,55 @@ mod tests {
         assert_eq!(
             display_html(html, &[], &["0".to_string()]),
             r#"<p>hi <a href="snak://mention/item:0"><b>@Allan Kimmer Jensen</b></a> and <a href="snak://mention/item:1">@Maja</a></p>"#
+        );
+    }
+
+    #[test]
+    fn picked_emoji_become_keys_that_read_back_as_the_same_emoji() {
+        assert_eq!(reaction_key("👍", "thumbs up"), "like");
+        assert_eq!(reaction_key("❤", "red heart"), "heart");
+        assert_eq!(reaction_key("🤔", "thinking face"), "think");
+        assert_eq!(reaction_key("🎉", "party popper"), "1f389_partypopper");
+        assert_eq!(
+            reaction_key("#\u{fe0f}\u{20e3}", "keycap: #"),
+            "23-20e3_keycap"
+        );
+        assert_eq!(
+            reaction_key("👩\u{200d}💻", "woman technologist"),
+            "1f469-200d-1f4bb_womantechnologist"
+        );
+        for (emoji, name) in [
+            ("🦆", "duck"),
+            ("#\u{fe0f}\u{20e3}", "keycap: #"),
+            ("✅", "check mark button"),
+        ] {
+            assert_eq!(
+                without_variation_selector(&reaction_glyph(&reaction_key(emoji, name))),
+                without_variation_selector(emoji)
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_emoji_under_two_keys_is_one_chip_that_keeps_my_key() {
+        let chip = |key: &str, count, mine| Reaction {
+            emoji: reaction_glyph(key),
+            key: key.into(),
+            count,
+            mine,
+        };
+        let merged = merge_same_emoji(vec![
+            chip("fire", 2, false),
+            chip("like", 1, false),
+            chip("1f525_fire", 1, true),
+        ]);
+        let summary: Vec<_> = merged
+            .iter()
+            .map(|r| (r.emoji.as_str(), r.key.as_str(), r.count, r.mine))
+            .collect();
+        assert_eq!(
+            summary,
+            [("🔥", "1f525_fire", 3, true), ("👍", "like", 1, false)]
         );
     }
 

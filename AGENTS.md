@@ -12,7 +12,7 @@ Rules for any coding agent working in this repo (Claude Code, Codex, Cursor, Cop
 | Whole calls end to end without an account: a fake Teams on loopback and a real media session as the far end | `cargo test -p snak-teams --features calls` (`crates/snak-teams/src/call_control/e2e.rs`) |
 | Demo that rings, for call UI work | `SNAK_DEMO_CALL=5 cargo run -p snak-app -- --demo`: Maja calls 5 s after start and stops ringing 30 s later |
 | Demo already in a call, camera on | `SNAK_DEMO_CALL_ACTIVE=1 SNAK_DEMO_CAMERA=1 cargo run -p snak-app --features calls -- --demo` |
-| Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas`, or `timeline` |
+| Screenshot of the demo | `scripts/screenshot.sh [conversation] [WxH] [out.png]`; demo conversations: `eng-backend`, `eng-general`, `eng-releases`, `dm-maja`, `dm-jonas`, or `timeline`; `SNAK_DEMO_DRAFT=":thu"` types into its composer, `SNAK_DEMO_EMOJI_PICKER=1` opens the emoji picker |
 | App bundle | `scripts/bundle.sh [--release] [--open]` |
 | Logs | `~/Library/Logs/Snak/snak.log`; `SNAK_LOG=debug` or `SNAK_LOG=snak_teams=trace` |
 | Capture incoming-call pushes (#56), real account only, ask first | `SNAK_CALL_PUSH=1 SNAK_CALL_DUMP=<abs dir> SNAK_LOG=snak_teams=debug`; shapes go to the log as `call push`, full bodies to owner-only files in the dir, never into the repo |

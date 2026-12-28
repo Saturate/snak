@@ -89,6 +89,166 @@ pub enum Body {
     Deleted,
     /// Calls, joins and other system events, shown as one muted line.
     Event(String),
+    /// A meeting posted into the conversation, shown as a card.
+    Meeting(Box<Meeting>),
+}
+
+/// A scheduled meeting, from the calendar or posted into a conversation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Meeting {
+    /// Stable for the same meeting across fetches.
+    pub id: String,
+    /// The meeting's subject; empty when the service sent none.
+    pub title: String,
+    pub starts_at: DateTime<Utc>,
+    /// `None` when the service gave no end, as for a meeting started ad hoc.
+    pub ends_at: Option<DateTime<Utc>>,
+    /// Opens the meeting in the service's own app. Always `https://`:
+    /// backends drop any other link.
+    pub join_url: Option<String>,
+    /// The calendar's id for this occurrence, which a calendar entry and a
+    /// card for the same meeting share. Compared, never shown.
+    pub calendar_key: Option<String>,
+    /// The times are a recurring series' first occurrence, not this one's,
+    /// so they say neither when this one runs nor which calendar entry it is.
+    pub series_times: bool,
+}
+
+impl Meeting {
+    /// The title, or a stand-in when the service sent none.
+    pub fn display_title(&self) -> &str {
+        if self.title.trim().is_empty() {
+            "Meeting"
+        } else {
+            &self.title
+        }
+    }
+
+    /// Started and not yet over. A meeting with no known end, or with a
+    /// series' times, is never live: nothing says when it runs.
+    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+        !self.series_times && self.starts_at <= now && self.ends_at.is_some_and(|end| now < end)
+    }
+
+    pub fn has_ended(&self, now: DateTime<Utc>) -> bool {
+        !self.series_times && self.ends_at.is_some_and(|end| end <= now)
+    }
+
+    /// This meeting's entry in `calendar`. With a calendar key, only an
+    /// entry with the same key, the one starting nearest this meeting if a
+    /// key repeats. Without one, the only entry with the same
+    /// title, the same start and a known, equal end; two such entries
+    /// match neither, since the wrong one would join the wrong meeting. A
+    /// meeting with a series' times or no title matches nothing on times.
+    pub fn match_in<'a>(&self, calendar: &'a [Meeting]) -> Option<&'a Meeting> {
+        if self.series_times {
+            return None;
+        }
+        if let Some(key) = &self.calendar_key {
+            return calendar
+                .iter()
+                .filter(|m| {
+                    m.calendar_key
+                        .as_ref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case(key))
+                })
+                .min_by_key(|m| (m.starts_at - self.starts_at).abs());
+        }
+        let title = self.title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let mut same_times = calendar.iter().filter(|m| {
+            !m.series_times
+                && m.title.trim().eq_ignore_ascii_case(title)
+                && m.starts_at == self.starts_at
+                && self.ends_at.is_some()
+                && m.ends_at == self.ends_at
+        });
+        match (same_times.next(), same_times.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Where to join: this meeting's own link, or else the link of its
+    /// entry in `calendar`. Only ever `https://`.
+    pub fn join_url_from<'a>(&'a self, calendar: &'a [Meeting]) -> Option<&'a str> {
+        self.safe_join_url()
+            .or_else(|| self.match_in(calendar).and_then(Meeting::safe_join_url))
+    }
+
+    /// The next moment after `now` when one of `meetings` starts or ends,
+    /// so a view can flip "Now" and "Ended" on time.
+    pub fn next_change<'a>(
+        meetings: impl IntoIterator<Item = &'a Meeting>,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        meetings
+            .into_iter()
+            .filter(|m| !m.series_times)
+            .flat_map(|m| [Some(m.starts_at), m.ends_at])
+            .flatten()
+            .filter(|t| *t > now)
+            .min()
+    }
+
+    /// The join link, but only when it is plain `https://`, so a link from
+    /// server data can never open a file or another app's scheme.
+    pub fn safe_join_url(&self) -> Option<&str> {
+        self.join_url.as_deref().filter(|url| is_https_url(url))
+    }
+
+    /// When it runs in local time: "14:00 to 14:30" today, with the day in
+    /// front on any other day, and only the start when the end is unknown.
+    /// A series' times keep only the time of day, which every occurrence
+    /// shares.
+    pub fn time_label(&self, now: DateTime<Utc>) -> String {
+        let start = self.starts_at.with_timezone(&Local);
+        let day =
+            if self.series_times || start.date_naive() == now.with_timezone(&Local).date_naive() {
+                String::new()
+            } else {
+                start.format("%a %-d %b ").to_string()
+            };
+        match self.ends_at {
+            Some(end) => format!(
+                "{day}{} to {}",
+                start.format("%H:%M"),
+                end.with_timezone(&Local).format("%H:%M")
+            ),
+            None => format!("{day}{}", start.format("%H:%M")),
+        }
+    }
+}
+
+/// Leaves out the title and link: subjects are private and debug output
+/// ends up in logs.
+impl std::fmt::Debug for Meeting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meeting")
+            .field("starts_at", &self.starts_at)
+            .field("ends_at", &self.ends_at)
+            .field("has_join_url", &self.join_url.is_some())
+            .field("has_calendar_key", &self.calendar_key.is_some())
+            .finish()
+    }
+}
+
+/// An absolute `https://` URL with a host and no whitespace or control
+/// characters.
+pub fn is_https_url(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+        && !host.contains('@')
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -586,6 +746,12 @@ pub trait ChatBackend: Send + Sync {
         Box::pin(async { Err(ChatError::Other("reactions not supported".into())) })
     }
 
+    /// Meetings on the user's calendar that haven't ended, soonest first,
+    /// for roughly the next day. Empty when the service has no calendar.
+    fn upcoming_meetings(&self) -> BoxFuture<'_, Vec<Meeting>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Searches message history. Returns up to `limit` results matching `query`.
     fn search<'a>(&'a self, _query: &'a str, _limit: usize) -> BoxFuture<'a, Vec<SearchResult>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -732,6 +898,216 @@ mod tests {
         let mut call = message("a", 1);
         call.body = Body::Event("Call".into());
         assert!(!call.continues(&message("a", 0)));
+    }
+
+    fn meeting(join_url: Option<&str>) -> Meeting {
+        let at = |h| chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 10, 15, h, 0, 0).unwrap();
+        Meeting {
+            id: "m".into(),
+            title: "Quarterly planning".into(),
+            starts_at: at(10),
+            ends_at: Some(at(11)),
+            join_url: join_url.map(str::to_string),
+            calendar_key: None,
+            series_times: false,
+        }
+    }
+
+    #[test]
+    fn a_keyless_card_matches_on_times_only_with_the_same_title() {
+        let card = meeting(None);
+        let mut renamed = meeting(Some(JOIN));
+        renamed.title = "Something else".into();
+        assert_eq!(card.join_url_from(std::slice::from_ref(&renamed)), None);
+        renamed.title = "  quarterly PLANNING ".into();
+        assert_eq!(
+            card.join_url_from(std::slice::from_ref(&renamed)),
+            Some(JOIN)
+        );
+        let mut untitled = card.clone();
+        untitled.title = String::new();
+        let mut untitled_entry = meeting(Some(JOIN));
+        untitled_entry.title = String::new();
+        assert_eq!(untitled.join_url_from(&[untitled_entry]), None);
+    }
+
+    #[test]
+    fn a_repeated_key_picks_the_entry_starting_nearest_the_card() {
+        let mut card = meeting(None);
+        card.calendar_key = Some("uid".into());
+        let near_link = "https://teams.microsoft.com/near";
+        let entry = |hours: i64, link: &str| {
+            let mut m = meeting(Some(link));
+            m.calendar_key = Some("uid".into());
+            m.starts_at += chrono::Duration::hours(hours);
+            m
+        };
+        let calendar = [
+            entry(-24, "https://teams.microsoft.com/yesterday"),
+            entry(0, near_link),
+            entry(24, "https://teams.microsoft.com/tomorrow"),
+        ];
+        assert_eq!(card.join_url_from(&calendar), Some(near_link));
+    }
+
+    #[test]
+    fn a_card_with_a_key_never_falls_back_to_another_keys_times() {
+        let mut card = meeting(None);
+        card.calendar_key = Some("uid-1".into());
+        let mut other = meeting(Some(JOIN));
+        other.calendar_key = Some("uid-2".into());
+        assert_eq!(card.join_url_from(std::slice::from_ref(&other)), None);
+        other.calendar_key = None;
+        assert_eq!(card.join_url_from(&[other]), None);
+    }
+
+    #[test]
+    fn two_entries_at_the_same_times_lend_a_card_no_link() {
+        let card = meeting(None);
+        let first = meeting(Some(JOIN));
+        let second = meeting(Some("https://teams.microsoft.com/other"));
+        assert_eq!(card.join_url_from(&[first.clone(), second]), None);
+        assert!(card.match_in(std::slice::from_ref(&first)).is_some());
+        let mut keyed_card = card.clone();
+        keyed_card.calendar_key = Some("uid".into());
+        let mut keyed = first;
+        keyed.calendar_key = Some("uid".into());
+        let decoy = meeting(Some("https://teams.microsoft.com/other"));
+        assert_eq!(keyed_card.join_url_from(&[decoy, keyed]), Some(JOIN));
+    }
+
+    #[test]
+    fn a_card_with_a_series_times_matches_nothing_and_never_ends() {
+        let mut card = meeting(None);
+        card.series_times = true;
+        card.calendar_key = Some("uid".into());
+        let mut entry = meeting(Some(JOIN));
+        entry.calendar_key = Some("uid".into());
+        assert_eq!(card.join_url_from(&[entry]), None);
+        let much_later = card.starts_at + chrono::Duration::days(30);
+        assert!(!card.has_ended(much_later));
+        assert!(!card.is_live(card.starts_at));
+        assert_eq!(
+            Meeting::next_change([&card], card.starts_at - chrono::Duration::hours(1)),
+            None
+        );
+    }
+
+    const JOIN: &str = "https://teams.microsoft.com/l/meetup-join/x";
+
+    #[test]
+    fn a_card_joins_through_the_calendar_entry_with_the_same_key() {
+        let mut card = meeting(None);
+        card.calendar_key = Some("UID-1".into());
+        card.starts_at += chrono::Duration::minutes(5);
+        let mut entry = meeting(Some(JOIN));
+        entry.calendar_key = Some("uid-1".into());
+        let mut other = meeting(Some("https://teams.microsoft.com/other"));
+        other.calendar_key = Some("uid-2".into());
+        assert_eq!(card.join_url_from(&[other.clone(), entry]), Some(JOIN));
+        assert_eq!(card.join_url_from(&[other]), None);
+    }
+
+    #[test]
+    fn without_keys_a_card_matches_on_exact_start_and_end() {
+        let card = meeting(None);
+        let entry = meeting(Some(JOIN));
+        assert_eq!(card.join_url_from(std::slice::from_ref(&entry)), Some(JOIN));
+        let mut moved = entry.clone();
+        moved.ends_at = moved.ends_at.map(|e| e + chrono::Duration::minutes(1));
+        assert_eq!(card.join_url_from(&[moved]), None);
+        let mut open_ended = meeting(None);
+        open_ended.ends_at = None;
+        let mut entry_open = entry;
+        entry_open.ends_at = None;
+        assert_eq!(open_ended.join_url_from(&[entry_open]), None);
+    }
+
+    #[test]
+    fn a_card_keeps_its_own_link_and_never_borrows_an_unsafe_one() {
+        let own = meeting(Some(JOIN));
+        assert_eq!(own.join_url_from(&[]), Some(JOIN));
+        let card = meeting(None);
+        assert_eq!(card.join_url_from(&[meeting(Some("msteams:/l/x"))]), None);
+    }
+
+    #[test]
+    fn a_meeting_with_no_known_end_is_neither_live_nor_ended() {
+        let mut m = meeting(None);
+        m.ends_at = None;
+        let later = m.starts_at + chrono::Duration::hours(3);
+        assert!(!m.is_live(later));
+        assert!(!m.has_ended(later));
+    }
+
+    #[test]
+    fn the_next_change_is_the_nearest_start_or_end_still_ahead() {
+        let first = meeting(None);
+        let mut second = meeting(None);
+        second.starts_at += chrono::Duration::minutes(90);
+        second.ends_at = None;
+        let meetings = vec![first.clone(), second.clone()];
+        let before = first.starts_at - chrono::Duration::minutes(1);
+        assert_eq!(
+            Meeting::next_change(&meetings, before),
+            Some(first.starts_at)
+        );
+        assert_eq!(
+            Meeting::next_change(&meetings, first.starts_at),
+            first.ends_at
+        );
+        assert_eq!(
+            Meeting::next_change(&meetings, first.ends_at.expect("end")),
+            Some(second.starts_at)
+        );
+        assert_eq!(Meeting::next_change(&meetings, second.starts_at), None);
+    }
+
+    #[test]
+    fn only_https_join_links_are_offered() {
+        let https = "https://teams.microsoft.com/l/meetup-join/x";
+        assert_eq!(meeting(Some(https)).safe_join_url(), Some(https));
+        for unsafe_link in [
+            "http://teams.microsoft.com/l/meetup-join/x",
+            "file:///etc/passwd",
+            "msteams:/l/meetup-join/x",
+            "javascript:alert(1)",
+            "https://",
+            "https://user@evil.example/",
+            "https://teams.microsoft.com/a b",
+            "https://teams.microsoft.com/\nx",
+        ] {
+            assert_eq!(
+                meeting(Some(unsafe_link)).safe_join_url(),
+                None,
+                "{unsafe_link:?}"
+            );
+        }
+        assert_eq!(meeting(None).safe_join_url(), None);
+    }
+
+    #[test]
+    fn a_meeting_is_live_from_its_start_until_its_end() {
+        let m = meeting(None);
+        assert!(!m.is_live(m.starts_at - chrono::Duration::seconds(1)));
+        assert!(m.is_live(m.starts_at));
+        let end = m.ends_at.expect("end");
+        assert!(!m.is_live(end));
+        assert!(m.has_ended(end));
+    }
+
+    #[test]
+    fn meetings_debug_print_no_subject_or_link() {
+        let printed = format!("{:?}", meeting(Some("https://teams.microsoft.com/secret")));
+        assert!(!printed.contains("Quarterly"));
+        assert!(!printed.contains("secret"));
+    }
+
+    #[test]
+    fn an_untitled_meeting_still_has_a_title_to_show() {
+        let mut m = meeting(None);
+        m.title = "  ".into();
+        assert_eq!(m.display_title(), "Meeting");
     }
 
     #[test]

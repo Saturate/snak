@@ -51,6 +51,7 @@ The `crates/snak-teams/examples/` binaries (`probe`, `push`, `send`, `find-chat`
 | Closed DMs vanish | Teams marks them hidden; dropping hidden chats loses them | Show them under "Hidden chats" |
 | Malformed changeset passes the PR check, then breaks the release on `main` | The check only looks for a file | `changesetter status` parses them (CI and `scripts/check.sh`) |
 | Trouter event fields | Payload shapes are guesses until checked against live traffic (#19) | Parse leniently; log unknown shapes at debug without message text |
+| Upcoming section stays empty, or meeting cards show the wrong time | The calendar routes and their time format aren't checked against live traffic yet, call-event and calendar times without an offset are assumed UTC, and a failed fetch only logs | Check `SNAK_LOG=snak_teams=debug` for the calendar request's status; compare a card's time with Teams |
 
 Add a row when you lose time to something the compiler didn't catch. Edit rows instead of adding near-duplicates.
 

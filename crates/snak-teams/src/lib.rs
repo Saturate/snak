@@ -16,6 +16,7 @@ mod cards;
 mod client;
 mod error;
 pub mod html;
+mod meetings;
 pub mod models;
 pub mod store;
 mod trouter;

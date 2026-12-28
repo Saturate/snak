@@ -32,8 +32,8 @@ use crate::composer_emoji::ComposerEmoji;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use snak_chat::{
     Body, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
-    ConversationKind, DeviceKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Message,
-    MessageId, MessagesPage, Profile, QuickReaction, UNREAD_COUNT_LIMIT, VideoFrame,
+    ConversationKind, DeviceKind, Event, Group, ImageRef, IncomingMessage, LoginPrompt, Meeting,
+    Message, MessageId, MessagesPage, Profile, QuickReaction, UNREAD_COUNT_LIMIT, VideoFrame,
 };
 
 use crate::call_devices::{self, DeviceOption};
@@ -64,6 +64,13 @@ const DISMISS_ACTION: &str = "dismiss";
 /// Teams can redeliver an invite after its ring ended; these never ring again.
 const ENDED_CALLS_KEPT: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MEETINGS_REFRESH: Duration = Duration::from_secs(5 * 60);
+const MEETINGS_STALE_ON_FOCUS: Duration = Duration::from_secs(60);
+const MEETINGS_HUNG_AFTER: Duration = Duration::from_secs(2 * 60);
+const UPCOMING_SHOWN: usize = 4;
+const UPCOMING_KEY: &str = "upcoming";
+/// Repaints land just after a meeting boundary, never a frame before it.
+const MEETING_CHANGE_SLACK: Duration = Duration::from_millis(500);
 const DEFAULT_SIDEBAR_WIDTH: f32 = 272.;
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
 const MAX_SIDEBAR_WIDTH: f32 = 480.;
@@ -516,6 +523,14 @@ pub struct Snak {
 
     auth_task: Option<Task<()>>,
     sidebar_task: Option<Task<()>>,
+    /// Upcoming meetings, soonest first, refreshed every [`MEETINGS_REFRESH`].
+    meetings: Rc<Vec<Meeting>>,
+    meetings_task: Option<Task<()>>,
+    /// Wakes at the next meeting start or end so "Now" and "Ended" flip on time.
+    meeting_repaint_task: Option<Task<()>>,
+    /// When the last calendar fetch started, whatever came of it.
+    meetings_attempted_at: Option<std::time::Instant>,
+    meetings_in_flight: bool,
     conversation_task: Option<Task<()>>,
     /// Where the page before the loaded rows keeps going, from the last page
     /// the service served; `None` once it ran out of earlier messages.
@@ -577,6 +592,11 @@ impl Snak {
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.apply_appearance(window, cx)
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.meetings_on_focus(cx);
+                }
             }),
             cx.observe(&scroller, |this, _, cx| {
                 this.check_older(cx);
@@ -724,6 +744,11 @@ impl Snak {
             resizing: None,
             auth_task: None,
             sidebar_task: None,
+            meetings: Rc::default(),
+            meetings_task: None,
+            meeting_repaint_task: None,
+            meetings_attempted_at: None,
+            meetings_in_flight: false,
             conversation_task: None,
             older: None,
             older_task: None,
@@ -810,6 +835,7 @@ impl Snak {
         self.screen = Screen::Main;
         self.error = None;
         self.load_conversations(cx);
+        self.watch_meetings(cx);
         self.listen(backend.clone(), cx);
         self.start_polling(cx);
         if self.calls_in_app() {
@@ -885,6 +911,11 @@ impl Snak {
         self.events_task = None;
         self.poll_task = None;
         self.sidebar_task = None;
+        self.meetings_task = None;
+        self.meeting_repaint_task = None;
+        self.meetings_attempted_at = None;
+        self.meetings_in_flight = false;
+        self.meetings = Rc::default();
         self.conversation_task = None;
         self.older = None;
         self.older_task = None;
@@ -2040,6 +2071,98 @@ impl Snak {
 
     // Sidebar
 
+    fn watch_meetings(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.meetings_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let started = this.update(cx, |this, _| {
+                    this.meetings_attempted_at = Some(std::time::Instant::now());
+                    this.meetings_in_flight = true;
+                });
+                if started.is_err() {
+                    break;
+                }
+                let backend = backend.clone();
+                let result = io(async move { backend.upcoming_meetings().await }).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.meetings_in_flight = false;
+                    this.take_meetings(result, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(MEETINGS_REFRESH).await;
+            }
+        }));
+    }
+
+    fn take_meetings(&mut self, result: snak_chat::Result<Vec<Meeting>>, cx: &mut Context<Self>) {
+        match result {
+            Ok(meetings) => {
+                self.meetings = Rc::new(meetings);
+                self.repaint_at_next_meeting_change(cx);
+                cx.notify();
+            }
+            Err(e) => tracing::debug!(
+                session_expired = matches!(e, ChatError::SessionExpired(_)),
+                "upcoming meetings unavailable"
+            ),
+        }
+    }
+
+    /// Timers lag while the machine sleeps, so coming back to the window
+    /// refetches a stale list and repaints "Now" and "Ended" right away.
+    fn meetings_on_focus(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() {
+            return;
+        }
+        if meetings_due_on_focus(
+            self.meetings_in_flight,
+            self.meetings_attempted_at,
+            std::time::Instant::now(),
+        ) {
+            self.watch_meetings(cx);
+        }
+        self.repaint_at_next_meeting_change(cx);
+        cx.notify();
+    }
+
+    fn repaint_at_next_meeting_change(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Utc::now();
+        let cards: Vec<&Meeting> = self
+            .rows
+            .iter()
+            .chain(self.thread_rows.iter())
+            .flat_map(|m| std::iter::once(m).chain(m.replies.iter()))
+            .chain(self.timeline_rows.iter().filter_map(|row| match row {
+                timeline::Row::Message { message, .. } => Some(message),
+                _ => None,
+            }))
+            .filter_map(|m| match &m.body {
+                Body::Meeting(meeting) => Some(meeting.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let Some(wait) = Meeting::next_change(self.meetings.iter().chain(cards), now)
+            .and_then(|at| (at - now).to_std().ok())
+        else {
+            self.meeting_repaint_task = None;
+            return;
+        };
+        self.meeting_repaint_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(wait + MEETING_CHANGE_SLACK)
+                .await;
+            this.update(cx, |this, cx| {
+                cx.notify();
+                this.repaint_at_next_meeting_change(cx);
+            })
+            .ok();
+        }));
+    }
+
     pub(crate) fn load_conversations(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -2610,6 +2733,7 @@ impl Snak {
         self.scroller
             .update(cx, |state, cx| state.prepend(count, cx));
         self.rows = Rc::new(rows);
+        self.repaint_at_next_meeting_change(cx);
         // The prepended rows are the new top, so the page before them
         // belongs on screen once the reader gets there.
         self.top_seen.set(false);
@@ -2708,6 +2832,7 @@ impl Snak {
         self.top_seen.set(false);
         sync_scroller(&self.scroller, &self.rows, &rows, cx);
         self.rows = Rc::new(rows);
+        self.repaint_at_next_meeting_change(cx);
         self.load_images(cx);
         self.collect_threads();
 
@@ -3308,6 +3433,7 @@ impl Snak {
             }
         }
         self.timeline_rows = Rc::new(rows);
+        self.repaint_at_next_meeting_change(cx);
         cx.notify();
     }
 
@@ -3569,7 +3695,9 @@ impl Snak {
                 .collect()
         };
         let last = messages.into_iter().rev().find(|m| {
-            m.author_id.as_deref() == Some(&me_id) && !m.pending && !matches!(m.body, Body::Deleted)
+            m.author_id.as_deref() == Some(&me_id)
+                && !m.pending
+                && matches!(m.body, Body::Html(_) | Body::Text(_))
         });
         let Some(last) = last else {
             return;
@@ -3995,6 +4123,7 @@ fn message_preview(message: &Message) -> Option<String> {
         Body::Html(html) => strip_tags(html),
         Body::Text(text) => text.clone(),
         Body::Event(text) => text.clone(),
+        Body::Meeting(meeting) => format!("Meeting: {}", meeting.display_title()),
         Body::Deleted => return None,
     };
     let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
@@ -4078,6 +4207,124 @@ fn mentioned<E: Styled>(el: E, cx: &App) -> E {
     el.bg(accent.opacity(0.10))
         .border_l_2()
         .border_color(accent)
+}
+
+/// What a meeting card needs beyond its message: the service to name on
+/// the button, and the calendar to borrow a join link and end time from.
+#[derive(Clone)]
+struct MeetingContext {
+    service: SharedString,
+    calendar: Rc<Vec<Meeting>>,
+}
+
+/// A meeting posted into a conversation: what, when, and a way in while
+/// it hasn't ended.
+fn meeting_card(
+    meeting: &Meeting,
+    id: &MessageId,
+    context: &MeetingContext,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let now = chrono::Utc::now();
+    let timed = match meeting.ends_at {
+        Some(_) => meeting,
+        None => meeting.match_in(&context.calendar).unwrap_or(meeting),
+    };
+    let status = if timed.has_ended(now) {
+        Some("Ended")
+    } else if timed.is_live(now) {
+        Some("Now")
+    } else {
+        None
+    };
+    let service = &context.service;
+    let join = meeting
+        .join_url_from(&context.calendar)
+        .filter(|_| !timed.has_ended(now))
+        .map(str::to_string);
+    h_flex()
+        .max_w(px(460.))
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(IconName::Calendar).small()),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(meeting.display_title().to_string()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(timed.time_label(now))
+                        .when_some(status, |el, status| el.child(status)),
+                ),
+        )
+        .when_some(join, |el, url| {
+            el.child(
+                Button::new(SharedString::from(format!("join-{}", id.0)))
+                    .small()
+                    .primary()
+                    .label(format!("Join in {service}"))
+                    .on_click(move |_, _, cx| open_join_url(&url, cx)),
+            )
+        })
+        .into_any_element()
+}
+
+/// Opens a meeting link, which came from the server, only when it is
+/// plain `https://`.
+fn open_join_url(url: &str, cx: &mut App) {
+    if snak_chat::is_https_url(url) {
+        cx.open_url(url);
+    } else {
+        tracing::warn!("blocked a meeting link that isn't https");
+    }
+}
+
+/// Coming back to the window fetches the calendar again only when the
+/// last fetch started a while ago, whether it worked or not, and isn't
+/// still running, so switching windows never piles up requests. One that
+/// has run for minutes is taken as hung and replaced.
+fn meetings_due_on_focus(
+    in_flight: bool,
+    attempted_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let wait = if in_flight {
+        MEETINGS_HUNG_AFTER
+    } else {
+        MEETINGS_STALE_ON_FOCUS
+    };
+    attempted_at.is_none_or(|at| now.saturating_duration_since(at) >= wait)
+}
+
+/// The next meetings for the sidebar: those not ended, soonest first.
+fn upcoming(meetings: &[Meeting], now: chrono::DateTime<chrono::Utc>) -> Vec<&Meeting> {
+    meetings
+        .iter()
+        .filter(|m| !m.has_ended(now))
+        .take(UPCOMING_SHOWN)
+        .collect()
 }
 
 fn is_safe_link(url: &str) -> bool {
@@ -4365,6 +4612,7 @@ fn render_row(
     gif_toggles: &GifToggles,
     avatars: &HashMap<String, Arc<Image>>,
     open_image_viewer: OpenImageViewer,
+    meetings: &MeetingContext,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -4416,6 +4664,7 @@ fn render_row(
             .child(Icon::new(IconName::Info).xsmall())
             .child(text.clone())
             .into_any_element(),
+        Body::Meeting(meeting) => meeting_card(meeting, &row.id, meetings, cx),
     };
 
     let footer = h_flex()
@@ -4506,7 +4755,8 @@ fn render_row(
         ))
         .child(footer);
 
-    let show_toolbar = !row.pending && !matches!(row.body, Body::Deleted | Body::Event(_));
+    let show_toolbar =
+        !row.pending && !matches!(row.body, Body::Deleted | Body::Event(_) | Body::Meeting(_));
     let is_mine = me_id.is_some_and(|me| row.author_id.as_deref() == Some(me));
 
     let toolbar = show_toolbar.then(|| {
@@ -5305,6 +5555,92 @@ impl Snak {
             })
     }
 
+    /// The "Upcoming" block: the next few meetings with a way to join.
+    /// Nothing at all when there are none, so a service without a calendar
+    /// shows no empty header.
+    fn render_upcoming(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let now = chrono::Utc::now();
+        let meetings = upcoming(&self.meetings, now);
+        if meetings.is_empty() {
+            return None;
+        }
+        let collapsed = self.prefs.collapsed.contains(UPCOMING_KEY);
+        let header = Header {
+            collapsed,
+            ..Header::new(UPCOMING_KEY, "Upcoming", 0)
+        };
+        let header = self
+            .render_sidebar_header(&header, usize::MAX, cx)
+            .into_any_element();
+        let service = self.service_name();
+        let theme = cx.theme();
+        let rows = meetings.into_iter().enumerate().map(|(i, meeting)| {
+            let live = meeting.is_live(now);
+            let start = meeting.starts_at.with_timezone(&chrono::Local);
+            let when = if live {
+                "Now".to_string()
+            } else if start.date_naive() == now.with_timezone(&chrono::Local).date_naive() {
+                start.format("%H:%M").to_string()
+            } else {
+                start.format("%a %H:%M").to_string()
+            };
+            let join = meeting.safe_join_url().map(str::to_string);
+            h_flex()
+                .id(("upcoming", i))
+                .px_2()
+                .py(px(2.))
+                .gap_2()
+                .rounded_md()
+                .text_sm()
+                .text_color(theme.sidebar_foreground)
+                .hover(|s| s.bg(theme.sidebar_accent))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(56.))
+                        .text_xs()
+                        .map(|el| {
+                            if live {
+                                el.font_weight(FontWeight::BOLD).text_color(theme.success)
+                            } else {
+                                el.text_color(theme.muted_foreground)
+                            }
+                        })
+                        .child(when),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(meeting.display_title().to_string()),
+                )
+                .when_some(join, |el, url| {
+                    el.child(
+                        Button::new(("upcoming-join", i))
+                            .xsmall()
+                            .ghost()
+                            .label("Join")
+                            .tooltip(format!("Join in {service}"))
+                            .on_click(move |_, _, cx| open_join_url(&url, cx)),
+                    )
+                })
+        });
+        Some(
+            v_flex()
+                .child(header)
+                .when(!collapsed, |el| el.children(rows))
+                .into_any_element(),
+        )
+    }
+
+    fn meeting_context(&self) -> MeetingContext {
+        MeetingContext {
+            service: self.service_name().into(),
+            calendar: self.meetings.clone(),
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query(cx);
         let rows = self.sidebar_rows(&query, cx);
@@ -5402,7 +5738,8 @@ impl Snak {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.show_timeline(&ShowTimeline, window, cx)
                     })),
-            );
+            )
+            .children(self.render_upcoming(cx));
         for (ix, row) in rows.iter().enumerate() {
             list = match row {
                 SidebarRow::Header(header) => {
@@ -5502,6 +5839,7 @@ impl Snak {
         top_seen: Option<TopSeen>,
         avatars: HashMap<String, Arc<Image>>,
         open_image_viewer: OpenImageViewer,
+        meetings: MeetingContext,
     ) -> impl IntoElement {
         MessageScroller::new(id, scroller.clone(), move |index, _, cx| {
             // A row 0 on screen is the top of what's loaded; only the main
@@ -5529,6 +5867,7 @@ impl Snak {
                 &gif_toggles,
                 &avatars,
                 open_image_viewer.clone(),
+                &meetings,
                 cx,
             )
         })
@@ -6108,6 +6447,7 @@ impl Snak {
                 Some(self.top_seen.clone()),
                 self.avatars.clone(),
                 open_image_viewer.clone(),
+                self.meeting_context(),
             )))
             .child(
                 div()
@@ -6205,6 +6545,7 @@ impl Snak {
                 None,
                 self.avatars.clone(),
                 open_image_viewer.clone(),
+                self.meeting_context(),
             )))
             .child(
                 div()
@@ -6528,6 +6869,7 @@ impl Snak {
                 None,
                 self.avatars.clone(),
                 open_image_viewer.clone(),
+                self.meeting_context(),
             )))
             .into_any_element()
     }
@@ -6688,6 +7030,7 @@ fn timeline_preview(message: &Message) -> String {
         Body::Text(text) => text.clone(),
         Body::Deleted => "deleted".to_string(),
         Body::Event(text) => text.clone(),
+        Body::Meeting(meeting) => format!("Meeting: {}", meeting.display_title()),
     };
     let one_line = text
         .lines()
@@ -6980,8 +7323,33 @@ mod tests {
     use super::{
         Body, CallId, ConversationId, ImageFormat, ImageRef, Message, MessageId, Pending, Ringing,
         activity_text, arrived, first_frame_png, image_format, image_size, join_drafts,
-        keep_older_rows, older_after_prepend, older_after_refetch, viewer_image_size,
+        keep_older_rows, meetings_due_on_focus, older_after_prepend, older_after_refetch,
+        viewer_image_size,
     };
+
+    #[test]
+    fn focus_refetches_meetings_only_when_idle_and_stale() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let recent = now - Duration::from_secs(5);
+        let a_minute_and_a_half_ago = now - Duration::from_secs(90);
+        let long_ago = now - Duration::from_secs(10 * 60);
+        assert!(meetings_due_on_focus(false, None, now));
+        assert!(meetings_due_on_focus(false, Some(long_ago), now));
+        assert!(meetings_due_on_focus(
+            false,
+            Some(a_minute_and_a_half_ago),
+            now
+        ));
+        assert!(!meetings_due_on_focus(false, Some(recent), now));
+        assert!(!meetings_due_on_focus(true, Some(recent), now));
+        assert!(!meetings_due_on_focus(
+            true,
+            Some(a_minute_and_a_half_ago),
+            now
+        ));
+        assert!(meetings_due_on_focus(true, Some(long_ago), now));
+    }
 
     #[test]
     fn call_duration_shows_minutes_then_hours() {

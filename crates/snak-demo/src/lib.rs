@@ -8,8 +8,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use snak_chat::{
     Body, BoxFuture, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation,
-    ConversationId, ConversationKind, DeviceKind, Event, Group, ImageRef, LoginPrompt, Me, Message,
-    MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, VideoFrame,
+    ConversationId, ConversationKind, DeviceKind, Event, Group, ImageRef, LoginPrompt, Me, Meeting,
+    Message, MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, VideoFrame,
 };
 use tokio::sync::mpsc;
 
@@ -18,6 +18,7 @@ const ME_ID: &str = "me";
 const BOARD_URL: &str = "demo:board";
 const BOARD: &[u8] = include_bytes!("../assets/board.jpg");
 const ACTIVITY_EVERY: Duration = Duration::from_secs(40);
+const DEMO_MEETING_URL: &str = "https://example.com/demo-meeting";
 const SNAK_DEMO_CALL: &str = "SNAK_DEMO_CALL";
 /// `SNAK_DEMO_CALL_ACTIVE=1` starts with a call to Maja already connected,
 /// and `SNAK_DEMO_CAMERA=1` with the camera on in it, for screenshots of
@@ -141,6 +142,7 @@ struct Thread {
 
 struct State {
     threads: Vec<Thread>,
+    meetings: Vec<Meeting>,
     next_id: u64,
     script_step: usize,
     unread_counts: HashMap<ConversationId, u32>,
@@ -593,6 +595,18 @@ impl ChatBackend for DemoBackend {
         Box::pin(async { Ok(()) })
     }
 
+    fn upcoming_meetings(&self) -> BoxFuture<'_, Vec<Meeting>> {
+        let now = Utc::now();
+        let meetings = self
+            .state()
+            .meetings
+            .iter()
+            .filter(|m| !m.has_ended(now))
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(meetings) })
+    }
+
     fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
         let query = query.trim().to_lowercase();
         let found = PEOPLE
@@ -955,6 +969,42 @@ fn message(id: MessageId, author: &str, at: DateTime<Utc>, html: &str) -> Messag
     }
 }
 
+/// A day of meetings around `now`: one running, one later today with a
+/// link, one without a link, and one tomorrow.
+fn demo_meetings(now: DateTime<Utc>) -> Vec<Meeting> {
+    const SLOT_SECS: i64 = 15 * 60;
+    let slot =
+        DateTime::from_timestamp(now.timestamp() - now.timestamp() % SLOT_SECS, 0).unwrap_or(now);
+    let minutes = chrono::Duration::minutes;
+    let meeting = |id: &str, title: &str, start: i64, length: i64, link: bool| Meeting {
+        id: id.into(),
+        title: title.into(),
+        starts_at: slot + minutes(start),
+        ends_at: Some(slot + minutes(start + length)),
+        join_url: link.then(|| DEMO_MEETING_URL.to_string()),
+        calendar_key: Some(format!("demo-{id}")),
+        series_times: false,
+    };
+    vec![
+        meeting("standup", "Backend standup", 0, 15, true),
+        meeting(
+            "incident-review",
+            "Incident review: order timeouts",
+            60,
+            30,
+            true,
+        ),
+        meeting("lunch", "Lunch with Ida", 150, 45, false),
+        meeting(
+            "release-planning",
+            "Release 4.3 planning",
+            22 * 60,
+            60,
+            true,
+        ),
+    ]
+}
+
 fn seed(now: DateTime<Utc>) -> State {
     let mut next_id = 0;
     let mut id = || {
@@ -1084,6 +1134,13 @@ fn seed(now: DateTime<Utc>) -> State {
          It pages at 80% for five minutes.</p>",
     );
     review_post.mentions_me = true;
+    let meetings = demo_meetings(now);
+    let mut review_meeting = message(id(), "jonas", ago(30), "");
+    review_meeting.body = Body::Meeting(Box::new(Meeting {
+        id: "review-card".into(),
+        join_url: None,
+        ..meetings[1].clone()
+    }));
 
     // Enough backlog in #general that scrolling up has pages to load.
     let mut backlog: Vec<Message> = (1..=3 * PAGE)
@@ -1111,7 +1168,13 @@ fn seed(now: DateTime<Utc>) -> State {
         },
         Thread {
             conversation: channel("eng-backend", "Engineering", "backend"),
-            messages: vec![deploy_post, backend_post, repro_post, review_post],
+            messages: vec![
+                deploy_post,
+                backend_post,
+                repro_post,
+                review_meeting,
+                review_post,
+            ],
         },
         Thread {
             conversation: channel("eng-releases", "Engineering", "releases"),
@@ -1214,6 +1277,7 @@ fn seed(now: DateTime<Utc>) -> State {
 
     State {
         threads,
+        meetings,
         next_id: 1000,
         script_step: 0,
         unread_counts,
@@ -1503,6 +1567,22 @@ mod tests {
         assert!(
             matches!(&messages.messages.last().expect("message").body, Body::Html(h) if h == "<p>&lt;b&gt;hi&lt;/b&gt;</p>")
         );
+    }
+
+    #[test]
+    fn upcoming_meetings_skip_ended_ones_and_keep_https_links() {
+        let backend = DemoBackend::new();
+        let meetings = run(backend.upcoming_meetings()).expect("meetings");
+        let now = Utc::now();
+        assert!(meetings.len() >= 3);
+        assert!(meetings.iter().all(|m| !m.has_ended(now)));
+        assert!(
+            meetings
+                .windows(2)
+                .all(|w| w[0].starts_at <= w[1].starts_at)
+        );
+        assert!(meetings.iter().any(|m| m.safe_join_url().is_some()));
+        assert!(meetings.iter().any(|m| m.join_url.is_none()));
     }
 
     #[test]

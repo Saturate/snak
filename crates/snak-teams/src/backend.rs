@@ -735,14 +735,8 @@ impl ChatBackend for TeamsBackend {
                 }
                 #[cfg(feature = "calls")]
                 if let PushEvent::CallSignal(signal) = &event {
-                    let (backend, signal) = (self.clone(), signal.clone());
-                    tokio::spawn(async move {
-                        let session = backend.push_session();
-                        backend
-                            .calls
-                            .on_signal(&backend.client, session, signal)
-                            .await;
-                    });
+                    self.calls
+                        .on_signal(&self.client, self.push_session(), signal.clone());
                 }
                 let names = self.directory().names.clone();
                 for event in translate(event, &names, &self.me.id) {
@@ -773,10 +767,7 @@ impl TeamsBackend {
                 ring
             }
             PushEvent::CallStopped { call_id, reason } => {
-                let (backend, call_id, reason) = (self.clone(), call_id.clone(), *reason);
-                tokio::spawn(async move {
-                    backend.calls.on_call_stopped(&call_id, reason).await;
-                });
+                self.calls.on_call_stopped(call_id, *reason);
                 None
             }
             _ => None,

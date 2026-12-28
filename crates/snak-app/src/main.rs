@@ -8,6 +8,7 @@ mod bug_report;
 mod call_devices;
 mod code_blocks;
 mod composer_emoji;
+mod composer_mentions;
 #[cfg(feature = "devtools")]
 mod devtools;
 mod emoji;

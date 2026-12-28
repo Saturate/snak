@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -62,6 +63,10 @@ pub(crate) enum Inline {
         url: Range<usize>,
         whole: Range<usize>,
     },
+    Token {
+        index: usize,
+        range: Range<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +78,7 @@ pub(crate) enum Mark {
     Code,
     Link,
     CodeBlock,
+    Token,
 }
 
 struct ListMarker {
@@ -244,7 +250,28 @@ impl Budget {
     }
 }
 
-pub(crate) fn inlines(src: &str, range: Range<usize>, budget: &mut Budget) -> Vec<Inline> {
+/// `src` with every token's bytes replaced by `<`, which no construct starts
+/// with inside text and which ends a bare URL, so the parser treats each token
+/// as one opaque word. Byte offsets stay the same.
+pub(crate) fn masked<'a>(src: &'a str, tokens: &[Range<usize>]) -> Cow<'a, str> {
+    if tokens.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let mut bytes = src.as_bytes().to_vec();
+    for range in tokens {
+        if let Some(inner) = bytes.get_mut(range.clone()) {
+            inner.fill(b'<');
+        }
+    }
+    String::from_utf8(bytes).map_or(Cow::Borrowed(src), Cow::Owned)
+}
+
+pub(crate) fn inlines(
+    src: &str,
+    tokens: &[Range<usize>],
+    range: Range<usize>,
+    budget: &mut Budget,
+) -> Vec<Inline> {
     if range.is_empty() {
         return Vec::new();
     }
@@ -262,6 +289,7 @@ pub(crate) fn inlines(src: &str, range: Range<usize>, budget: &mut Budget) -> Ve
     let last_closer = [last(b']'), last(b'*'), last(b'_'), last(b'~')];
     InlineParser {
         src,
+        tokens,
         last_closer,
         memo: HashMap::new(),
         open_delimiters: 0,
@@ -284,6 +312,7 @@ enum Stop {
 
 struct InlineParser<'a, 'b> {
     src: &'a str,
+    tokens: &'a [Range<usize>],
     last_closer: [Option<usize>; 4],
     memo: HashMap<(usize, bool, u8), Parsed>,
     open_delimiters: u8,
@@ -325,6 +354,18 @@ impl InlineParser<'_, '_> {
                 break;
             }
             self.budget.steps -= 1;
+            if let Some((index, token)) = self.token_at(k, end) {
+                if text < k {
+                    out.push(Inline::Text(text..k));
+                }
+                out.push(Inline::Token {
+                    index,
+                    range: token.clone(),
+                });
+                k = token.end;
+                text = k;
+                continue;
+            }
             let at_stop = match stop {
                 Stop::End => false,
                 Stop::Closer(byte, len) => k > start && self.is_closer(k, end, byte, len),
@@ -352,6 +393,15 @@ impl InlineParser<'_, '_> {
             out.push(Inline::Text(text..text_end));
         }
         (out, stopped)
+    }
+
+    fn token_at(&self, i: usize, end: usize) -> Option<(usize, &Range<usize>)> {
+        let index = self
+            .tokens
+            .binary_search_by_key(&i, |token| token.start)
+            .ok()?;
+        let token = &self.tokens[index];
+        (token.end <= end).then_some((index, token))
     }
 
     fn byte(&self, i: usize) -> Option<u8> {
@@ -644,21 +694,26 @@ fn all_blank(src: &str, lines: &[Range<usize>]) -> bool {
     lines.iter().all(|line| src[line.clone()].trim().is_empty())
 }
 
-pub(crate) fn marks(src: &str) -> Vec<(Range<usize>, Mark)> {
+/// Styling for the composer. `tokens` must be sorted, valid and disjoint.
+pub(crate) fn marks(source: &str, tokens: &[Range<usize>]) -> Vec<(Range<usize>, Mark)> {
+    let src = &*masked(source, tokens);
     let mut out = Vec::new();
     let mut budget = Budget::new();
     for block in blocks(src) {
         match block {
             Block::Paragraph(lines) => {
                 for line in lines {
-                    inline_marks(&inlines(src, trimmed(src, line), &mut budget), &mut out);
+                    inline_marks(
+                        &inlines(src, tokens, trimmed(src, line), &mut budget),
+                        &mut out,
+                    );
                 }
             }
             Block::List { items, .. } => {
                 for item in items {
                     out.push((item.marker, Mark::Syntax));
                     inline_marks(
-                        &inlines(src, trimmed(src, item.content), &mut budget),
+                        &inlines(src, tokens, trimmed(src, item.content), &mut budget),
                         &mut out,
                     );
                 }
@@ -736,6 +791,7 @@ fn inline_marks(nodes: &[Inline], out: &mut Vec<(Range<usize>, Mark)>) {
                 out.push((url.clone(), Mark::Link));
                 out.push((url.end..whole.end, Mark::Syntax));
             }
+            Inline::Token { range, .. } => out.push((range.clone(), Mark::Token)),
         }
     }
 }
@@ -747,9 +803,27 @@ fn inline_marks(nodes: &[Inline], out: &mut Vec<(Range<usize>, Mark)>) {
 /// text. Line breaks inside a paragraph become `<br>`; fenced code becomes
 /// `<pre class="language-x"><code>` with `<br>` between its lines.
 pub fn to_html(source: &str, allow_link: impl Fn(&str) -> bool) -> String {
+    to_html_with(source, &[], &allow_link, &mut |_, _| {})
+}
+
+/// [`to_html`] with each token written by `token_html`, which gets the token's
+/// position in `tokens`. Tokens inside code are written as plain text.
+/// `tokens` must be sorted, valid and disjoint.
+pub(crate) fn to_html_with(
+    source: &str,
+    tokens: &[Range<usize>],
+    allow_link: &dyn Fn(&str) -> bool,
+    token_html: &mut dyn FnMut(usize, &mut String),
+) -> String {
+    let parsed = &*masked(source, tokens);
+    let mut html = Html {
+        src: source,
+        allow_link,
+        token_html,
+    };
     let mut out = String::with_capacity(source.len() + 16);
     let mut budget = Budget::new();
-    for block in blocks(source) {
+    for block in blocks(parsed) {
         match block {
             Block::Paragraph(lines) => {
                 out.push_str("<p>");
@@ -757,13 +831,8 @@ pub fn to_html(source: &str, allow_link: impl Fn(&str) -> bool) -> String {
                     if n > 0 {
                         out.push_str("<br>");
                     }
-                    let line = trimmed(source, line);
-                    inline_html(
-                        source,
-                        &inlines(source, line, &mut budget),
-                        &allow_link,
-                        &mut out,
-                    );
+                    let line = trimmed(parsed, line);
+                    html.inline(&inlines(parsed, tokens, line, &mut budget), &mut out);
                 }
                 out.push_str("</p>");
             }
@@ -781,13 +850,8 @@ pub fn to_html(source: &str, allow_link: impl Fn(&str) -> bool) -> String {
                 out.push('>');
                 for item in items {
                     out.push_str("<li>");
-                    let content = trimmed(source, item.content);
-                    inline_html(
-                        source,
-                        &inlines(source, content, &mut budget),
-                        &allow_link,
-                        &mut out,
-                    );
+                    let content = trimmed(parsed, item.content);
+                    html.inline(&inlines(parsed, tokens, content, &mut budget), &mut out);
                     out.push_str("</li>");
                 }
                 out.push_str("</");
@@ -843,54 +907,64 @@ pub fn to_html(source: &str, allow_link: impl Fn(&str) -> bool) -> String {
     out
 }
 
-fn inline_html(src: &str, nodes: &[Inline], allow_link: &impl Fn(&str) -> bool, out: &mut String) {
-    for node in nodes {
-        match node {
-            Inline::Text(range) => escape(&src[range.clone()], out),
-            Inline::Escaped { escaped, .. } => escape(&src[escaped.clone()], out),
-            Inline::Code { body, .. } => {
-                out.push_str("<code>");
-                escape(&src[body.clone()], out);
-                out.push_str("</code>");
-            }
-            Inline::Emphasis { kind, children, .. } => {
-                let tag = match kind {
-                    Emphasis::Strong => "b",
-                    Emphasis::Italic => "i",
-                    Emphasis::Strike => "s",
-                };
-                let _ = write!(out, "<{tag}>");
-                inline_html(src, children, allow_link, out);
-                let _ = write!(out, "</{tag}>");
-            }
-            Inline::Link {
-                label,
-                children,
-                url,
-                whole,
-            } => {
-                let url = &src[url.clone()];
-                if !allow_link(url) {
-                    escape(&src[whole.clone()], out);
-                    continue;
+struct Html<'a> {
+    src: &'a str,
+    allow_link: &'a dyn Fn(&str) -> bool,
+    token_html: &'a mut dyn FnMut(usize, &mut String),
+}
+
+impl Html<'_> {
+    fn inline(&mut self, nodes: &[Inline], out: &mut String) {
+        let src = self.src;
+        for node in nodes {
+            match node {
+                Inline::Text(range) => escape(&src[range.clone()], out),
+                Inline::Escaped { escaped, .. } => escape(&src[escaped.clone()], out),
+                Inline::Code { body, .. } => {
+                    out.push_str("<code>");
+                    escape(&src[body.clone()], out);
+                    out.push_str("</code>");
                 }
-                anchor_open(url, out);
-                if label.is_empty() {
-                    escape(url, out);
-                } else {
-                    inline_html(src, children, allow_link, out);
+                Inline::Emphasis { kind, children, .. } => {
+                    let tag = match kind {
+                        Emphasis::Strong => "b",
+                        Emphasis::Italic => "i",
+                        Emphasis::Strike => "s",
+                    };
+                    let _ = write!(out, "<{tag}>");
+                    self.inline(children, out);
+                    let _ = write!(out, "</{tag}>");
                 }
-                out.push_str("</a>");
-            }
-            Inline::AutoLink { url, .. } => {
-                let url = &src[url.clone()];
-                if allow_link(url) {
+                Inline::Link {
+                    label,
+                    children,
+                    url,
+                    whole,
+                } => {
+                    let url = &src[url.clone()];
+                    if !(self.allow_link)(url) {
+                        escape(&src[whole.clone()], out);
+                        continue;
+                    }
                     anchor_open(url, out);
-                    escape(url, out);
+                    if label.is_empty() {
+                        escape(url, out);
+                    } else {
+                        self.inline(children, out);
+                    }
                     out.push_str("</a>");
-                } else {
-                    escape(url, out);
                 }
+                Inline::AutoLink { url, .. } => {
+                    let url = &src[url.clone()];
+                    if (self.allow_link)(url) {
+                        anchor_open(url, out);
+                        escape(url, out);
+                        out.push_str("</a>");
+                    } else {
+                        escape(url, out);
+                    }
+                }
+                Inline::Token { index, .. } => (self.token_html)(*index, out),
             }
         }
     }
@@ -902,7 +976,7 @@ fn anchor_open(url: &str, out: &mut String) {
     out.push_str("\">");
 }
 
-fn escape(text: &str, out: &mut String) {
+pub(crate) fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -926,11 +1000,78 @@ mod tests {
     }
 
     fn marked(source: &str, mark: Mark) -> Vec<&str> {
-        marks(source)
+        marks(source, &[])
             .into_iter()
             .filter(|(_, m)| *m == mark)
             .map(|(range, _)| &source[range])
             .collect()
+    }
+
+    fn with_tokens(source: &str, tokens: &[Range<usize>]) -> String {
+        to_html_with(
+            source,
+            tokens,
+            &|url| url.starts_with("https://"),
+            &mut |index, out| {
+                let _ = write!(out, "<t{index}>");
+            },
+        )
+    }
+
+    fn with_token(source: &str, token: Range<usize>) -> String {
+        with_tokens(source, std::slice::from_ref(&token))
+    }
+
+    #[test]
+    fn tokens_are_written_by_the_caller() {
+        assert_eq!(
+            with_tokens("hi @Ann and @Bo", &[3..7, 12..15]),
+            "<p>hi <t0> and <t1></p>"
+        );
+    }
+
+    #[test]
+    fn markdown_inside_a_token_is_not_parsed() {
+        assert_eq!(with_token("@Ann_*B*_ x_", 0..9), "<p><t0> x_</p>");
+        assert_eq!(with_token("@`a b x`", 0..5), "<p><t0> x`</p>");
+        assert_eq!(with_token("- @x", 2..4), "<ul><li><t0></li></ul>");
+    }
+
+    #[test]
+    fn markdown_around_a_token_still_formats() {
+        assert_eq!(with_token("_@Ann_ hi", 1..5), "<p><i><t0></i> hi</p>");
+        assert_eq!(
+            with_token("[see @Ann](https://a.b)", 5..9),
+            r#"<p><a href="https://a.b">see <t0></a></p>"#
+        );
+    }
+
+    #[test]
+    fn a_bare_url_ends_where_a_token_starts() {
+        assert_eq!(
+            with_token("https://a.b@Ann", 11..15),
+            r#"<p><a href="https://a.b">https://a.b</a><t0></p>"#
+        );
+    }
+
+    #[test]
+    fn tokens_in_code_stay_text() {
+        assert_eq!(with_token("`@Ann`", 1..5), "<p><code>@Ann</code></p>");
+        assert_eq!(
+            with_token("```\n@Ann\n```", 4..8),
+            "<pre><code>@Ann</code></pre>"
+        );
+    }
+
+    #[test]
+    fn tokens_are_marked_for_styling() {
+        let source = "**@Ann** hi";
+        let found: Vec<_> = marks(source, std::slice::from_ref(&(2..6)))
+            .into_iter()
+            .filter(|(_, m)| *m == Mark::Token)
+            .map(|(range, _)| &source[range])
+            .collect();
+        assert_eq!(found, ["@Ann"]);
     }
 
     #[test]
@@ -1097,13 +1238,13 @@ mod tests {
             html("**æøå** _ü_ `€`"),
             "<p><b>æøå</b> <i>ü</i> <code>€</code></p>"
         );
-        let _ = marks("*é\u{301}* [ø](https://ø.dk) ```");
+        let _ = marks("*é\u{301}* [ø](https://ø.dk) ```", &[]);
     }
 
     fn finishes_quickly(source: &str) {
         let started = std::time::Instant::now();
         let _ = html(source);
-        let _ = marks(source);
+        let _ = marks(source, &[]);
         let elapsed = started.elapsed();
         assert!(
             elapsed < std::time::Duration::from_millis(500),

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
-    ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Meeting, Message,
-    MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, SearchResult,
+    ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Meeting, Mention,
+    Message, MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, SearchResult,
     UNREAD_COUNT_LIMIT,
 };
 use tokio::sync::mpsc;
@@ -433,7 +433,7 @@ impl ChatBackend for TeamsBackend {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let html = crate::html::from_text(text);
-            self.send_html(id, reply_to, &html, text).await
+            self.send_html(id, reply_to, &html, text, &[]).await
         })
     }
 
@@ -443,6 +443,7 @@ impl ChatBackend for TeamsBackend {
         reply_to: Option<&'a MessageId>,
         html: &'a str,
         _text: &'a str,
+        mentions: &'a [Mention],
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let target = match self.address(id)? {
@@ -450,7 +451,38 @@ impl ChatBackend for TeamsBackend {
                 Address::Chat { id, .. } => id,
             };
             let reply_to = reply_to.map(|m| m.0.as_str());
-            Ok(self.client.send_html(&target, reply_to, html).await?)
+            let mentions = {
+                let directory = self.directory();
+                mentions_property(mentions, &directory.mris)
+            };
+            Ok(self
+                .client
+                .send_html(&target, reply_to, html, &mentions)
+                .await?)
+        })
+    }
+
+    fn mention_html(&self, index: usize, mention: &Mention) -> String {
+        mention_span(index, mention)
+    }
+
+    fn members<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, Vec<PersonMatch>> {
+        Box::pin(async move {
+            let Address::Chat { others, .. } = self.address(id)? else {
+                return Ok(Vec::new());
+            };
+            let directory = self.directory();
+            Ok(others
+                .iter()
+                .filter(|id| !id.eq_ignore_ascii_case(&self.me.id))
+                .filter_map(|id| {
+                    Some(PersonMatch {
+                        id: id.clone(),
+                        name: directory.names.get(id)?.clone(),
+                        detail: directory.upns.get(id).cloned(),
+                    })
+                })
+                .collect())
         })
     }
 
@@ -823,6 +855,40 @@ fn person_object_id(key: &str, addresses: &HashMap<ConversationId, Address>) -> 
         }
     };
     is_object_id(&id).then_some(id)
+}
+
+/// How Teams marks a mention in message HTML: the itemid ties the span to its
+/// entry in the message's `mentions` property.
+fn mention_span(index: usize, mention: &Mention) -> String {
+    format!(
+        r#"<span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="{index}">{}</span>"#,
+        html_escape::encode_text(&mention.display)
+    )
+}
+
+/// The `mentions` message property, a JSON list in a string, for mentions
+/// whose span carries their position in `mentions` as itemid. A person whose
+/// id isn't an object id is left out, so their span stays plain text.
+fn mentions_property(mentions: &[Mention], mris: &HashMap<String, String>) -> String {
+    let list: Vec<serde_json::Value> = mentions
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| is_object_id(&m.person))
+        .map(|(index, m)| {
+            let mri = mris
+                .get(&m.person)
+                .cloned()
+                .unwrap_or_else(|| format!("8:orgid:{}", m.person));
+            serde_json::json!({
+                "@type": "http://schema.skype.com/Mention",
+                "itemid": index.to_string(),
+                "mri": mri,
+                "mentionType": "person",
+                "displayName": m.display,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(list).to_string()
 }
 
 /// Entra object ids are GUIDs: 8-4-4-4-12 hex digits.
@@ -2321,6 +2387,61 @@ mod tests {
         let started = std::time::Instant::now();
         let _ = display_html(&html, &[], &[]);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn sent_mentions_round_trip_through_the_reader() {
+        let maja = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mentions = [
+            Mention {
+                person: maja.into(),
+                display: "Maja <Holm>".into(),
+            },
+            Mention {
+                person: "not-an-id".into(),
+                display: "Bo".into(),
+            },
+        ];
+        let html = format!(
+            "<p>{} and {}</p>",
+            mention_span(0, &mentions[0]),
+            mention_span(1, &mentions[1])
+        );
+        assert!(html.contains(r#"itemid="0">Maja &lt;Holm&gt;</span>"#));
+        let property = mentions_property(&mentions, &HashMap::new());
+        let message: models::Message = serde_json::from_value(serde_json::json!({
+            "id": "1", "from": "8:orgid:other", "messagetype": "RichText/Html",
+            "originalarrivaltime": "2026-10-15T10:00:00Z",
+            "content": html,
+            "properties": { "mentions": property }
+        }))
+        .expect("parses");
+        assert_eq!(
+            message.mentions(),
+            vec![("0".to_string(), format!("8:orgid:{maja}"))]
+        );
+        assert!(to_message(&message, maja).expect("kept").mentions_me);
+        let shown = display_html(&html, &message.mentions(), &[]);
+        assert!(shown.contains(&format!(
+            r#"<a href="snak://mention/8:orgid:{maja}">@Maja &lt;Holm&gt;</a>"#
+        )));
+        assert!(!shown.contains("<Holm>"));
+    }
+
+    #[test]
+    fn a_dm_partners_known_mri_is_used() {
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mris = HashMap::from([(id.to_string(), format!("8:orgid:{id}"))]);
+        let mentions = [Mention {
+            person: id.into(),
+            display: "Maja".into(),
+        }];
+        let list: Vec<serde_json::Value> =
+            serde_json::from_str(&mentions_property(&mentions, &mris)).expect("a JSON list");
+        assert_eq!(list[0]["itemid"], "0");
+        assert_eq!(list[0]["mentionType"], "person");
+        assert_eq!(list[0]["displayName"], "Maja");
+        assert_eq!(mentions_property(&[], &mris), "[]");
     }
 
     #[test]

@@ -26,10 +26,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use snak_composer::{Composer, ComposerEvent};
+use snak_composer::{Composer, ComposerEvent, Draft};
 
 use crate::code_blocks;
 use crate::composer_emoji::ComposerEmoji;
+use crate::composer_mentions::ComposerMentions;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use snak_chat::{
     Body, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
@@ -449,8 +450,8 @@ pub struct Snak {
     rows: Rc<Vec<Message>>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<Composer>,
-    composer_emoji: Entity<ComposerEmoji>,
-    thread_composer_emoji: Entity<ComposerEmoji>,
+    composer_mentions: Entity<ComposerMentions>,
+    thread_composer_mentions: Entity<ComposerMentions>,
     reaction_picker: Entity<EmojiPicker>,
     /// The message whose reaction picker is open.
     reaction_target: Option<MessageId>,
@@ -466,11 +467,11 @@ pub struct Snak {
     reset_thread_composer: bool,
     refocus_main: bool,
     /// Unsent thread replies, per conversation and thread root.
-    thread_drafts: HashMap<(ConversationId, MessageId), String>,
+    thread_drafts: HashMap<(ConversationId, MessageId), Draft>,
     sidebar_loading: bool,
     sidebar_dirty: bool,
     /// Unsent composer text per conversation.
-    drafts: HashMap<ConversationId, String>,
+    drafts: HashMap<ConversationId, Draft>,
     /// Presence by person, from push; the service's own word for it.
     presences: HashMap<String, PresenceInfo>,
     /// DM partners' photos, keyed by display name, shown in the sidebar
@@ -546,6 +547,11 @@ impl Snak {
         let composer_emoji = cx.new(|cx| ComposerEmoji::new(composer.clone(), window, cx));
         let thread_composer_emoji =
             cx.new(|cx| ComposerEmoji::new(thread_composer.clone(), window, cx));
+        let composer_mentions =
+            cx.new(|cx| ComposerMentions::new(composer.clone(), composer_emoji.clone().into(), cx));
+        let thread_composer_mentions = cx.new(|cx| {
+            ComposerMentions::new(thread_composer.clone(), thread_composer_emoji.into(), cx)
+        });
         let reaction_picker = cx.new(|cx| EmojiPicker::new(window, cx));
         let demo = std::env::args().any(|arg| arg == "--demo");
         if demo && std::env::var_os(SNAK_DEMO_EMOJI_PICKER).is_some() {
@@ -682,8 +688,8 @@ impl Snak {
             rows: Rc::default(),
             scroller,
             composer,
-            composer_emoji,
-            thread_composer_emoji,
+            composer_mentions,
+            thread_composer_mentions,
             reaction_picker,
             reaction_target: None,
             images: ImageCache::default(),
@@ -702,7 +708,7 @@ impl Snak {
             drafts: std::env::var(SNAK_OPEN)
                 .ok()
                 .zip(std::env::var(SNAK_DEMO_DRAFT).ok().filter(|_| demo))
-                .map(|(id, draft)| (ConversationId(id), draft.replace("\\n", "\n")))
+                .map(|(id, draft)| (ConversationId(id), Draft::new(draft.replace("\\n", "\n"))))
                 .into_iter()
                 .collect(),
             presences: HashMap::new(),
@@ -946,26 +952,28 @@ impl Snak {
         to: &ConversationId,
         in_thread: bool,
         root: Option<MessageId>,
-        text: &str,
+        draft: &Draft,
     ) {
         if in_thread {
             if let Some(root) = root {
                 let key = (to.clone(), root);
                 let existing = self.thread_drafts.remove(&key).unwrap_or_default();
-                self.thread_drafts.insert(key, join_drafts(text, &existing));
+                self.thread_drafts
+                    .insert(key, join_drafts(draft, &existing));
             }
         } else {
             let existing = self.drafts.remove(to).unwrap_or_default();
-            self.drafts.insert(to.clone(), join_drafts(text, &existing));
+            self.drafts
+                .insert(to.clone(), join_drafts(draft, &existing));
         }
     }
 
     fn stash_drafts(&mut self, cx: &mut Context<Self>) {
         if let Some(conversation) = self.selected.clone() {
-            let typed = self.composer.read(cx).markdown(cx);
+            let typed = self.composer.read(cx).draft(cx);
             put_draft(&mut self.drafts, conversation.clone(), typed);
             if let Some(root) = self.thread_root.clone() {
-                let typed = self.thread_composer.read(cx).markdown(cx);
+                let typed = self.thread_composer.read(cx).draft(cx);
                 put_draft(&mut self.thread_drafts, (conversation, root), typed);
             }
         }
@@ -975,7 +983,7 @@ impl Snak {
     fn put_away_thread_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(conversation), Some(root)) = (self.selected.clone(), self.thread_root.clone())
         {
-            let typed = self.thread_composer.read(cx).markdown(cx);
+            let typed = self.thread_composer.read(cx).draft(cx);
             put_draft(&mut self.thread_drafts, (conversation, root), typed);
         }
         self.thread_composer
@@ -2601,7 +2609,7 @@ impl Snak {
         if self.selected.as_ref() != Some(&id) {
             // Each conversation keeps its own unsent text, so switching never
             // carries a half-written message into the wrong place.
-            let typed = self.composer.read(cx).markdown(cx);
+            let typed = self.composer.read(cx).draft(cx);
             let previous_for_thread = self.selected.clone();
             if let Some(previous) = self.selected.take() {
                 put_draft(&mut self.drafts, previous, typed);
@@ -2614,7 +2622,7 @@ impl Snak {
             }
             let draft = self.drafts.remove(&id).unwrap_or_default();
             self.composer
-                .update(cx, |composer, cx| composer.set_markdown(draft, window, cx));
+                .update(cx, |composer, cx| composer.set_draft(draft, window, cx));
             self.selected = Some(id);
             self.thread_root = None;
             self.older = None;
@@ -2979,7 +2987,7 @@ impl Snak {
                 && let Some(draft) = self.thread_drafts.remove(&(conversation, root_id.clone()))
             {
                 self.thread_composer
-                    .update(cx, |composer, cx| composer.set_markdown(draft, window, cx));
+                    .update(cx, |composer, cx| composer.set_draft(draft, window, cx));
             }
         }
         let thread = self
@@ -3539,11 +3547,14 @@ impl Snak {
         } else {
             self.composer.clone()
         };
-        let text = input.read(cx).markdown(cx).trim().to_string();
-        if text.is_empty() {
+        let draft = input.read(cx).draft(cx).trimmed();
+        if draft.text.is_empty() {
             return;
         }
-        let html = snak_composer::to_html(&text, is_safe_link);
+        let (html, shown, mentions) =
+            crate::composer_mentions::message_html(&draft, is_safe_link, |index, mention| {
+                backend.mention_html(index, mention)
+            });
         input.update(cx, |composer, cx| composer.set_markdown("", window, cx));
         let reply_to = if in_thread {
             self.thread_root.clone()
@@ -3559,7 +3570,7 @@ impl Snak {
             author: me.display_name.clone(),
             author_id: Some(me.id.clone()),
             sent_at: Some(chrono::Utc::now()),
-            body: Body::Html(html.clone()),
+            body: Body::Html(shown),
             edited: false,
             reactions: Vec::new(),
             images: Vec::new(),
@@ -3589,10 +3600,10 @@ impl Snak {
         let sent_in_thread = reply_to.clone();
         let session = self.session;
         cx.spawn_in(window, async move |this, cx| {
-            let sent = text.clone();
+            let sent = draft.text.clone();
             let result = io(async move {
                 backend
-                    .send_html(&id, reply_to.as_ref(), &html, &sent)
+                    .send_html(&id, reply_to.as_ref(), &html, &sent, &mentions)
                     .await
             })
             .await;
@@ -3602,7 +3613,7 @@ impl Snak {
                 // was already emptied, so this text goes back into its draft.
                 Err(_) if this.session != session => {
                     if this.drafts_cleared <= session {
-                        this.keep_unsent(&sent_to, in_thread, sent_in_thread.clone(), &text);
+                        this.keep_unsent(&sent_to, in_thread, sent_in_thread.clone(), &draft);
                     }
                     tracing::debug!("a send from an ended session failed");
                 }
@@ -3625,13 +3636,11 @@ impl Snak {
                         } else {
                             this.composer.clone()
                         };
-                        let current = input.read(cx).markdown(cx);
-                        let restored = join_drafts(&text, &current);
-                        input.update(cx, |composer, cx| {
-                            composer.set_markdown(restored, window, cx)
-                        });
+                        let current = input.read(cx).draft(cx);
+                        let restored = join_drafts(&draft, &current);
+                        input.update(cx, |composer, cx| composer.set_draft(restored, window, cx));
                     } else {
-                        this.keep_unsent(&sent_to, in_thread, sent_in_thread.clone(), &text);
+                        this.keep_unsent(&sent_to, in_thread, sent_in_thread.clone(), &draft);
                     }
                     this.show_error(e, cx);
                 }
@@ -4106,20 +4115,20 @@ fn older_after_prepend(used: &str, older: Option<String>, any_new: bool) -> Opti
     older.filter(|next| any_new || next != used)
 }
 
-fn put_draft<K: std::hash::Hash + Eq>(drafts: &mut HashMap<K, String>, key: K, text: String) {
-    if text.trim().is_empty() {
+fn put_draft<K: std::hash::Hash + Eq>(drafts: &mut HashMap<K, Draft>, key: K, draft: Draft) {
+    if draft.is_blank() {
         drafts.remove(&key);
     } else {
-        drafts.insert(key, text);
+        drafts.insert(key, draft);
     }
 }
 
 /// Puts failed text back without dropping what's been typed since.
-fn join_drafts(failed: &str, current: &str) -> String {
-    match (failed.trim().is_empty(), current.trim().is_empty()) {
-        (_, true) => failed.to_string(),
-        (true, false) => current.to_string(),
-        (false, false) => format!("{current}\n\n{failed}"),
+fn join_drafts(failed: &Draft, current: &Draft) -> Draft {
+    match (failed.is_blank(), current.is_blank()) {
+        (_, true) => failed.clone(),
+        (true, false) => current.clone(),
+        (false, false) => current.clone().joined("\n\n", failed.clone()),
     }
 }
 
@@ -6520,7 +6529,7 @@ impl Snak {
                     .px_4()
                     .pb_4()
                     .pt_1()
-                    .child(self.composer_emoji.clone()),
+                    .child(self.composer_mentions.clone()),
             )
             .when_some(self.typing_in(&selected.id), |el, user| {
                 // Unknown people still type; they just go without a name.
@@ -6618,7 +6627,7 @@ impl Snak {
                     .px_4()
                     .pb_4()
                     .pt_1()
-                    .child(self.thread_composer_emoji.clone()),
+                    .child(self.thread_composer_mentions.clone()),
             )
     }
 
@@ -7202,6 +7211,12 @@ impl Render for Snak {
         if !self.conversations.is_empty() && std::mem::take(&mut self.report_on_load) {
             cx.defer_in(window, |this, window, cx| this.report_bug(window, cx));
         }
+        for mentions in [&self.composer_mentions, &self.thread_composer_mentions] {
+            let (backend, selected) = (self.backend.clone(), self.selected.clone());
+            mentions.update(cx, |mentions, cx| {
+                mentions.set_conversation(backend, selected, cx)
+            });
+        }
         // Changes queued by code that had no window at hand.
         if std::mem::take(&mut self.reset_composer) {
             let composer = self.composer.clone();
@@ -7657,9 +7672,30 @@ mod tests {
 
     #[test]
     fn failed_text_joins_what_was_typed_since() {
-        assert_eq!(join_drafts("failed", ""), "failed");
-        assert_eq!(join_drafts("failed", "new"), "new\n\nfailed");
-        assert_eq!(join_drafts("", "new"), "new");
+        let join = |failed: &str, current: &str| {
+            join_drafts(
+                &snak_composer::Draft::new(failed),
+                &snak_composer::Draft::new(current),
+            )
+            .text
+        };
+        assert_eq!(join("failed", ""), "failed");
+        assert_eq!(join("failed", "new"), "new\n\nfailed");
+        assert_eq!(join("", "new"), "new");
+    }
+
+    #[test]
+    fn failed_mentions_stay_mentions_when_joined() {
+        let failed = snak_composer::Draft {
+            text: "@Maja hi".into(),
+            tokens: vec![snak_composer::Token {
+                range: 0..5,
+                key: "maja".into(),
+            }],
+        };
+        let joined = join_drafts(&failed, &snak_composer::Draft::new("new"));
+        assert_eq!(joined.text, "new\n\n@Maja hi");
+        assert_eq!(joined.token_text(&joined.tokens[0]), Some("@Maja"));
     }
 
     fn message(id: &str, author: &str, body: Body, pending: bool) -> Message {

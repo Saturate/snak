@@ -34,7 +34,7 @@ use snak_calls::turn::{RelayConfig, TurnTransport, gather_relay_candidate};
 use snak_calls::video::{self, AccessUnit, SvcConfig, VideoClock, Wrapping};
 use snak_chat::{CallDevices, CallId, ChatError, DeviceKind, Event};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::call_audio::{AnyMicrophone, CallSource, LiveSink, MicSlot};
 use crate::calls::{
@@ -161,9 +161,9 @@ struct Active {
     /// Answered from an inline offer: no participant of ours joined its
     /// conversation, so the leg's `end` goes first.
     end_first: bool,
-    /// Held while one of our answers to the far end's media is posted, so
-    /// they go out in order.
-    answers: Arc<tokio::sync::Mutex<()>>,
+    /// Our answers to the far end's media, queued in the order its offers
+    /// came, so they go out in that order.
+    answers: AnswerQueue,
     /// Counts the far end's offers; only the newest is applied.
     generation: u64,
     /// The newest offer that came before media ran, with its generation,
@@ -172,6 +172,10 @@ struct Active {
     /// The ICE restart a renegotiation started; a newer offer or the end of
     /// the call stops it.
     restart: Option<tokio::task::AbortHandle>,
+    /// Connecting media; the end of the call stops it wherever it is, so a
+    /// call ended meanwhile never starts media and drops any device it was
+    /// opening.
+    connecting: Option<tokio::task::AbortHandle>,
     /// What the far end's media looked like when the session started.
     remote: Option<RemoteSummary>,
     media: Option<MediaSession>,
@@ -215,6 +219,22 @@ struct OnAcceptance {
 }
 
 impl Active {
+    /// A newer offer from the far end: counts it and stops any ICE restart
+    /// an older one started, at once, so it can't move the path anymore.
+    /// Returns the offer's generation.
+    fn supersede(&mut self) -> u64 {
+        self.generation += 1;
+        if let Some(restart) = self.restart.take() {
+            restart.abort();
+        }
+        if let Some(media) = &self.media {
+            let far = media.far_end();
+            far.cancel_restart(Stream::Audio);
+            far.cancel_restart(Stream::Video);
+        }
+        self.generation
+    }
+
     /// Keeps the started media and applies the mute state as it is now:
     /// it may have changed while media was starting, when there was no
     /// session yet to tell.
@@ -1136,10 +1156,11 @@ impl Gathered {
             joining: None,
             acceptance_reply: None,
             end_first: false,
-            answers: Arc::default(),
+            answers: AnswerQueue::default(),
             generation: 0,
             pending_offer: None,
             restart: None,
+            connecting: None,
             remote: None,
             media: None,
             muted: false,
@@ -1753,8 +1774,9 @@ impl CallControl {
     /// turned down when the caller hung up, left when another device
     /// answered a call Snak wasn't answering. When Snak was answering,
     /// "answered elsewhere" may be Teams confirming that very answer, so
-    /// the leg is kept.
-    pub(crate) async fn on_call_stopped(&self, call_id: &str, reason: CallStopReason) {
+    /// the leg is kept. The call ends here at once, before the next push is
+    /// read; telling Teams runs in the background.
+    pub(crate) fn on_call_stopped(self: &Arc<Self>, call_id: &str, reason: CallStopReason) {
         let ended = reason == CallStopReason::Ended;
         let (slot, answering) = {
             let mut offers = lock(&self.offers);
@@ -1779,12 +1801,17 @@ impl CallControl {
             .and_then(|(slot, release)| slot.abandon(release).zip(Some(release)));
         if ours && ended {
             tracing::debug!("call: ended by the caller");
-            self.finish(&CallId(call_id.to_string())).await;
+            let id = CallId(call_id.to_string());
+            if let Some(ended) = self.take_call(&id) {
+                let control = self.clone();
+                tokio::spawn(async move { control.wind_down(&id, ended).await });
+            }
             return;
         }
         let calls = lock(&self.calls).clone();
         if let (Some((held, release)), Some(calls)) = (held, calls) {
-            let_go(&calls, &held, release, call_id).await;
+            let chain = call_id.to_string();
+            tokio::spawn(async move { let_go(&calls, &held, release, &chain).await });
         }
     }
 
@@ -2123,8 +2150,11 @@ impl CallControl {
         });
     }
 
-    /// A push for one of our callback paths.
-    pub(crate) async fn on_signal(
+    /// A push for one of our callback paths. Its effect on the call is
+    /// applied here, before the next push is read, so pushes act in the
+    /// order Teams sent them; what waits on the network or on media runs
+    /// in the background and finds the call ended if a later push ended it.
+    pub(crate) fn on_signal(
         self: &Arc<Self>,
         client: &Arc<TeamsClient>,
         session: Option<PushSession>,
@@ -2149,6 +2179,7 @@ impl CallControl {
             tracing::debug!("call: signal without a call");
             return;
         };
+        let (control, client) = (self.clone(), client.clone());
         match (next, signal) {
             (_, CallSignal::Other(keys)) => {
                 tracing::debug!(?keys, "call: signal not acted on");
@@ -2169,28 +2200,48 @@ impl CallControl {
                             then
                         });
                 if let Some(on_acceptance) = on_acceptance {
-                    self.join_accepted(client, &id, on_acceptance);
+                    self.join_accepted(&client, &id, on_acceptance);
                 }
                 let Some(answer) = acceptance.sdp_answer.clone() else {
                     tracing::warn!("call: connecting failed: acceptance carried no SDP answer");
-                    self.hang_up(client, &id).await.ok();
+                    tokio::spawn(async move { control.hang_up(&client, &id).await.ok() });
                     return;
                 };
-                self.keep_alive(client, &id, acceptance.keep_alive());
-                self.connect_or_hang_up(client, &id, answer, FarSdp::Answer)
-                    .await;
+                self.keep_alive(&client, &id, acceptance.keep_alive());
+                tokio::spawn(async move {
+                    control
+                        .connect_or_hang_up(&client, &id, answer, FarSdp::Answer)
+                        .await;
+                });
             }
             (step @ (Step::Connect | Step::Renegotiate), CallSignal::Negotiation(negotiation)) => {
                 tracing::debug!(?step, "call: the far end sent its media");
-                let give_up = self
-                    .negotiate(Some(client), &id, step, &negotiation.sdp_offer, || {
-                        self.answer_negotiation(client, session.as_ref(), &id, &negotiation)
-                    })
-                    .await;
-                if let Some(e) = give_up {
-                    tracing::warn!(error = %e, "call: lost the far end's media");
-                    self.hang_up(client, &id).await.ok();
-                }
+                let Some(ticket) = self.queue_offer(&id) else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let give_up = control
+                        .negotiate_queued(
+                            Some(&client),
+                            &id,
+                            step,
+                            &negotiation.sdp_offer,
+                            ticket,
+                            || {
+                                control.answer_negotiation(
+                                    &client,
+                                    session.as_ref(),
+                                    &id,
+                                    &negotiation,
+                                )
+                            },
+                        )
+                        .await;
+                    if let Some(e) = give_up {
+                        tracing::warn!(error = %e, "call: lost the far end's media");
+                        control.hang_up(&client, &id).await.ok();
+                    }
+                });
             }
             (_, CallSignal::Rejected(end) | CallSignal::Ended(end)) => {
                 tracing::debug!(
@@ -2198,19 +2249,17 @@ impl CallControl {
                     sub_code = end.sub_code,
                     "call: ended by Teams"
                 );
-                self.finish(&id).await;
+                if let Some(ended) = self.take_call(&id) {
+                    tokio::spawn(async move { control.wind_down(&id, ended).await });
+                }
             }
             (step, _) => tracing::debug!(?step, "call: signal does not fit the call"),
         }
     }
 
-    /// Answers the far end's media with `answer` and acts on it. A first
-    /// offer connects the call. A renegotiation puts the far end's new key
-    /// in as the answer goes out (the old one stays valid until the new one
-    /// proves itself), then restarts ICE in the background when the far end
-    /// moved. Answers go out in order, one call's at a time; only the
-    /// newest offer is applied, and its restart replaces any older one.
-    /// Returns why the call should end, if it should; the caller hangs up.
+    /// [`Self::queue_offer`] then [`Self::negotiate_queued`], for an offer
+    /// whose place among the call's offers is now.
+    #[cfg(test)]
     async fn negotiate<A, F>(
         self: &Arc<Self>,
         client: Option<&Arc<TeamsClient>>,
@@ -2223,16 +2272,51 @@ impl CallControl {
         A: FnOnce() -> F,
         F: Future<Output = Result<(), String>>,
     {
-        let answers = lock(&self.active)
-            .as_ref()
-            .filter(|a| &a.id == id)?
-            .answers
-            .clone();
-        let _turn = answers.lock().await;
-        let generation = self.supersede(id)?;
+        let ticket = self.queue_offer(id)?;
+        self.negotiate_queued(client, id, step, offer, ticket, answer)
+            .await
+    }
+
+    /// Gives the far end's newest offer its generation and its place among
+    /// our answers, in the order offers come. Returns `None` when the call
+    /// is gone.
+    fn queue_offer(&self, id: &CallId) -> Option<OfferTicket> {
+        let mut active = lock(&self.active);
+        let active = active.as_mut().filter(|a| &a.id == id)?;
+        let place = active.answers.queue();
+        let generation = active.supersede();
+        Some(OfferTicket { generation, place })
+    }
+
+    /// Answers the far end's media with `answer` and acts on it. A first
+    /// offer connects the call. A renegotiation puts the far end's new key
+    /// in as the answer goes out (the old one stays valid until the new one
+    /// proves itself), then restarts ICE in the background when the far end
+    /// moved. Answers go out in the order [`Self::queue_offer`] gave out
+    /// tickets, one call's at a time; only the newest offer is applied, and
+    /// its restart replaces any older one. Returns why the call should end,
+    /// if it should; the caller hangs up.
+    async fn negotiate_queued<A, F>(
+        self: &Arc<Self>,
+        client: Option<&Arc<TeamsClient>>,
+        id: &CallId,
+        step: Step,
+        offer: &str,
+        ticket: OfferTicket,
+        answer: A,
+    ) -> Option<String>
+    where
+        A: FnOnce() -> F,
+        F: Future<Output = Result<(), String>>,
+    {
+        let OfferTicket { generation, place } = ticket;
+        let turn = place.turn().await;
+        if !lock(&self.active).as_ref().is_some_and(|a| &a.id == id) {
+            return None;
+        }
         if step == Step::Connect {
             let answered = post_in_time(answer()).await;
-            drop(_turn);
+            turn.pass_on();
             if let Err(e) = answered {
                 return Some(e);
             }
@@ -2247,29 +2331,11 @@ impl CallControl {
         if let Err(e) = post_in_time(answer()).await {
             tracing::warn!(error = %e, "call: renegotiation not answered; following it anyway");
         }
-        drop(_turn);
+        turn.pass_on();
         if let Some(restarts) = restarts {
             self.start_restarts(client.cloned(), id, generation, restarts);
         }
         None
-    }
-
-    /// A newer offer from the far end: counts it and stops any ICE restart
-    /// an older one started, at once, so it can't move the path anymore.
-    /// Returns the offer's generation, or `None` when the call is gone.
-    fn supersede(&self, id: &CallId) -> Option<u64> {
-        let mut active = lock(&self.active);
-        let active = active.as_mut().filter(|a| &a.id == id)?;
-        active.generation += 1;
-        if let Some(restart) = active.restart.take() {
-            restart.abort();
-        }
-        if let Some(media) = &active.media {
-            let far = media.far_end();
-            far.cancel_restart(Stream::Audio);
-            far.cancel_restart(Stream::Video);
-        }
-        Some(active.generation)
     }
 
     /// Applies the newest offer that came while media was starting.
@@ -2593,6 +2659,33 @@ impl CallControl {
         remote_sdp: &str,
         side: FarSdp,
     ) -> Result<(), String> {
+        let (control, client) = (self.clone(), client.cloned());
+        let (call, remote_sdp) = (id.clone(), remote_sdp.to_string());
+        let task = tokio::spawn(async move {
+            control
+                .connect_media(client.as_ref(), &call, &remote_sdp, side)
+                .await
+        });
+        match lock(&self.active).as_mut().filter(|a| &a.id == id) {
+            Some(active) => active.connecting = Some(task.abort_handle()),
+            None => task.abort(),
+        }
+        match task.await {
+            Ok(connected) => connected,
+            Err(e) if e.is_cancelled() => Err("call went away".into()),
+            Err(_) => Err("connecting media failed".into()),
+        }
+    }
+
+    /// The work of [`Self::connect`], stopped wherever it is when the call
+    /// ends.
+    async fn connect_media(
+        self: &Arc<Self>,
+        client: Option<&Arc<TeamsClient>>,
+        id: &CallId,
+        remote_sdp: &str,
+        side: FarSdp,
+    ) -> Result<(), String> {
         let remote = RemoteMedia::from_sdp(remote_sdp, side, None)?;
         let (socket, local_ice, local_key, direction, dtls) = {
             let mut active = lock(&self.active);
@@ -2777,19 +2870,32 @@ impl CallControl {
     /// Stops media, logs how the call went, and tells the app it's over.
     /// Returns where Teams can be told.
     async fn finish(&self, id: &CallId) -> Option<Farewell> {
-        let active = {
-            let mut active = lock(&self.active);
-            if !active.as_ref().is_some_and(|a| &a.id == id) {
-                return None;
-            }
-            active.take()?
-        };
+        let active = self.take_call(id)?;
+        Some(self.wind_down(id, active).await)
+    }
+
+    /// Ends the call `id` here at once: nothing acts on it from now on.
+    fn take_call(&self, id: &CallId) -> Option<Active> {
+        let mut active = lock(&self.active);
+        if !active.as_ref().is_some_and(|a| &a.id == id) {
+            return None;
+        }
+        active.take()
+    }
+
+    /// The rest of [`Self::finish`] for a call [`Self::take_call`] took.
+    async fn wind_down(&self, id: &CallId, active: Active) -> Farewell {
         if let Some(keep_alive) = &active.keep_alive {
             keep_alive.abort();
         }
-        for task in [&active.audio_watch, &active.video_watch, &active.joining]
-            .into_iter()
-            .flatten()
+        for task in [
+            &active.audio_watch,
+            &active.video_watch,
+            &active.joining,
+            &active.connecting,
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
         }
@@ -2832,14 +2938,14 @@ impl CallControl {
             .caller
             .as_ref()
             .map_or_else(|| id.0.clone(), |caller| caller.chain_id.clone());
-        Some(Farewell {
+        Farewell {
             chain,
             cancelled: active.direction == Direction::Placed && active.stage == Stage::Ringing,
             end_first: active.end_first,
             end: active.end,
             reject: active.reject,
             leave: active.leave,
-        })
+        }
     }
 
     /// Ends the call here and tells Teams: through the `end` link, or by
@@ -3550,6 +3656,59 @@ async fn report_endpoint_metadata(
         Ok(Err(e)) => tracing::debug!(error = %kind(&e), "call: endpoint metadata not reported"),
         Err(_) => tracing::debug!("call: endpoint metadata report timed out"),
     }
+}
+
+/// Our answers to one call's media offers, each waiting for the one
+/// queued before it.
+#[derive(Default)]
+struct AnswerQueue {
+    last: Option<oneshot::Receiver<()>>,
+}
+
+impl AnswerQueue {
+    /// A place behind every answer queued so far.
+    fn queue(&mut self) -> AnswerPlace {
+        let (done, next) = oneshot::channel();
+        AnswerPlace {
+            after: self.last.replace(next),
+            done,
+        }
+    }
+}
+
+/// One answer's place in an [`AnswerQueue`].
+struct AnswerPlace {
+    after: Option<oneshot::Receiver<()>>,
+    done: oneshot::Sender<()>,
+}
+
+/// Holding it is an answer's turn; dropping it lets the next one go.
+struct AnswerTurn {
+    done: oneshot::Sender<()>,
+}
+
+impl AnswerTurn {
+    /// Lets the next queued answer go; dropping the turn does the same.
+    fn pass_on(self) {
+        self.done.send(()).ok();
+    }
+}
+
+impl AnswerPlace {
+    /// Waits until every answer queued before this one went out or gave up.
+    async fn turn(self) -> AnswerTurn {
+        if let Some(after) = self.after {
+            after.await.ok();
+        }
+        AnswerTurn { done: self.done }
+    }
+}
+
+/// An offer's generation and its place among the call's answers, given
+/// out in the order offers come.
+struct OfferTicket {
+    generation: u64,
+    place: AnswerPlace,
 }
 
 /// How long one answer to the far end's media may take; later answers
@@ -4302,20 +4461,18 @@ a=candidate:1 1 UDP 2130706431 10.0.0.1 5002 typ host\r\n"
         control.set_events(tx);
         let id = CallId("c1".into());
         *lock(&control.active) = Some(active(&id, Stage::Ringing).await);
-        control
-            .on_call_stopped("c1", CallStopReason::AnsweredElsewhere)
-            .await;
+        control.on_call_stopped("c1", CallStopReason::AnsweredElsewhere);
         assert!(lock(&control.active).is_some());
-        control.on_call_stopped("c1", CallStopReason::Ended).await;
+        control.on_call_stopped("c1", CallStopReason::Ended);
         assert!(lock(&control.active).is_none());
         assert!(matches!(rx.recv().await, Some(Event::CallEnded(ref c)) if *c == id));
     }
 
     #[tokio::test]
     async fn a_stopped_call_drops_its_offer() {
-        let control = CallControl::default();
+        let control = Arc::new(CallControl::default());
         control.keep_offer(offer("c1"));
-        control.on_call_stopped("c1", CallStopReason::Ended).await;
+        control.on_call_stopped("c1", CallStopReason::Ended);
         assert!(lock(&control.offers).take("c1", Instant::now()).is_none());
     }
 
@@ -4608,23 +4765,21 @@ m=x-data 3480 RTP/SAVP 127\r\n"
 
     #[tokio::test]
     async fn a_hang_up_while_answering_ends_the_installed_call() {
-        let control = CallControl::default();
+        let control = Arc::new(CallControl::default());
         let id = CallId("c1".into());
         *lock(&control.active) = Some(active(&id, Stage::Ringing).await);
         assert!(control.check_still_ringing(&id).is_ok());
-        control.on_call_stopped("c1", CallStopReason::Ended).await;
+        control.on_call_stopped("c1", CallStopReason::Ended);
         assert!(control.check_still_ringing(&id).is_err());
         assert!(lock(&control.active).is_none());
     }
 
     #[tokio::test]
     async fn answered_elsewhere_while_answering_leaves_our_answer_running() {
-        let control = CallControl::default();
+        let control = Arc::new(CallControl::default());
         let id = CallId("c1".into());
         *lock(&control.active) = Some(active(&id, Stage::Ringing).await);
-        control
-            .on_call_stopped("c1", CallStopReason::AnsweredElsewhere)
-            .await;
+        control.on_call_stopped("c1", CallStopReason::AnsweredElsewhere);
         assert!(control.check_still_ringing(&id).is_ok());
         assert!(lock(&control.active).is_some());
     }
@@ -5771,6 +5926,136 @@ m=x-data 3480 RTP/SAVP 127\r\n"
         assert_eq!(key, Some(summary(&quick_offer).key));
         far.stop().await;
         control.finish(&id).await;
+    }
+
+    fn polled_once<F: Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[test]
+    fn a_later_answer_waits_while_the_earlier_one_holds_its_turn() {
+        let mut queue = AnswerQueue::default();
+        let (first, second) = (queue.queue(), queue.queue());
+        let mut first = std::pin::pin!(first.turn());
+        let std::task::Poll::Ready(held) = polled_once(first.as_mut()) else {
+            panic!("the first place has its turn at once");
+        };
+        let mut second = std::pin::pin!(second.turn());
+        assert!(polled_once(second.as_mut()).is_pending());
+        drop(held);
+        assert!(polled_once(second.as_mut()).is_ready());
+    }
+
+    #[test]
+    fn a_place_dropped_without_its_turn_lets_the_next_answer_go() {
+        let mut queue = AnswerQueue::default();
+        let (first, second, third) = (queue.queue(), queue.queue(), queue.queue());
+        let mut second = std::pin::pin!(second.turn());
+        assert!(polled_once(second.as_mut()).is_pending());
+        drop(first);
+        assert!(polled_once(second.as_mut()).is_ready());
+        let mut third = std::pin::pin!(third.turn());
+        assert!(polled_once(third.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn offers_apply_in_the_order_they_came_whatever_order_their_work_runs() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let at = format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port());
+        let (first, second) = (
+            remote_offer("ru", "rp", 2, &at),
+            remote_offer("ru", "rp", 3, &at),
+        );
+        let first_ticket = control.queue_offer(&id).expect("call runs");
+        let second_ticket = control.queue_offer(&id).expect("call runs");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (started, second_started) = oneshot::channel();
+        let second_runs_first = {
+            let (control, order) = (control.clone(), order.clone());
+            let (id, offer) = (id.clone(), second.clone());
+            tokio::spawn(async move {
+                started.send(()).ok();
+                control
+                    .negotiate_queued(
+                        None,
+                        &id,
+                        Step::Renegotiate,
+                        &offer,
+                        second_ticket,
+                        || async move {
+                            lock(&order).push("second");
+                            Ok(())
+                        },
+                    )
+                    .await
+            })
+        };
+        second_started.await.expect("the second offer's work runs");
+        let first_order = order.clone();
+        let ended = control
+            .negotiate_queued(
+                None,
+                &id,
+                Step::Renegotiate,
+                &first,
+                first_ticket,
+                || async move {
+                    lock(&first_order).push("first");
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(ended.is_none());
+        assert!(second_runs_first.await.expect("task").is_none());
+        assert_eq!(
+            *lock(&order),
+            ["first", "second"],
+            "answers go out in arrival order"
+        );
+        let key = remote_of(&control).map(|r| r.key);
+        assert_eq!(key, Some(summary(&second).key), "the later offer wins");
+        far.stop().await;
+        control.finish(&id).await;
+    }
+
+    #[tokio::test]
+    async fn an_end_from_teams_takes_effect_while_an_answer_hangs() {
+        let id = CallId("c1".into());
+        let (control, far, theirs) = running_call(&id).await;
+        let at = format!("127.0.0.1 {}", theirs.local_addr().expect("theirs").port());
+        let hung = {
+            let (control, id, offer) = (
+                control.clone(),
+                id.clone(),
+                remote_offer("ru", "rp", 2, &at),
+            );
+            let ticket = control.queue_offer(&id).expect("call runs");
+            tokio::spawn(async move {
+                control
+                    .negotiate_queued(
+                        None,
+                        &id,
+                        Step::Renegotiate,
+                        &offer,
+                        ticket,
+                        std::future::pending,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let client = Arc::new(TeamsClient::signed_in_for_tests(
+            "00000000-0000-0000-0000-00000000000a",
+            "Test User",
+        ));
+        control.on_signal(&client, None, ended());
+        assert!(
+            lock(&control.active).is_none(),
+            "the end applies before the next push is read"
+        );
+        assert!(hung.await.expect("task").is_none());
+        far.stop().await;
     }
 
     #[tokio::test]

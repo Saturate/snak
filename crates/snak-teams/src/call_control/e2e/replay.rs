@@ -232,7 +232,7 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
             .or_else(|| text_at(&p, "/debugContent/participantId"))
             .map(str::to_string)
     });
-    snak.deliver(call_body_for_tests(&snak.session, ring)).await;
+    snak.deliver(call_body_for_tests(&snak.session, ring));
     wait_kind(&teams, Kind::Progress).await;
     if snak.answer(&call_id).await.is_err() {
         panic!("Snak didn't answer the ring");
@@ -240,7 +240,7 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
     let attach = wait_kind(&teams, Kind::Attach).await;
     let accept = wait_kind(&teams, Kind::Accept).await;
     for push in capture.answered_elsewhere() {
-        snak.deliver(call_body_for_tests(&snak.session, push)).await;
+        snak.deliver(call_body_for_tests(&snak.session, push));
     }
 
     let mut far = FarEnd::keyed(false, keys_like(capture)).await;
@@ -304,7 +304,7 @@ pub(crate) async fn replay(capture: &Capture) -> Outcome {
         answers.push((spliced, answer.to_string()));
     }
     for push in capture.ended() {
-        snak.deliver(call_body_for_tests(&snak.session, push)).await;
+        snak.deliver(call_body_for_tests(&snak.session, push));
     }
     if let Some(far_call) = far_call {
         far_call.media.stop().await;

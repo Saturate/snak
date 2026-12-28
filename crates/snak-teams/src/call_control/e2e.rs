@@ -76,6 +76,54 @@ struct Setup {
     keep_alive: Option<Duration>,
     /// Authz named a partition.
     partition: bool,
+    /// Holds every speaker open until it opens.
+    speaker_gate: Option<Arc<Gate>>,
+}
+
+/// A door a device open waits at, so a test can act while it is stuck.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    reached: bool,
+    open: bool,
+}
+
+impl Gate {
+    /// Blocks until [`Self::open`], noting that something got here.
+    fn pass(&self) {
+        let mut state = lock(&self.state);
+        state.reached = true;
+        while !state.open {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn reached(&self) -> bool {
+        lock(&self.state).reached
+    }
+
+    fn open(&self) {
+        lock(&self.state).open = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Opens its gate when dropped, so a test that fails while something waits
+/// at the gate fails instead of hanging on that blocked thread.
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
 }
 
 impl Default for Setup {
@@ -85,6 +133,7 @@ impl Default for Setup {
             answer_timeout: WAIT * 4,
             keep_alive: None,
             partition: true,
+            speaker_gate: None,
         }
     }
 }
@@ -94,6 +143,7 @@ fn snak(teams: &FakeTeams, setup: Setup) -> Snak {
     let ear = heard.clone();
     let microphones = Arc::new(Mutex::new(Vec::new()));
     let asked = microphones.clone();
+    let speaker_gate = setup.speaker_gate.clone();
     let mut control = CallControl::with_devices(Devices {
         microphone: Arc::new(move |_, name: Option<String>| {
             let hz = if name.as_deref() == Some(DESK_MICROPHONE) {
@@ -104,7 +154,12 @@ fn snak(teams: &FakeTeams, setup: Setup) -> Snak {
             lock(&asked).push(name);
             Ok(Box::new(Hum(ToneSource::new(hz))) as AnyMicrophone)
         }),
-        speaker: Arc::new(move |_, _| Ok(Box::new(Ear(ear.clone())) as Box<dyn LiveSink>)),
+        speaker: Arc::new(move |_, _| {
+            if let Some(gate) = &speaker_gate {
+                gate.pass();
+            }
+            Ok(Box::new(Ear(ear.clone())) as Box<dyn LiveSink>)
+        }),
         camera: Arc::new(|_, clock, preview| synthetic_camera(clock, Some(preview))),
         resolve_camera: Arc::new(|_| Some("Synthetic camera".to_string())),
     });
@@ -144,7 +199,7 @@ fn snak(teams: &FakeTeams, setup: Setup) -> Snak {
 impl Snak {
     /// Hands what the push loop read to [`CallControl`] the way
     /// `TeamsBackend` does, returning the rings raised for the app.
-    async fn deliver(&self, pushed: Vec<PushEvent>) -> Vec<Event> {
+    fn deliver(&self, pushed: Vec<PushEvent>) -> Vec<Event> {
         assert!(!pushed.is_empty(), "the push loop read nothing");
         let mut rings = Vec::new();
         for event in pushed {
@@ -160,12 +215,11 @@ impl Snak {
                     );
                 }
                 PushEvent::CallStopped { call_id, reason } => {
-                    self.control.on_call_stopped(&call_id, reason).await;
+                    self.control.on_call_stopped(&call_id, reason);
                 }
                 PushEvent::CallSignal(signal) => {
-                    let (control, client) = (self.control.clone(), self.client.clone());
-                    let session = Some(self.session.clone());
-                    tokio::spawn(async move { control.on_signal(&client, session, signal).await });
+                    self.control
+                        .on_signal(&self.client, Some(self.session.clone()), signal);
                 }
                 _ => panic!("the push loop read something other than a call event"),
             }
@@ -176,6 +230,19 @@ impl Snak {
     /// Teams POSTs `body` to one of our callback links.
     async fn signal(&self, link: &str, body: Value) {
         self.signal_replied(link, body).await;
+    }
+
+    /// [`Self::signal`], handled before it returns, with nothing awaited.
+    fn signal_now(&self, link: &str, body: Value) {
+        assert!(link.starts_with(SURL), "not one of our callbacks");
+        let (events, _) = relayed_with_replies_for_tests(
+            link,
+            &json!({}),
+            &body,
+            true,
+            &self.client.acceptance_reply,
+        );
+        self.deliver(events);
     }
 
     /// [`Self::signal`], returning the body of Snak's reply to the push.
@@ -195,7 +262,7 @@ impl Snak {
             true,
             &self.client.acceptance_reply,
         );
-        self.deliver(events).await;
+        self.deliver(events);
         replies.into_iter().next().unwrap_or(Value::Null)
     }
 
@@ -206,7 +273,6 @@ impl Snak {
             call_id,
             payload,
         ))
-        .await
     }
 
     async fn stop_ringing(&self, call_id: &str) {
@@ -216,8 +282,7 @@ impl Snak {
             EVT_CALL_ENDED,
             call_id,
             &payload,
-        ))
-        .await;
+        ));
     }
 
     async fn next_event(&mut self) -> Event {
@@ -427,6 +492,15 @@ struct Attached {
     answer: String,
 }
 
+/// An answered call whose caller sent its media and got Snak's answer,
+/// before either side connected.
+struct Answering {
+    attach: fake_teams::Request,
+    far_offer: String,
+    renegotiation: String,
+    answer: String,
+}
+
 /// Rings in the web client's shape, answers, and connects once the
 /// caller's media arrives as a negotiation.
 async fn answer_attached(
@@ -435,6 +509,27 @@ async fn answer_attached(
     far: &mut FarEnd,
     call_id: &str,
 ) -> Attached {
+    let answering = answer_until_media(snak, teams, far, call_id).await;
+    let far_call = far.connect(&answering.answer, true).await;
+    let (id, _) = snak.connected().await;
+    assert_eq!(id.0, call_id);
+    Attached {
+        id,
+        far: far_call,
+        far_offer: answering.far_offer,
+        renegotiation: answering.renegotiation,
+        end: answering.attach.link("/attach/links/end"),
+        answer: answering.answer,
+    }
+}
+
+/// [`answer_attached`] up to Snak answering the caller's media.
+async fn answer_until_media(
+    snak: &mut Snak,
+    teams: &FakeTeams,
+    far: &mut FarEnd,
+    call_id: &str,
+) -> Answering {
     let video = snak.control.video;
     let invite = web_invite(call_id, flightproxy, video);
     assert!(snak.ring(call_id, &invite).await.is_empty());
@@ -479,15 +574,10 @@ async fn answer_attached(
     let answered = teams.wait_for("/cc/v1/negotiations/1/answer").await;
     assert_eq!(answered.header("x-microsoft-skype-chain-id"), Some(call_id));
     let answer = answered.sdp("/mediaAnswer/mediaContent/blob");
-    let far_call = far.connect(&answer, true).await;
-    let (id, _) = snak.connected().await;
-    assert_eq!(id.0, call_id);
-    Attached {
-        id,
-        far: far_call,
+    Answering {
+        attach,
         far_offer,
         renegotiation,
-        end: attach.link("/attach/links/end"),
         answer,
     }
 }
@@ -827,8 +917,7 @@ async fn a_ring_answered_on_another_device_leaves_the_conversation_it_joined() {
         EVT_ANSWERED_ELSEWHERE,
         "in-e1",
         &json!({ "correlationId": "in-e1" }),
-    ))
-    .await;
+    ));
     let left = teams.wait_for(&leave_path("in-e1")).await;
     assert_eq!(
         our_participant_ids(&left.body),
@@ -2062,6 +2151,85 @@ async fn two_quick_renegotiations_whose_second_certificate_is_wrong_end_the_call
     ends_within(&mut snak, &call.id, CONNECT_WAIT).await;
     assert!(!snak.has_call());
     moved_call.media.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_offers_take_their_generations_and_answer_places_as_they_arrive() {
+    let teams = FakeTeams::start();
+    let mut snak = snak(&teams, Setup::default());
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let call = answer_attached(&mut snak, &teams, &mut far, "in-m5").await;
+    let generation = || {
+        lock(&snak.control.active)
+            .as_ref()
+            .map(|active| active.generation)
+    };
+    let before = generation().expect("call runs");
+    let offer = far.offer();
+    for answer_at in [
+        "/cc/v1/negotiations/2/answer",
+        "/cc/v1/negotiations/3/answer",
+    ] {
+        snak.signal_now(&call.renegotiation, negotiation(&offer, answer_at));
+    }
+    assert_eq!(
+        generation(),
+        Some(before + 2),
+        "both offers are counted before anything is awaited"
+    );
+    teams.wait_for("/cc/v1/negotiations/3/answer").await;
+    let answers: Vec<String> = teams
+        .paths()
+        .into_iter()
+        .filter(|p| p.starts_with("/cc/v1/negotiations/"))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            "/cc/v1/negotiations/1/answer",
+            "/cc/v1/negotiations/2/answer",
+            "/cc/v1/negotiations/3/answer"
+        ],
+        "answers go out in the order the offers came"
+    );
+    snak.control
+        .hang_up(&snak.client, &call.id)
+        .await
+        .expect("hung up");
+    snak.ended(&call.id).await;
+    call.far.media.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_while_connecting_never_starts_media_and_drops_the_device_it_was_opening() {
+    let teams = FakeTeams::start();
+    let gate = Arc::new(Gate::default());
+    let _opens_on_failure = OpenOnDrop(gate.clone());
+    let mut snak = snak(
+        &teams,
+        Setup {
+            speaker_gate: Some(gate.clone()),
+            ..Setup::default()
+        },
+    );
+    let mut far = FarEnd::keyed(false, Keys::DtlsOnly).await;
+    let answering = answer_until_media(&mut snak, &teams, &mut far, "in-m6").await;
+    let far_call = far.connect(&answering.answer, true).await;
+    until("connecting to open the speaker", || gate.reached()).await;
+
+    snak.signal(
+        &answering.attach.link("/attach/links/end"),
+        json!({ "callEnd": { "code": 0, "subCode": 0, "phrase": "Bye" } }),
+    )
+    .await;
+    snak.ended(&CallId("in-m6".into())).await;
+    gate.open();
+    tokio::time::sleep(QUIET).await;
+
+    assert!(lock(&snak.microphones).is_empty(), "no microphone opened");
+    assert_eq!(far_call.heard.len(), 0, "media never started");
+    assert!(!snak.has_call());
+    far_call.media.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

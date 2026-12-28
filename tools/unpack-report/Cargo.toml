@@ -1,0 +1,11 @@
+[package]
+name = "unpack-report"
+description = "Unpacks a Snak bug report zip for whoever triages it. Dev tool, not shipped."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true

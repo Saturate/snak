@@ -121,6 +121,11 @@ fn commands(sound_test: bool) -> Vec<(CommandItem, Entry)> {
         ),
         command("Open settings", &["preferences", "config"], OpenSettings),
         command("Open log file", &["debug", "errors", "console"], OpenLog),
+        command(
+            "Report a bug…",
+            &["issue", "problem", "feedback", "github", "crash"],
+            ReportBug,
+        ),
         command("Sign out", &["logout"], SignOut),
         command("Quit Snak", &["exit"], Quit),
     ];

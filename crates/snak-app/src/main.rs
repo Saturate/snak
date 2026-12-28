@@ -4,6 +4,7 @@
 // to the app when it's launched from Explorer.
 
 mod app;
+mod bug_report;
 mod call_devices;
 mod code_blocks;
 mod composer_emoji;
@@ -54,6 +55,7 @@ actions!(
         SignOut,
         OpenLog,
         NewDirectMessage,
+        ReportBug,
     ]
 );
 
@@ -179,6 +181,7 @@ fn main() {
                     MenuItem::action("Command Palette…", CommandPalette),
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::action("Open Log File", OpenLog),
+                    MenuItem::action("Report a Bug…", ReportBug),
                     MenuItem::separator(),
                     MenuItem::action("Quit Snak", Quit),
                 ],

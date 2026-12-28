@@ -76,6 +76,8 @@ const SNAK_OPEN: &str = "SNAK_OPEN";
 const SNAK_DEMO_DRAFT: &str = "SNAK_DEMO_DRAFT";
 /// Starts the demo with the composer's emoji picker open, for screenshots.
 const SNAK_DEMO_EMOJI_PICKER: &str = "SNAK_DEMO_EMOJI_PICKER";
+/// Starts the demo with the bug report dialog open, for screenshots.
+const SNAK_DEMO_REPORT: &str = "SNAK_DEMO_REPORT";
 const OPEN_TIMELINE: &str = "timeline";
 const TIMELINE_CONVERSATIONS: usize = 20;
 const TIMELINE_FETCHES_AT_ONCE: usize = 4;
@@ -446,6 +448,8 @@ pub struct Snak {
     /// A conversation to open once the list has loaded (`SNAK_OPEN`), so
     /// `scripts/screenshot.sh` can start on a channel without clicking.
     open_on_load: Option<ConversationId>,
+    /// Opens the bug report once the list has loaded (`SNAK_DEMO_REPORT`).
+    report_on_load: bool,
     rows: Rc<Vec<Message>>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
@@ -675,6 +679,7 @@ impl Snak {
             unread_counting: false,
             unread_counts_dirty: false,
             open_on_load: std::env::var(SNAK_OPEN).ok().map(ConversationId),
+            report_on_load: demo && std::env::var_os(SNAK_DEMO_REPORT).is_some(),
             rows: Rc::default(),
             scroller,
             composer,
@@ -972,6 +977,33 @@ impl Snak {
             return;
         };
         crate::new_message::NewMessageDialog::open(backend, cx.weak_entity(), window, cx);
+    }
+
+    /// Opens "Report a bug", scrubbing the names of the people this session
+    /// has loaded. Channel and group chat titles are left alone: they are
+    /// topics, not names.
+    fn report_bug(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut people: Vec<String> = self
+            .conversations
+            .iter()
+            .filter(|c| c.kind == ConversationKind::Direct)
+            .map(|c| c.title.clone())
+            .collect();
+        let authors = |rows: &[Message]| -> Vec<String> {
+            rows.iter()
+                .flat_map(|m| std::iter::once(m).chain(&m.replies))
+                .map(|m| m.author.clone())
+                .collect()
+        };
+        people.extend(authors(&self.rows));
+        people.extend(authors(&self.thread_rows));
+        people.extend(authors(&self.profile_rows));
+        people.extend(self.profile.iter().map(|p| p.display_name.clone()));
+        people.extend(self.avatars.keys().cloned());
+        people.extend(self.typing.values().map(|(name, _)| name.clone()));
+        let home = std::env::home_dir();
+        let scrubber = crate::bug_report::Scrubber::new(home.as_deref(), people);
+        crate::bug_report::ReportDialog::open(scrubber, crate::is_demo(), window, cx);
     }
 
     fn resync_soon(&mut self, cx: &mut Context<Self>) {
@@ -6791,6 +6823,9 @@ impl Render for Snak {
                 }
             });
         }
+        if !self.conversations.is_empty() && std::mem::take(&mut self.report_on_load) {
+            cx.defer_in(window, |this, window, cx| this.report_bug(window, cx));
+        }
         // Changes queued by code that had no window at hand.
         if std::mem::take(&mut self.reset_composer) {
             let composer = self.composer.clone();
@@ -6843,6 +6878,7 @@ impl Render for Snak {
             .on_action(
                 cx.listener(|this, _: &NewDirectMessage, window, cx| this.new_message(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ReportBug, window, cx| this.report_bug(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowUnreads, window, cx| this.show_unreads(window, cx)),
             )

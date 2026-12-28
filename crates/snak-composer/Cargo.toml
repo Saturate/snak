@@ -1,0 +1,17 @@
+[package]
+name = "snak-composer"
+description = "A GPUI compose box that formats Markdown as you type."
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+gpui-kit = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

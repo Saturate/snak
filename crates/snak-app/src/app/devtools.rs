@@ -238,7 +238,7 @@ impl Snak {
                     main["conversation"] = self.devtools_conversation(c, reveal);
                 }
                 main["messages"] = json!(self.rows.len());
-                main["composer_empty"] = json!(self.composer.read(cx).value().is_empty());
+                main["composer_empty"] = json!(self.composer.read(cx).markdown(cx).is_empty());
             }
             "threads" => main["threads"] = json!(self.my_threads.len()),
             "timeline" => {

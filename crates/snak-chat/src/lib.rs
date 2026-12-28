@@ -559,6 +559,20 @@ pub trait ChatBackend: Send + Sync {
         text: &'a str,
     ) -> BoxFuture<'a, ()>;
 
+    /// Sends a message formatted as `html`, which the caller has already
+    /// escaped and whose links it has checked. `text` is the same message as
+    /// typed; backends without rich text send that instead.
+    fn send_html<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        reply_to: Option<&'a MessageId>,
+        html: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        let _ = html;
+        self.send(id, reply_to, text)
+    }
+
     /// Tells the service the user has read everything up to now, so other
     /// clients stop showing it as unread.
     fn mark_read<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, ()>;

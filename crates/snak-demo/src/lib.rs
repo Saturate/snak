@@ -203,6 +203,37 @@ impl DemoBackend {
             .unwrap_or(0)
     }
 
+    fn post<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        reply_to: Option<&'a MessageId>,
+        html: String,
+    ) -> BoxFuture<'a, ()> {
+        let mut state = self.state();
+        let message_id = state.new_id();
+        let result = match state.thread(id) {
+            None => Err(ChatError::Other(format!("no conversation {}", id.0))),
+            Some(thread) => {
+                let new = message(message_id, ME_ID, Utc::now(), &html);
+                match reply_to {
+                    Some(root) => match thread.messages.iter_mut().find(|m| &m.id == root) {
+                        Some(post) => post.replies.push(new),
+                        None => {
+                            return Box::pin(async {
+                                Err(ChatError::Other("no such post".into()))
+                            });
+                        }
+                    },
+                    None => thread.messages.push(new),
+                }
+                thread.conversation.last_activity = Some(Utc::now());
+                thread.conversation.preview = Some(preview(ME_ID, &html));
+                Ok(())
+            }
+        };
+        Box::pin(async move { result })
+    }
+
     // A poisoned lock only means a panic elsewhere; the data is still usable.
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -379,30 +410,18 @@ impl ChatBackend for DemoBackend {
         reply_to: Option<&'a MessageId>,
         text: &'a str,
     ) -> BoxFuture<'a, ()> {
-        let mut state = self.state();
-        let message_id = state.new_id();
         let html = format!("<p>{}</p>", escape(text).replace('\n', "<br>"));
-        let result = match state.thread(id) {
-            None => Err(ChatError::Other(format!("no conversation {}", id.0))),
-            Some(thread) => {
-                let new = message(message_id, ME_ID, Utc::now(), &html);
-                match reply_to {
-                    Some(root) => match thread.messages.iter_mut().find(|m| &m.id == root) {
-                        Some(post) => post.replies.push(new),
-                        None => {
-                            return Box::pin(async {
-                                Err(ChatError::Other("no such post".into()))
-                            });
-                        }
-                    },
-                    None => thread.messages.push(new),
-                }
-                thread.conversation.last_activity = Some(Utc::now());
-                thread.conversation.preview = Some(preview(ME_ID, &html));
-                Ok(())
-            }
-        };
-        Box::pin(async move { result })
+        self.post(id, reply_to, html)
+    }
+
+    fn send_html<'a>(
+        &'a self,
+        id: &'a ConversationId,
+        reply_to: Option<&'a MessageId>,
+        html: &'a str,
+        _text: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        self.post(id, reply_to, html.to_string())
     }
 
     fn mark_read<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, ()> {
@@ -1583,6 +1602,17 @@ mod tests {
         );
         assert!(meetings.iter().any(|m| m.safe_join_url().is_some()));
         assert!(meetings.iter().any(|m| m.join_url.is_none()));
+    }
+
+    #[test]
+    fn sent_html_is_kept_as_formatted() {
+        let backend = DemoBackend::default();
+        let id = ConversationId("dm-jonas".into());
+        block_on(backend.send_html(&id, None, "<p><b>hi</b></p>", "**hi**")).expect("send");
+        let messages = block_on(backend.messages(&id)).expect("messages");
+        assert!(
+            matches!(&messages.messages.last().expect("message").body, Body::Html(h) if h == "<p><b>hi</b></p>")
+        );
     }
 
     #[test]

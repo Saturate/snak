@@ -1,7 +1,8 @@
 //! Emoji for a composer: `:shortcode` suggestions above it, `:code:` turned
 //! into its emoji as the closing colon is typed, and a button with the picker.
 //!
-//! This is the only place that reaches into the composer's text input.
+//! Built on the composer's caret and range edits; the keys the list takes are
+//! captured before they reach the composer.
 
 use std::ops::Range;
 
@@ -9,12 +10,13 @@ use gpui_kit::component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
+    input::{Enter, Escape, IndentInline, MoveDown, MoveUp},
     popover::Popover,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use snak_composer::{Composer, ComposerEvent};
 
 use crate::emoji::{self, Emoji, SUGGESTION_LIMIT};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
@@ -32,10 +34,11 @@ struct Suggestions {
 }
 
 pub struct ComposerEmoji {
-    input: Entity<TextareaState>,
+    input: Entity<Composer>,
     picker: Entity<EmojiPicker>,
     picker_open: bool,
     seen: (String, usize),
+    seen_at: Option<(u64, usize)>,
     suggestions: Option<Suggestions>,
     /// Where a shortcode starts that Escape closed, so it stays closed while
     /// that code is typed.
@@ -44,22 +47,23 @@ pub struct ComposerEmoji {
 }
 
 impl ComposerEmoji {
-    pub fn new(input: Entity<TextareaState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(input: Entity<Composer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let picker = cx.new(|cx| EmojiPicker::new(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-                if let InputEvent::Change = event {
+                if let ComposerEvent::Change = event {
                     this.after_edit(window, cx);
                 }
             }),
             cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
                 if let PickerEvent::Picked(emoji) = event {
-                    this.input.update(cx, |state, cx| {
-                        state.insert(emoji.glyph.clone(), window, cx)
+                    this.input.update(cx, |composer, cx| {
+                        composer.insert(emoji.glyph.clone(), window, cx)
                     });
                 }
                 this.picker_open = false;
-                this.input.update(cx, |state, cx| state.focus(window, cx));
+                this.input
+                    .update(cx, |composer, cx| composer.focus(window, cx));
                 cx.notify();
             }),
             cx.observe(&input, |_, _, cx| cx.notify()),
@@ -69,6 +73,7 @@ impl ComposerEmoji {
             picker,
             picker_open: false,
             seen: (String::new(), 0),
+            seen_at: None,
             suggestions: None,
             dismissed: None,
             _subscriptions: subscriptions,
@@ -80,8 +85,8 @@ impl ComposerEmoji {
     }
 
     fn after_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = self.input.read(cx);
-        let (text, cursor) = (state.value().to_string(), state.cursor());
+        let composer = self.input.read(cx);
+        let (text, cursor) = (composer.markdown(cx), composer.cursor(cx));
         if emoji::typed_char(&self.seen.0, &text, cursor) == Some(':')
             && let Some((range, found)) = emoji::closing_code(&text, cursor)
         {
@@ -98,17 +103,21 @@ impl ComposerEmoji {
         cx: &mut Context<Self>,
     ) {
         let glyph = glyph.to_string();
-        self.input.update(cx, |state, cx| {
-            state.set_selected_range(range, cx);
-            state.replace(glyph, window, cx);
+        self.input.update(cx, |composer, cx| {
+            composer.replace_range(range, glyph, window, cx)
         });
     }
 
     /// Brings the suggestions in line with the text and cursor, which also
     /// change without an edit event (clicks, arrows, a cleared draft).
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let state = self.input.read(cx);
-        let now = (state.value().to_string(), state.cursor());
+        let composer = self.input.read(cx);
+        let at = (composer.revision(), composer.cursor(cx));
+        if self.seen_at == Some(at) {
+            return;
+        }
+        self.seen_at = Some(at);
+        let now = (composer.markdown(cx), at.1);
         if now == self.seen {
             return;
         }
@@ -274,7 +283,7 @@ impl Render for ComposerEmoji {
                 h_flex()
                     .items_end()
                     .gap_1()
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input)))
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
                     .child(
                         div().mb(px(BUTTON_LIFT)).child(
                             Popover::new("emoji-picker")
@@ -304,27 +313,24 @@ impl Render for ComposerEmoji {
 #[cfg(test)]
 mod tests {
     use super::ComposerEmoji;
-    use gpui_kit::component::input::TextareaState;
     use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
+    use snak_composer::Composer;
 
     fn composer(cx: &mut TestAppContext) -> (Entity<ComposerEmoji>, &mut VisualTestContext) {
         cx.update(gpui_kit::component::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 8)
-                    .submit_on_enter(true)
-            });
+            let input = cx.new(|cx| Composer::new("Message", window, cx));
             ComposerEmoji::new(input, window, cx)
         });
         view.update_in(cx, |this, window, cx| {
-            this.input.update(cx, |state, cx| state.focus(window, cx))
+            this.input
+                .update(cx, |composer, cx| composer.focus(window, cx))
         });
         (view, cx)
     }
 
     fn text(view: &Entity<ComposerEmoji>, cx: &mut VisualTestContext) -> String {
-        view.read_with(cx, |this, cx| this.input.read(cx).value().to_string())
+        view.read_with(cx, |this, cx| this.input.read(cx).markdown(cx))
     }
 
     fn shown(view: &Entity<ComposerEmoji>, cx: &mut VisualTestContext) -> Vec<String> {

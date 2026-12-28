@@ -79,7 +79,7 @@ async fn main() {
                         Body::Html(_) => 0,
                         Body::Text(_) => 1,
                         Body::Deleted => 2,
-                        Body::Event(_) => 3,
+                        Body::Event(_) | Body::Meeting(_) => 3,
                     }] += 1;
                     k
                 });

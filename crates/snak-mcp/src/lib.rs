@@ -570,6 +570,20 @@ fn body_text(body: &snak_chat::Body) -> String {
         Body::Text(text) => text.clone(),
         Body::Deleted => "[deleted]".into(),
         Body::Event(event) => event.clone(),
+        Body::Meeting(meeting) => {
+            let mut text = format!(
+                "[meeting] {}, {}",
+                meeting.display_title(),
+                meeting.starts_at.to_rfc3339()
+            );
+            if let Some(end) = meeting.ends_at {
+                text.push_str(&format!(" to {}", end.to_rfc3339()));
+            }
+            if let Some(url) = meeting.safe_join_url() {
+                text.push_str(&format!(", join: {url}"));
+            }
+            text
+        }
     }
 }
 
@@ -704,6 +718,19 @@ mod tests {
             "left the team"
         );
         assert_eq!(body_text(&Body::Html("<p>a<br/>b</p>".into())), "a\nb");
+        let meeting = snak_chat::Meeting {
+            id: "m".into(),
+            title: "Planning".into(),
+            starts_at: "2026-10-15T10:00:00Z".parse().expect("time"),
+            ends_at: Some("2026-10-15T10:30:00Z".parse().expect("time")),
+            join_url: Some("javascript:alert(1)".into()),
+            calendar_key: None,
+            series_times: false,
+        };
+        assert_eq!(
+            body_text(&Body::Meeting(Box::new(meeting))),
+            "[meeting] Planning, 2026-10-15T10:00:00+00:00 to 2026-10-15T10:30:00+00:00"
+        );
     }
 
     #[test]

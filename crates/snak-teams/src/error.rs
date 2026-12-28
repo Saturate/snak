@@ -34,6 +34,9 @@ pub enum CoreError {
     UntrustedLink,
     #[error("background task stopped: {0}")]
     TaskFailed(String),
+    /// Both calendar routes refused recently; asking again waits a while.
+    #[error("calendar unavailable for now")]
+    CalendarResting,
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

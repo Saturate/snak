@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use snak_chat::{
     Body, BoxFuture, CallId, ChatBackend, ChatError, Connector, Conversation, ConversationId,
-    ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Message,
+    ConversationKind, CredentialStorage, Event, Group, ImageRef, LoginPrompt, Me, Meeting, Message,
     MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, SearchResult,
     UNREAD_COUNT_LIMIT,
 };
@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::auth::{self, DeviceCode};
 use crate::models::{self, Chat, ReplyChain, Team, UserDetails};
 use crate::store::StoredLogin;
-use crate::{CoreError, PushEvent, TeamsClient, cards, html};
+use crate::{CoreError, PushEvent, TeamsClient, cards, html, meetings};
 
 impl From<CoreError> for ChatError {
     fn from(error: CoreError) -> Self {
@@ -288,6 +288,24 @@ impl TeamsBackend {
 impl ChatBackend for TeamsBackend {
     fn me(&self) -> &Me {
         &self.me
+    }
+
+    fn upcoming_meetings(&self) -> BoxFuture<'_, Vec<Meeting>> {
+        Box::pin(async move {
+            let now = chrono::Utc::now();
+            let request = self
+                .client
+                .calendar_view(now - UPCOMING_LOOKBACK, now + UPCOMING_WINDOW);
+            let body = tokio::time::timeout(CALENDAR_TIMEOUT, request)
+                .await
+                .map_err(|_| ChatError::Other("calendar request timed out".into()))?
+                .inspect_err(|e| {
+                    if let CoreError::Http { status, .. } = e {
+                        tracing::debug!(status, "calendar request refused");
+                    }
+                })?;
+            Ok(meetings::parse_calendar_view(&body, now))
+        })
     }
 
     fn search_people<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
@@ -813,6 +831,12 @@ fn is_object_id(id: &str) -> bool {
 }
 
 const PEOPLE_SEARCH_LIMIT: usize = 15;
+/// How far back the calendar is asked, so a long meeting that started
+/// earlier still shows while it runs; ended ones are dropped after.
+const UPCOMING_LOOKBACK: chrono::Duration = chrono::Duration::hours(12);
+const UPCOMING_WINDOW: chrono::Duration = chrono::Duration::hours(24);
+/// A calendar request that hangs gives up, so the next fetch can run.
+const CALENDAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Teams answers in the web app or, where installed, hands off to the desktop app.
 const TEAMS_WEB: &str = "https://teams.microsoft.com/";
@@ -1154,7 +1178,16 @@ fn to_message(message: &models::Message, me_id: &str) -> Option<Message> {
     } else if message_type.starts_with("ThreadActivity/") {
         Body::Event(thread_activity_text(message_type))
     } else if message_type.starts_with("Event/Call") {
-        Body::Event(event_call_text(message_type))
+        let content = message.content.as_deref().unwrap_or("");
+        match message
+            .id
+            .as_deref()
+            .and_then(|id| meetings::meeting_from_call_event(id, content))
+        {
+            Some(meeting) => Body::Meeting(Box::new(meeting)),
+            None if meetings::is_meeting_end(content) => Body::Event("Meeting ended".into()),
+            None => Body::Event(event_call_text(message_type)),
+        }
     } else if has_cards(message) {
         Body::Event("[Card]".into())
     } else if cards::is_card(message.content.as_deref().unwrap_or("")) {
@@ -2017,7 +2050,7 @@ mod tests {
     fn text(m: &Message) -> &str {
         match &m.body {
             Body::Html(s) | Body::Text(s) | Body::Event(s) => s,
-            Body::Deleted => "",
+            Body::Deleted | Body::Meeting(_) => "",
         }
     }
 
@@ -2039,6 +2072,30 @@ mod tests {
         );
         let texts: Vec<&str> = list.iter().map(text).collect();
         assert_eq!(texts, ["first", "<p>second</p>"]);
+    }
+
+    #[test]
+    fn meeting_call_events_show_as_a_card_then_as_ended() {
+        let details = "<meetingDetails><meetingDetails>\
+            <startTime>10/15/2026 10:00:00</startTime><endTime>10/15/2026 10:30:00</endTime>\
+            </meetingDetails></meetingDetails><callEventType>callStarted</callEventType>";
+        let list = chat_messages(
+            &[
+                message("1", "a", "2026-10-15T10:00:00Z", "Event/Call", details),
+                message(
+                    "2",
+                    "a",
+                    "2026-10-15T10:31:00Z",
+                    "Event/Call",
+                    &format!("<ended/>{details}"),
+                ),
+                message("3", "a", "2026-10-15T11:00:00Z", "Event/Call", "<ended/>"),
+            ],
+            "me",
+        );
+        assert!(matches!(&list[0].body, Body::Meeting(m) if m.id == "1"));
+        assert_eq!(text(&list[1]), "Meeting ended");
+        assert_eq!(text(&list[2]), "Call");
     }
 
     #[test]

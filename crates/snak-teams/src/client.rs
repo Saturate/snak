@@ -43,6 +43,7 @@ pub struct TeamsClient {
     me: Me,
     /// Sign-out epoch this client started under; see `store::epoch`.
     store_epoch: u64,
+    calendar: std::sync::Mutex<CalendarRoutes>,
     /// What the push loop replies to Teams' acceptance of a placed call.
     pub(crate) acceptance_reply: std::sync::Arc<crate::trouter::AcceptanceReply>,
 }
@@ -57,6 +58,7 @@ impl TeamsClient {
             region: String::new(),
             partition: String::new(),
             store_epoch: login.epoch,
+            calendar: Default::default(),
             acceptance_reply: Default::default(),
             me: Me {
                 id: String::new(),
@@ -101,6 +103,7 @@ impl TeamsClient {
                 user_principal_name: None,
             },
             store_epoch: 0,
+            calendar: Default::default(),
             acceptance_reply: Default::default(),
         }
     }
@@ -318,6 +321,56 @@ impl TeamsClient {
             self.region
         );
         self.get_json(scope::CHAT_AGGREGATOR, &url).await
+    }
+
+    /// The user's calendar between `start` and `end`, the way the Teams web
+    /// client loads it. Some tenants only answer the classic route, so a
+    /// refusal of one tries the other, and the one that answered is asked
+    /// first from then on.
+    pub async fn calendar_view(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Value> {
+        const QUERY_TIME: &str = "%Y-%m-%dT%H:%M:%SZ";
+        let (start, end) = (start.format(QUERY_TIME), end.format(QUERY_TIME));
+        let current = format!(
+            "{TEAMS}/api/mt/{}/v2.1/me/calendars/calendarView?startDate={start}&endDate={end}",
+            self.region
+        );
+        let classic = format!(
+            "{TEAMS}/api/mt/{}/beta/me/calendarEvents?StartDate={start}&EndDate={end}",
+            self.region
+        );
+        let prefer_classic = {
+            let routes = self.calendar_routes();
+            if routes.resting(Instant::now()) {
+                return Err(CoreError::CalendarResting);
+            }
+            routes.classic_first
+        };
+        let (first, second) = if prefer_classic {
+            (&classic, &current)
+        } else {
+            (&current, &classic)
+        };
+        match self.get_json(scope::SKYPE, first).await {
+            Err(e) if is_route_refusal(&e) => match self.get_json(scope::SKYPE, second).await {
+                Ok(body) => {
+                    self.calendar_routes().answered(!prefer_classic);
+                    Ok(body)
+                }
+                Err(e) => {
+                    self.calendar_routes().second_failed(&e, Instant::now());
+                    Err(e)
+                }
+            },
+            result => result,
+        }
+    }
+
+    fn calendar_routes(&self) -> std::sync::MutexGuard<'_, CalendarRoutes> {
+        self.calendar.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Raw JSON for diagnosing schema drift in the undocumented endpoints.
@@ -959,10 +1012,80 @@ fn urlencode(id: &str) -> String {
     out
 }
 
+/// How long both calendar routes refusing keeps the calendar from being
+/// asked again: a tenant without one shouldn't cost two requests a fetch.
+const CALENDAR_REST: Duration = Duration::from_secs(30 * 60);
+
+/// Which calendar route to ask first, and whether to ask at all.
+#[derive(Debug, Default)]
+struct CalendarRoutes {
+    /// The classic route answered when the current one refused.
+    classic_first: bool,
+    /// Both routes refused; neither is asked again before this.
+    resting_until: Option<Instant>,
+}
+
+impl CalendarRoutes {
+    fn resting(&self, now: Instant) -> bool {
+        self.resting_until.is_some_and(|until| now < until)
+    }
+
+    fn answered(&mut self, classic: bool) {
+        self.classic_first = classic;
+        self.resting_until = None;
+    }
+
+    /// The second route failed too. Only a refusal like the first one's
+    /// starts the rest; a timeout, server error or expired session may be
+    /// gone by the next fetch.
+    fn second_failed(&mut self, error: &CoreError, now: Instant) {
+        if is_route_refusal(error) {
+            self.resting_until = Some(now + CALENDAR_REST);
+        }
+    }
+}
+
+/// The answer a calendar route gives a tenant it doesn't serve.
+fn is_route_refusal(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Http {
+            status: 400 | 403 | 404,
+            ..
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn the_calendar_rests_for_a_while_after_both_routes_refuse() {
+        let now = Instant::now();
+        let refused = |status| CoreError::Http {
+            status,
+            url: String::new(),
+            body: String::new(),
+        };
+        let mut routes = CalendarRoutes::default();
+        assert!(!routes.resting(now));
+        for transient in [
+            refused(500),
+            refused(429),
+            CoreError::SessionExpired(String::new()),
+        ] {
+            routes.second_failed(&transient, now);
+            assert!(!routes.resting(now), "{transient}");
+        }
+        routes.second_failed(&refused(404), now);
+        assert!(routes.resting(now + Duration::from_secs(60)));
+        assert!(!routes.resting(now + CALENDAR_REST));
+        routes.answered(true);
+        assert!(routes.classic_first);
+        assert!(!routes.resting(now));
+    }
 
     #[test]
     fn thread_location_gives_the_bare_conversation_id() {

@@ -132,39 +132,8 @@ pub(crate) fn edit_between(old: &str, new: &str, cursor: usize) -> Option<Edit> 
     })
 }
 
-/// The edit that turns `old` into `new` for an edit the user typed. The caret
-/// places it, except when that makes it longer than the smallest edit that
-/// fits: then the edit happened away from the caret (indenting a line,
-/// another cursor) and it's placed as [`history_edit_between`] does.
-pub(crate) fn typed_edit_between(
-    old: &str,
-    new: &str,
-    cursor: usize,
-    tokens: &[Token],
-) -> Option<Edit> {
-    let edit = edit_between(old, new, cursor)?;
-    let shorter = old.len().min(new.len());
-    let prefix = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let suffix = old
-        .bytes()
-        .rev()
-        .zip(new.bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let smallest = old.len() - (prefix + suffix).min(shorter);
-    if edit.old_end - edit.start > smallest {
-        history_edit_between(old, new, tokens)
-    } else {
-        Some(edit)
-    }
-}
-
 /// The edit that turns `old` into `new` when the caret says nothing about
-/// where it happened, as after undo or redo. Of the placements that fit, the
+/// where it happened, as after undo, redo or indenting a line. Of the placements that fit, the
 /// first that doesn't cut into one of `tokens` wins.
 pub(crate) fn history_edit_between(old: &str, new: &str, tokens: &[Token]) -> Option<Edit> {
     if old == new {
@@ -375,16 +344,11 @@ mod tests {
 
     #[test]
     fn an_edit_away_from_the_caret_is_placed_where_it_happened() {
-        let tokens = [token(5..15)];
         let old = "  hi @Maja Holm ";
         let new = "hi @Maja Holm ";
         assert_eq!(
-            typed_edit_between(old, new, new.len(), &tokens),
+            history_edit_between(old, new, &[token(5..15)]),
             Some(edit(0, 2, 0))
-        );
-        assert_eq!(
-            typed_edit_between("@Annn", "@Ann", 3, &[token(0..4)]),
-            Some(edit(3, 4, 3))
         );
     }
 

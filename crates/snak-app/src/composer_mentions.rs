@@ -195,22 +195,19 @@ impl ComposerMentions {
         self.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let found = io(async move { backend.search_people(&query).await }).await;
-            this.update(cx, |this, cx| {
-                match found {
-                    Ok(people) => this.directory = people,
-                    Err(_) => {
-                        tracing::debug!("people search for a mention failed");
-                        this.searched.clear();
-                    }
+            this.update(cx, |this, cx| match found {
+                Ok(people) => {
+                    this.directory = people;
+                    this.rematch(cx);
                 }
-                this.rematch(cx);
+                Err(_) => tracing::debug!("people search for a mention failed"),
             })
             .ok();
         }));
     }
 
     fn pick(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = self.suggestions.take() else {
+        let Some(s) = self.suggestions.as_ref() else {
             return;
         };
         let Some(person) = s.matches.iter().find(|p| p.id == id) else {
@@ -218,10 +215,15 @@ impl ComposerMentions {
         };
         let text = format!("@{}", person.name.trim());
         let key = person.id.clone();
+        let typed = s.range.clone();
+        self.suggestions = None;
         self.input.update(cx, |composer, cx| {
             let draft = composer.draft(cx);
-            let range = s.range.start..word_end(&draft, s.range.end);
-            let space_follows = draft.text[range.end..].starts_with(char::is_whitespace);
+            let range = typed.start..word_end(&draft.text, typed.end);
+            let space_follows = draft
+                .text
+                .get(range.end..)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace));
             composer.insert_token(range, &text, key, window, cx);
             if !space_follows {
                 composer.insert(" ", window, cx);
@@ -386,18 +388,24 @@ fn active_query(text: &str, cursor: usize, tokens: &[Token]) -> Option<(Range<us
     (opens_word && plain && !in_token).then(|| (at..cursor, query.to_string()))
 }
 
-/// Where the word the caret is in ends: past `from`, up to the next space or
-/// mention, so picking from `@ma|ja` replaces all of `@maja`.
-fn word_end(draft: &Draft, from: usize) -> usize {
-    let next_token = draft
-        .tokens
-        .iter()
-        .map(|t| t.range.start)
-        .filter(|&start| start >= from)
-        .min()
-        .unwrap_or(draft.text.len());
-    let rest = draft.text.get(from..next_token).unwrap_or("");
-    from + rest.find(char::is_whitespace).unwrap_or(rest.len())
+/// Where the name the caret is in ends, so picking from `@ma|ja` replaces all
+/// of `@maja`. A name runs over letters and digits, and over `.`, `-` and `'`
+/// between them; anything else, like a closing bracket or a comma, ends it.
+fn word_end(text: &str, from: usize) -> usize {
+    let Some(rest) = text.get(from..) else {
+        return from;
+    };
+    let mut end = from;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let joins = matches!(c, '.' | '-' | '\'')
+            && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
+        if !(c.is_alphanumeric() || joins) {
+            break;
+        }
+        end = from + at + c.len_utf8();
+    }
+    end
 }
 
 /// How well `person` fits `query`: 0 for a name that starts with it, 1 for a
@@ -492,7 +500,14 @@ mod tests {
     use snak_chat::{PersonMatch, escape_html};
     use snak_composer::{Composer, Draft, Token};
 
-    use super::{ComposerMentions, active_query, message_html, rank};
+    use std::sync::Arc;
+
+    use snak_chat::{
+        BoxFuture, ChatBackend, ChatError, Conversation, ConversationId, Event, Me, MessageId,
+        MessagesPage,
+    };
+
+    use super::{ComposerMentions, active_query, message_html, rank, word_end};
 
     fn person(id: &str, name: &str, detail: Option<&str>) -> PersonMatch {
         PersonMatch {
@@ -660,6 +675,122 @@ mod tests {
         let draft = typed(&view, cx);
         assert_eq!(draft.text, "@Sara Lind ok");
         assert_eq!(draft.token_text(&draft.tokens[0]), Some("@Sara Lind"));
+    }
+
+    struct FailingDirectory(std::sync::atomic::AtomicUsize);
+
+    impl ChatBackend for FailingDirectory {
+        fn me(&self) -> &Me {
+            unreachable!()
+        }
+        fn conversations(&self) -> BoxFuture<'_, Vec<Conversation>> {
+            unreachable!()
+        }
+        fn messages<'a>(&'a self, _: &'a ConversationId) -> BoxFuture<'a, MessagesPage> {
+            unreachable!()
+        }
+        fn older_messages<'a>(
+            &'a self,
+            _: &'a ConversationId,
+            _: &'a str,
+        ) -> BoxFuture<'a, MessagesPage> {
+            unreachable!()
+        }
+        fn send<'a>(
+            &'a self,
+            _: &'a ConversationId,
+            _: Option<&'a MessageId>,
+            _: &'a str,
+        ) -> BoxFuture<'a, ()> {
+            unreachable!()
+        }
+        fn mark_read<'a>(&'a self, _: &'a ConversationId) -> BoxFuture<'a, ()> {
+            unreachable!()
+        }
+        fn image<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Vec<u8>> {
+            unreachable!()
+        }
+        fn call_url(&self, _: &ConversationId) -> Option<String> {
+            None
+        }
+        fn subscribe(self: Arc<Self>) -> tokio::sync::mpsc::Receiver<Event> {
+            unreachable!()
+        }
+        fn search_people<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Vec<PersonMatch>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(ChatError::Other("offline".into())) })
+        }
+    }
+
+    fn wait_out_searches(cx: &mut VisualTestContext) {
+        for _ in 0..20 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_search_is_not_repeated_until_the_query_changes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (view, cx) = mentions_view(cx);
+        let backend = Arc::new(FailingDirectory(Default::default()));
+        let shared: Arc<dyn ChatBackend> = backend.clone();
+        view.update(cx, |this, _| this.backend = Some(shared));
+        let calls = || backend.0.load(std::sync::atomic::Ordering::SeqCst);
+        cx.simulate_input("@jo");
+        wait_out_searches(cx);
+        assert_eq!(calls(), 1);
+        cx.simulate_input("n");
+        wait_out_searches(cx);
+        assert_eq!(calls(), 2);
+        cx.simulate_keystrokes("backspace");
+        wait_out_searches(cx);
+        assert_eq!(calls(), 3);
+    }
+
+    #[gpui_kit::test]
+    fn picking_before_a_closing_bracket_keeps_it(cx: &mut TestAppContext) {
+        let (view, cx) = mentions_view(cx);
+        cx.simulate_input("(@sa)");
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(typed(&view, cx).text, "(@Sara Lind )");
+    }
+
+    #[gpui_kit::test]
+    fn picking_mid_word_stops_at_punctuation(cx: &mut TestAppContext) {
+        let (view, cx) = mentions_view(cx);
+        cx.simulate_input("@saxx, hi");
+        cx.simulate_keystrokes("left left left left left left");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(typed(&view, cx).text, "@Sara Lind , hi");
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_vanished_row_keeps_the_list(cx: &mut TestAppContext) {
+        let (view, cx) = mentions_view(cx);
+        cx.simulate_input("@");
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, cx| this.pick("gone", window, cx));
+        assert_eq!(shown(&view, cx), ["sara", "jonas"]);
+        assert_eq!(typed(&view, cx).text, "@");
+    }
+
+    #[test]
+    fn a_name_ends_at_punctuation_that_is_not_part_of_it() {
+        assert_eq!(word_end("(@sa)", 4), 4);
+        assert_eq!(word_end("@maja, hi", 3), 5);
+        assert_eq!(word_end("@o'ne.il-x! ok", 2), 10);
+        assert_eq!(word_end("@ma.", 3), 3);
+        assert_eq!(word_end("@ma@x", 3), 3);
+        assert_eq!(word_end("@æø å", 1), 5);
+        assert_eq!(word_end("ab", 9), 9);
     }
 
     #[test]

@@ -17,9 +17,10 @@ use std::ops::Range;
 use gpui_kit::component::{
     ActiveTheme as _, ThemeStyled as _,
     input::{
-        Backspace, Delete, Editor, EditorState, InputEvent, RangeDecoration,
-        RangeDecorationCollection, RangeDecorationStyle, Redo, TextDecoration,
-        TextDecorationCollection, Undo,
+        Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd,
+        DeleteToPreviousWordStart, Editor, EditorState, Indent, IndentInline, InputEvent, Outdent,
+        OutdentInline, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo,
+        TextDecoration, TextDecorationCollection, Undo,
     },
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -52,6 +53,18 @@ const LINE_HEIGHT_REMS: f32 = 1.25;
 const SYNTAX_FADE: f32 = 0.45;
 const VERTICAL_PADDING: f32 = 8.;
 
+/// The kind of edit the editor is about to make, known from the action that
+/// asked for it. Edits with no action (typing, paste, IME) are typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Typing,
+    Deletion,
+    /// Undo or redo, whose caret says nothing about where the text changed.
+    Replay,
+    /// Indenting or outdenting, which edits the line start, away from the caret.
+    Away,
+}
+
 /// What a [`Composer`] reports to its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerEvent {
@@ -71,9 +84,9 @@ pub struct Composer {
     tokens: Vec<Token>,
     /// The text the token ranges were last moved for.
     tokens_text: String,
-    /// Set while an undo or redo runs, whose caret says nothing about where
-    /// the text changed.
-    replaying: bool,
+    /// What the editor is about to do, from the action that asked for it,
+    /// until the change it makes has been seen.
+    pending: Pending,
     max_rows: usize,
     rows: usize,
     revision: u64,
@@ -117,7 +130,7 @@ impl Composer {
             blocks,
             tokens: Vec::new(),
             tokens_text: String::new(),
-            replaying: false,
+            pending: Pending::Typing,
             max_rows: DEFAULT_MAX_ROWS,
             rows: 1,
             revision: 0,
@@ -229,8 +242,8 @@ impl Composer {
     }
 
     /// Moves the tokens for whatever the editor changed since they were last
-    /// moved. A deletion into a token deletes the rest of it, except during
-    /// undo and redo, which only turn a token they cut into text.
+    /// moved. A token the change cuts into turns into text, except that a
+    /// delete action takes the rest of the token with it.
     fn sync_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, cursor) = {
             let state = self.editor.read(cx);
@@ -240,16 +253,19 @@ impl Composer {
             self.tokens_text = text;
             return;
         }
-        let (edit, touch) = if self.replaying {
-            (
+        let (edit, touch) = match self.pending {
+            Pending::Replay | Pending::Away => (
                 tokens::history_edit_between(&self.tokens_text, &text, &self.tokens),
                 tokens::Touch::KeepText,
-            )
-        } else {
-            (
-                tokens::typed_edit_between(&self.tokens_text, &text, cursor, &self.tokens),
+            ),
+            Pending::Deletion => (
+                tokens::edit_between(&self.tokens_text, &text, cursor),
                 tokens::Touch::DeleteRest,
-            )
+            ),
+            Pending::Typing => (
+                tokens::edit_between(&self.tokens_text, &text, cursor),
+                tokens::Touch::KeepText,
+            ),
         };
         let Some(edit) = edit else {
             return;
@@ -289,13 +305,14 @@ impl Composer {
         true
     }
 
-    /// Marks the edit an undo or redo is about to make. The editor reports
-    /// it in an event after this action, and the flag is cleared one effect
-    /// cycle after that, so a no-op undo can't leak into the next keystroke.
-    fn mark_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.replaying = true;
+    /// Notes what the edit an action is about to make is. The editor reports
+    /// the edit in an event after the action, and the note is dropped one
+    /// effect cycle after that, so an action that changes nothing can't
+    /// leak into the next keystroke.
+    fn note_pending(&mut self, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending = pending;
         cx.defer_in(window, |_, window, cx| {
-            cx.defer_in(window, |this, _, _| this.replaying = false);
+            cx.defer_in(window, |this, _, _| this.pending = Pending::Typing);
         });
     }
 
@@ -545,18 +562,57 @@ impl Render for Composer {
             .border_color(theme.input)
             .bg(theme.input_background())
             .when(focused, |frame| frame.focus_ring_style(window, cx))
-            .capture_action(cx.listener(|this, _: &Undo, window, cx| this.mark_replay(window, cx)))
+            .capture_action(cx.listener(|this, _: &Undo, window, cx| {
+                this.note_pending(Pending::Replay, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &Redo, window, cx| {
+                this.note_pending(Pending::Replay, window, cx)
+            }))
             .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
                 if this.delete_whole_token(true, window, cx) {
                     cx.stop_propagation();
+                } else {
+                    this.note_pending(Pending::Deletion, window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &Delete, window, cx| {
                 if this.delete_whole_token(false, window, cx) {
                     cx.stop_propagation();
+                } else {
+                    this.note_pending(Pending::Deletion, window, cx);
                 }
             }))
-            .capture_action(cx.listener(|this, _: &Redo, window, cx| this.mark_replay(window, cx)))
+            .capture_action(
+                cx.listener(|this, _: &DeleteToPreviousWordStart, window, cx| {
+                    this.note_pending(Pending::Deletion, window, cx)
+                }),
+            )
+            .capture_action(cx.listener(|this, _: &DeleteToNextWordEnd, window, cx| {
+                this.note_pending(Pending::Deletion, window, cx)
+            }))
+            .capture_action(
+                cx.listener(|this, _: &DeleteToBeginningOfLine, window, cx| {
+                    this.note_pending(Pending::Deletion, window, cx)
+                }),
+            )
+            .capture_action(cx.listener(|this, _: &DeleteToEndOfLine, window, cx| {
+                this.note_pending(Pending::Deletion, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &Cut, window, cx| {
+                this.note_pending(Pending::Deletion, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &Indent, window, cx| {
+                this.note_pending(Pending::Away, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &Outdent, window, cx| {
+                this.note_pending(Pending::Away, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                this.note_pending(Pending::Away, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                this.note_pending(Pending::Away, window, cx)
+            }))
             .child(
                 Editor::new(&self.editor)
                     .appearance(false)
@@ -572,6 +628,8 @@ impl Render for Composer {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    use std::ops::Range;
 
     use gpui_kit::{
         AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
@@ -890,6 +948,70 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(text(&composer, cx), "hi @Maja Holm");
         assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+    }
+
+    fn select(composer: &Entity<Composer>, range: Range<usize>, cx: &mut VisualTestContext) {
+        VisualTestContext::update(cx, |_, cx| {
+            composer.update(cx, |composer, cx| {
+                composer
+                    .editor
+                    .update(cx, |state, cx| state.set_selected_range(range, cx));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn typing_over_a_selected_mention_replaces_it(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi ");
+        put_mention(&composer, cx);
+        select(&composer, 3..13, cx);
+        cx.simulate_input("@");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @");
+        assert!(mentions(&composer, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn typing_over_part_of_a_mention_keeps_the_rest_as_text(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi ");
+        put_mention(&composer, cx);
+        select(&composer, 4..8, cx);
+        cx.simulate_input("a");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @a Holm");
+        assert!(mentions(&composer, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_selection_inside_a_mention_removes_all_of_it(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi ");
+        put_mention(&composer, cx);
+        cx.simulate_input(" x");
+        select(&composer, 4..8, cx);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi  x");
+    }
+
+    #[gpui_kit::test]
+    fn backspace_and_delete_take_one_of_two_adjacent_mentions(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        put_mention(&composer, cx);
+        put_mention(&composer, cx);
+        cx.simulate_input(" x");
+        assert_eq!(mentions(&composer, cx).len(), 2);
+        cx.simulate_keystrokes("left left backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "@Maja Holm x");
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+        cx.simulate_input("y");
+        cx.simulate_keystrokes("cmd-left delete");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "y x");
+        assert!(mentions(&composer, cx).is_empty());
     }
 
     #[gpui_kit::test]

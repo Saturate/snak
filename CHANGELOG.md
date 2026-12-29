@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.0 - 2026-12-29
+
+Upcoming meetings: the sidebar lists your next meetings from your Teams calendar, with a Join button that opens the meeting in Teams. A meeting that starts in a conversation shows as a card with its title and time instead of a bare "Call" line, and gets a Join button when the same meeting is in your upcoming calendar. Join links only open when they are https links to Teams.
+
+Answering a Teams call now follows the web client more closely: Snak attaches to the call while it rings, sends the same headers and media details, tells the call what the endpoint can do, and lays out video in its acceptance. This makes it more likely Teams accepts the answer.
+
+Choose the microphone, speaker and camera for calls from a Devices menu in the call bar, the command palette or Settings, Calls. Switching mid-call reopens just that device, the choice is remembered by name, and a device that isn't plugged in falls back to the system default. Your self-view is now mirrored, like a mirror; the other side still sees you the right way round.
+
+The sound test call now goes to Teams the way the Teams web client places it: the sound test bot joins once Teams has accepted the call, and the call is acknowledged the way Teams expects. Calls to a person changed too: the person is now invited in the request that starts the call, as the rusty-teams client does, instead of in a second request. No recording of the web client calling a person exists yet, so calling a person is still untested against Teams.
+
+Report a bug from inside Snak: the command palette and the Snak menu open a dialog with the end of your log, with your home folder, ids, tokens, emails and the names Snak knows about taken out. Read and edit it, add a screenshot if you like, then save a zip to attach to a new GitHub issue. Nothing is sent for you.
+
+Calls remove the echo of the other person's voice from your microphone and turn down steady background noise. The microphone only switches on once the call is answered and you are not muted. If a headset, microphone or speaker is unplugged during a call, Snak moves to the current default device instead of going quiet.
+
+In video calls, Start video now sends your camera to the other side and shows a small preview of yourself. The camera only opens when you turn it on and closes when you stop video or hang up. Video in calls is still off unless Snak is built with calls and started with SNAK_CALL_VIDEO=1, and the camera can only join a call that was set up with video.
+
+During a call, Snak now regularly tells Teams the call is still running, as the Teams web client does. When Teams moves the other side of a running call to a new network path or a new encryption key, Snak follows it and the call keeps playing, with your microphone, speaker and camera left as they were. Hanging up now ends the call the way the Teams web client does, and hanging up a call you placed before the other person answers stops it ringing on their side. The caller now sees that Snak is ringing, and pressing unmute while Snak is still answering no longer opens the microphone before the call is connected.
+
+Snak can now answer one-on-one Teams calls itself, in a build with calls turned on: Answer on the ring banner connects the call with your microphone and speakers, and Decline turns it down. Group calls still have to be answered in Teams, and builds without calls hand every call to Teams as before. In a build with calls, calls ring in Snak without any extra setting.
+
+Mention people with @: typing @ in the message box lists the people in the conversation, then matching people from your directory. Pick one with Enter, Tab or a click and they get a real Teams mention, so they are notified. A mention edits as one piece: Backspace removes the whole name. Mentions survive switching conversations and a failed send. Channels can't be mentioned yet.
+
+Call renegotiations are now applied in the order Teams sent them, so two quick changes to a call can no longer leave it on the older one.
+
+Answering a Teams call now speaks as the participant Teams named in the ring and tells the call whether you are muted, as the Teams web client does.
+
+The message box formats Markdown as you type: **bold**, _italic_, ~~strike~~, `code`, code blocks, lists and links show styled while the characters stay editable, and messages are sent to Teams formatted. Enter inside an open code block adds a line instead of sending.
+
+Calls can now agree their encryption keys in a DTLS handshake on the media path, which is how Teams sets up calls. Before, Snak could only use keys sent in the call setup and turned down calls that offered DTLS alone. The other side's certificate must match the fingerprint it announced, or the call ends without sending any audio. Calls that send keys in the call setup work as before.
+
+Video that a call gave up no longer starts again when audio and video share one connection and audio's encryption keys are renewed.
+
+Type `:` and a couple of letters in the composer to get emoji suggestions (arrow keys and Enter or Tab pick, Escape closes), or type a whole `:thumbsup:` to turn it into 👍. The 🙂 button next to the composer opens a searchable emoji picker, and the + in a message's toolbar uses the same picker to react with any emoji.
+
+Cards from Workflows, bots and connectors show their text, facts and links instead of "Card - access it on https://go.skype.com/cards.unsupported".
+
 ## 0.3.0 - 2026-12-21
 
 The timeline shows the newest messages at the top; scroll down for older ones, or press Newest to get back.

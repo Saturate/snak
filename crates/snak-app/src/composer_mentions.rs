@@ -110,8 +110,8 @@ impl ComposerMentions {
         if same_backend && self.conversation == conversation {
             return;
         }
-        self.backend = backend.clone();
-        self.conversation = conversation.clone();
+        self.backend.clone_from(&backend);
+        self.conversation.clone_from(&conversation);
         self.members.clear();
         self.directory.clear();
         self.searched.clear();
@@ -191,7 +191,7 @@ impl ComposerMentions {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.searched = query.clone();
+        self.searched.clone_from(&query);
         self.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let found = io(async move { backend.search_people(&query).await }).await;
@@ -827,7 +827,7 @@ mod tests {
     #[gpui_kit::test]
     fn picking_inside_bold_keeps_it_bold(cx: &mut TestAppContext) {
         let draft = pick_at("**hi @sa**", 2, cx);
-        let (html, _, _) = message_html(&draft, |_| true, |i, _| format!("<m{i}>"));
+        let (html, ..) = message_html(&draft, |_| true, |i, _| format!("<m{i}>"));
         assert_eq!(draft.text, "**hi @Sara Lind**");
         assert_eq!(html, "<p><b>hi <m0></b></p>");
     }

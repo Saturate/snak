@@ -184,7 +184,7 @@ impl Composer {
             .into_iter()
             .map(|(_, token)| token.clone())
             .collect();
-        self.tokens_text = draft.text.clone();
+        self.tokens_text.clone_from(&draft.text);
         self.editor.update(cx, |state, cx| {
             state.set_value(draft.text, window, cx);
             state.set_selected_range(end..end, cx);

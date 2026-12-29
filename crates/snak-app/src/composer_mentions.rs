@@ -374,10 +374,13 @@ fn active_query(text: &str, cursor: usize, tokens: &[Token]) -> Option<(Range<us
     let before = text.get(..cursor)?;
     let at = before.rfind('@')?;
     let query = &before[at + 1..];
-    let opens_word = before[..at]
-        .chars()
-        .next_back()
-        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\''));
+    let opens_word = before[..at].chars().next_back().is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | '[' | '"' | '\'' | '*' | '_' | '~' | '“' | '‘' | '«'
+            )
+    });
     let plain = !query.contains(['\n', '\r', '@'])
         && !query.starts_with(char::is_whitespace)
         && !query.contains("  ")
@@ -389,15 +392,17 @@ fn active_query(text: &str, cursor: usize, tokens: &[Token]) -> Option<(Range<us
 }
 
 /// Characters that close what comes before them, so a picked mention needs
-/// no space in front of them: closing brackets and punctuation, and the
-/// Markdown markers that end bold, italic, strike or code.
-const CLOSERS: &str = ")]},.!?:;*_~`’”";
+/// no space in front of them.
+const CLOSERS: &str = ")]},.!?:;’”…»）。、";
 
-/// Whether `next` ends what's typed before it, given the character after it:
-/// quotes only count when no name continues after them, so `@sa|"x"` still
-/// gets its space.
+/// Quotes and Markdown markers, which close what comes before them only when
+/// no word follows them: `**hi @sa|**` ends bold, `@sa|*x*` starts italics.
+const CLOSERS_AT_WORD_END: &str = "'\"*_~`";
+
+/// Whether `next` ends what's typed before it, given the character after it.
 fn closes(next: char, after: Option<char>) -> bool {
-    CLOSERS.contains(next) || (matches!(next, '\'' | '"') && !after.is_some_and(always_in_name))
+    CLOSERS.contains(next)
+        || (CLOSERS_AT_WORD_END.contains(next) && !after.is_some_and(always_in_name))
 }
 
 /// Letters, digits and combining marks always belong to a name.
@@ -414,9 +419,10 @@ fn always_in_name(c: char) -> bool {
 }
 
 /// Where the name the caret is in ends, so picking from `@ma|ja` replaces all
-/// of `@maja`. Letters, digits and combining marks continue a name; `_`, `.`,
-/// `-`, `'` and `’` continue it only when a letter or digit follows. Anything
-/// else ends it.
+/// of `@maja`. Letters, digits and combining marks continue a name; `_`, `'`
+/// and `’` continue it when a letter or digit follows, and `.` and `-` when a
+/// lowercase letter or digit does, so `@sa|.Then` keeps the next sentence.
+/// Anything else ends it.
 fn word_end(text: &str, from: usize) -> usize {
     let Some(rest) = text.get(from..) else {
         return from;
@@ -424,10 +430,11 @@ fn word_end(text: &str, from: usize) -> usize {
     let mut end = from;
     let mut chars = rest.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
-        let joins = matches!(c, '_' | '.' | '-' | '\'' | '’')
-            && chars
-                .peek()
-                .is_some_and(|&(_, next)| next.is_alphanumeric());
+        let joins = chars.peek().is_some_and(|&(_, next)| match c {
+            '_' | '\'' | '’' => next.is_alphanumeric(),
+            '.' | '-' => next.is_lowercase() || next.is_numeric(),
+            _ => false,
+        });
         if !(always_in_name(c) || joins) {
             break;
         }
@@ -831,6 +838,21 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn picking_before_the_next_sentence_keeps_it(cx: &mut TestAppContext) {
+        assert_eq!(pick_at("@sa.Then", 5, cx).text, "@Sara Lind.Then");
+    }
+
+    #[gpui_kit::test]
+    fn a_marker_that_opens_a_word_still_gets_a_space(cx: &mut TestAppContext) {
+        assert_eq!(pick_at("@sa*x*", 3, cx).text, "@Sara Lind *x*");
+    }
+
+    #[gpui_kit::test]
+    fn an_at_right_after_an_opening_marker_opens_the_list(cx: &mut TestAppContext) {
+        assert_eq!(pick_at("_@sa_", 1, cx).text, "_@Sara Lind_");
+    }
+
+    #[gpui_kit::test]
     fn a_closing_quote_gets_no_space(cx: &mut TestAppContext) {
         assert_eq!(pick_at("\"@sa\"", 1, cx).text, "\"@Sara Lind\"");
     }
@@ -867,6 +889,9 @@ mod tests {
         assert_eq!(word_end("@ma’s x", 3), 7);
         assert_eq!(word_end("@ma's x", 3), 5);
         assert_eq!(word_end("@a_b.c-d x", 1), 8);
+        assert_eq!(word_end("@sa.Then", 3), 3);
+        assert_eq!(word_end("@sa-Bo", 3), 3);
+        assert_eq!(word_end("@sa-1", 3), 5);
     }
 
     #[test]
@@ -886,6 +911,8 @@ mod tests {
         assert_eq!(active_query("@maja  x", 8, &[]), None);
         assert_eq!(active_query("@maja\nx", 7, &[]), None);
         assert_eq!(active_query("@ma", 1, &[]), Some((0..1, String::new())));
+        assert_eq!(active_query("**@sa", 5, &[]), Some((2..5, "sa".into())));
+        assert_eq!(active_query("«@sa", 5, &[]), Some((2..5, "sa".into())));
     }
 
     #[test]

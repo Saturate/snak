@@ -1073,6 +1073,26 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn undoing_typed_leading_spaces_keeps_the_mention(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi ");
+        put_mention(&composer, cx);
+        cx.simulate_input(" x");
+        cx.simulate_keystrokes("cmd-left");
+        cx.simulate_input("   ");
+        cx.run_until_parked();
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @Maja Holm x");
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+        cx.simulate_keystrokes("cmd-shift-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "   hi @Maja Holm x");
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+    }
+
+    #[gpui_kit::test]
     fn outdenting_several_lines_keeps_every_mention(cx: &mut TestAppContext) {
         let (composer, cx) = two_lines_of_mentions("    ", cx);
         cx.dispatch_action(Outdent);

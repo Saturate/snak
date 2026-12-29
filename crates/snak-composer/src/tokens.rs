@@ -171,6 +171,51 @@ pub(crate) fn history_edit_between(old: &str, new: &str, tokens: &[Token]) -> Op
         .or(Some(after_prefix))
 }
 
+/// `tokens` moved for an indent or outdent: when `old` and `new` have the
+/// same lines and each line changed only in its leading spaces and tabs, every
+/// token moves with its own line. `None` for any other change. A token inside
+/// a line's old indent is dropped.
+pub(crate) fn reindented(old: &str, new: &str, tokens: &[Token]) -> Option<Vec<Token>> {
+    let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let mut lines = Vec::new();
+    let (mut old_start, mut new_start) = (0, 0);
+    let mut new_lines = new.split('\n');
+    for old_line in old.split('\n') {
+        let new_line = new_lines.next()?;
+        if old_line[indent(old_line)..] != new_line[indent(new_line)..] {
+            return None;
+        }
+        lines.push((
+            old_start,
+            indent(old_line),
+            new_start,
+            indent(new_line),
+            old_line.len(),
+        ));
+        old_start += old_line.len() + 1;
+        new_start += new_line.len() + 1;
+    }
+    if new_lines.next().is_some() {
+        return None;
+    }
+    Some(
+        tokens
+            .iter()
+            .filter_map(|token| {
+                let &(old_line, old_indent, new_line, new_indent, _) = lines
+                    .iter()
+                    .find(|(start, _, _, _, len)| token.range.start <= start + len)?;
+                let into_text = token.range.start.checked_sub(old_line + old_indent)?;
+                let start = new_line + new_indent + into_text;
+                Some(Token {
+                    range: start..start + token.range.len(),
+                    key: token.key.clone(),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn cuts(edit: &Edit, token: &Range<usize>) -> bool {
     if edit.start == edit.old_end {
         token.start < edit.start && edit.start < token.end
@@ -350,6 +395,27 @@ mod tests {
             history_edit_between(old, new, &[token(5..15)]),
             Some(edit(0, 2, 0))
         );
+    }
+
+    #[test]
+    fn indenting_moves_each_token_with_its_line() {
+        let old = "@Ann hi\n@Bo yo";
+        let new = "\t@Ann hi\n\t@Bo yo";
+        let moved = reindented(old, new, &[token(0..4), token(8..11)]).expect("an indent");
+        assert_eq!(moved, vec![token(1..5), token(10..13)]);
+        let back = reindented(new, old, &moved).expect("an outdent");
+        assert_eq!(back, vec![token(0..4), token(8..11)]);
+        assert_eq!(
+            reindented("  a\n  @B", "a\n  @B", &[token(6..8)]),
+            Some(vec![token(4..6)])
+        );
+    }
+
+    #[test]
+    fn anything_but_an_indent_change_is_not_a_reindent() {
+        assert_eq!(reindented("a\nb", "a b", &[]), None);
+        assert_eq!(reindented("a\nb", " a\nbb", &[]), None);
+        assert_eq!(reindented("a", "a\n", &[]), None);
     }
 
     #[test]

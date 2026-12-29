@@ -223,7 +223,8 @@ impl ComposerMentions {
             let space_follows = draft
                 .text
                 .get(range.end..)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|next| next.is_whitespace() || CLOSERS.contains(next));
             composer.insert_token(range, &text, key, window, cx);
             if !space_follows {
                 composer.insert(" ", window, cx);
@@ -388,19 +389,25 @@ fn active_query(text: &str, cursor: usize, tokens: &[Token]) -> Option<(Range<us
     (opens_word && plain && !in_token).then(|| (at..cursor, query.to_string()))
 }
 
+/// Punctuation that closes what comes before it, so a picked mention needs no
+/// space in front of it.
+const CLOSERS: &str = ")]},.!?:;\"'’”";
+
 /// Where the name the caret is in ends, so picking from `@ma|ja` replaces all
-/// of `@maja`. A name runs over letters and digits, and over `.`, `-` and `'`
-/// between them; anything else, like a closing bracket or a comma, ends it.
+/// of `@maja`. Whitespace, `@` and ASCII punctuation end a name, except `_`,
+/// and `.`, `-` or `'` with more of the name after them.
 fn word_end(text: &str, from: usize) -> usize {
     let Some(rest) = text.get(from..) else {
         return from;
     };
+    let in_name =
+        |c: char| !(c.is_whitespace() || c == '@' || c.is_ascii_punctuation()) || c == '_';
     let mut end = from;
     let mut chars = rest.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
-        let joins = matches!(c, '.' | '-' | '\'')
-            && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
-        if !(c.is_alphanumeric() || joins) {
+        let joins =
+            matches!(c, '.' | '-' | '\'') && chars.peek().is_some_and(|&(_, next)| in_name(next));
+        if !(in_name(c) || joins) {
             break;
         }
         end = from + at + c.len_utf8();
@@ -758,7 +765,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(typed(&view, cx).text, "(@Sara Lind )");
+        assert_eq!(typed(&view, cx).text, "(@Sara Lind)");
     }
 
     #[gpui_kit::test]
@@ -769,7 +776,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(typed(&view, cx).text, "@Sara Lind , hi");
+        assert_eq!(typed(&view, cx).text, "@Sara Lind, hi");
     }
 
     #[gpui_kit::test]
@@ -791,6 +798,9 @@ mod tests {
         assert_eq!(word_end("@ma@x", 3), 3);
         assert_eq!(word_end("@æø å", 1), 5);
         assert_eq!(word_end("ab", 9), 9);
+        assert_eq!(word_end("@re\u{301}ne x", 1), 7);
+        assert_eq!(word_end("@ann_b x", 1), 6);
+        assert_eq!(word_end("@o’neil x", 1), 9);
     }
 
     #[test]

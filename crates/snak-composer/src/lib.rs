@@ -253,6 +253,13 @@ impl Composer {
             self.tokens_text = text;
             return;
         }
+        if self.pending == Pending::Away
+            && let Some(moved) = tokens::reindented(&self.tokens_text, &text, &self.tokens)
+        {
+            self.tokens = moved;
+            self.tokens_text = text;
+            return;
+        }
         let (edit, touch) = match self.pending {
             Pending::Replay | Pending::Away => (
                 tokens::history_edit_between(&self.tokens_text, &text, &self.tokens),
@@ -636,7 +643,7 @@ mod tests {
         Subscription, TestAppContext, VisualTestContext, Window, div,
     };
 
-    use gpui_kit::component::input::Enter;
+    use gpui_kit::component::input::{Enter, IndentInline, Outdent};
 
     use super::{Composer, ComposerEvent, DEFAULT_MAX_ROWS, Draft, Token};
 
@@ -1012,6 +1019,82 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(text(&composer, cx), "y x");
         assert!(mentions(&composer, cx).is_empty());
+    }
+
+    fn two_lines_of_mentions<'a>(
+        indent: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Composer>, &'a mut VisualTestContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input(indent);
+        put_mention(&composer, cx);
+        cx.simulate_input(" hi");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input(indent);
+        put_mention(&composer, cx);
+        cx.simulate_input(" yo");
+        assert_eq!(mentions(&composer, cx).len(), 2);
+        let len = text(&composer, cx).len();
+        select(&composer, 0..len, cx);
+        (composer, cx)
+    }
+
+    #[gpui_kit::test]
+    fn indenting_several_lines_keeps_every_mention(cx: &mut TestAppContext) {
+        let (composer, cx) = two_lines_of_mentions("", cx);
+        cx.dispatch_action(IndentInline);
+        cx.run_until_parked();
+        assert_ne!(text(&composer, cx), "@Maja Holm hi\n@Maja Holm yo");
+        assert_eq!(
+            mentions(&composer, cx),
+            ["maja=@Maja Holm", "maja=@Maja Holm"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn outdenting_several_lines_keeps_every_mention(cx: &mut TestAppContext) {
+        let (composer, cx) = two_lines_of_mentions("    ", cx);
+        cx.dispatch_action(Outdent);
+        cx.run_until_parked();
+        assert_ne!(text(&composer, cx), "    @Maja Holm hi\n    @Maja Holm yo");
+        assert_eq!(
+            mentions(&composer, cx),
+            ["maja=@Maja Holm", "maja=@Maja Holm"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cut_inside_a_mention_removes_all_of_it(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        put_mention(&composer, cx);
+        cx.simulate_input(" x");
+        select(&composer, 1..5, cx);
+        cx.simulate_keystrokes("cmd-x");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), " x");
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_word_inside_a_mention_removes_all_of_it(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi ");
+        put_mention(&composer, cx);
+        cx.simulate_input(" x");
+        cx.simulate_keystrokes("left left left left left left");
+        cx.simulate_keystrokes("alt-backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi  x");
+    }
+
+    #[gpui_kit::test]
+    fn deleting_to_the_line_start_inside_a_mention_removes_all_of_it(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        put_mention(&composer, cx);
+        cx.simulate_input(" x");
+        cx.simulate_keystrokes("left left left left left");
+        cx.simulate_keystrokes("cmd-backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), " x");
     }
 
     #[gpui_kit::test]

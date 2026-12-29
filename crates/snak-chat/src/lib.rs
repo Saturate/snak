@@ -387,6 +387,21 @@ pub struct PersonMatch {
     pub detail: Option<String>,
 }
 
+/// Someone named in a message being sent, so the service notifies them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Mention {
+    /// A [`PersonMatch::id`].
+    pub person: String,
+    /// The name as it reads in the message.
+    pub display: String,
+}
+
+impl std::fmt::Debug for Mention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mention").finish_non_exhaustive()
+    }
+}
+
 /// A new message worth notifying about.
 #[derive(Debug, Clone)]
 pub struct IncomingMessage {
@@ -561,16 +576,34 @@ pub trait ChatBackend: Send + Sync {
 
     /// Sends a message formatted as `html`, which the caller has already
     /// escaped and whose links it has checked. `text` is the same message as
-    /// typed; backends without rich text send that instead.
+    /// typed; backends without rich text send that instead. `mentions` are
+    /// the people `html` names, each written there by
+    /// [`ChatBackend::mention_html`] with its position in this list.
     fn send_html<'a>(
         &'a self,
         id: &'a ConversationId,
         reply_to: Option<&'a MessageId>,
         html: &'a str,
         text: &'a str,
+        mentions: &'a [Mention],
     ) -> BoxFuture<'a, ()> {
-        let _ = html;
+        let _ = (html, mentions);
         self.send(id, reply_to, text)
+    }
+
+    /// The HTML that names `mention` in a message for
+    /// [`ChatBackend::send_html`], where `index` is its position in the
+    /// `mentions` passed along. Backends without mentions write `@` and the
+    /// name as text.
+    fn mention_html(&self, index: usize, mention: &Mention) -> String {
+        let _ = index;
+        escape_html(&format!("@{}", mention.display))
+    }
+
+    /// The people in a conversation other than the user, to offer first when
+    /// mentioning someone. Empty when the backend can't list them.
+    fn members<'a>(&'a self, _id: &'a ConversationId) -> BoxFuture<'a, Vec<PersonMatch>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Tells the service the user has read everything up to now, so other
@@ -820,6 +853,22 @@ pub trait Connector: Send + Sync {
     fn set_credential_storage(&self, storage: CredentialStorage) -> BoxFuture<'_, ()>;
 }
 
+/// `text` with `&`, `<`, `>`, `"` and `'` written as entities.
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum CredentialStorage {
     #[default]
@@ -857,6 +906,66 @@ mod tests {
             count,
             mine,
         }
+    }
+
+    #[test]
+    fn mentions_debug_print_no_names() {
+        let mention = Mention {
+            person: "maja".into(),
+            display: "Maja Holm".into(),
+        };
+        assert!(!format!("{mention:?}").contains("Maja"));
+    }
+
+    #[test]
+    fn plain_mentions_are_escaped_text() {
+        struct Plain;
+        impl ChatBackend for Plain {
+            fn me(&self) -> &Me {
+                unreachable!()
+            }
+            fn conversations(&self) -> BoxFuture<'_, Vec<Conversation>> {
+                unreachable!()
+            }
+            fn messages<'a>(&'a self, _: &'a ConversationId) -> BoxFuture<'a, MessagesPage> {
+                unreachable!()
+            }
+            fn older_messages<'a>(
+                &'a self,
+                _: &'a ConversationId,
+                _: &'a str,
+            ) -> BoxFuture<'a, MessagesPage> {
+                unreachable!()
+            }
+            fn send<'a>(
+                &'a self,
+                _: &'a ConversationId,
+                _: Option<&'a MessageId>,
+                _: &'a str,
+            ) -> BoxFuture<'a, ()> {
+                unreachable!()
+            }
+            fn mark_read<'a>(&'a self, _: &'a ConversationId) -> BoxFuture<'a, ()> {
+                unreachable!()
+            }
+            fn image<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Vec<u8>> {
+                unreachable!()
+            }
+            fn call_url(&self, _: &ConversationId) -> Option<String> {
+                None
+            }
+            fn subscribe(self: Arc<Self>) -> mpsc::Receiver<Event> {
+                unreachable!()
+            }
+        }
+        let mention = Mention {
+            person: "x".into(),
+            display: "<b>Ann & Bo</b>".into(),
+        };
+        assert_eq!(
+            Plain.mention_html(0, &mention),
+            "@&lt;b&gt;Ann &amp; Bo&lt;/b&gt;"
+        );
     }
 
     #[test]

@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use snak_chat::{
     Body, BoxFuture, CallDevices, CallId, ChatBackend, ChatError, Connector, Conversation,
     ConversationId, ConversationKind, DeviceKind, Event, Group, ImageRef, LoginPrompt, Me, Meeting,
-    Message, MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction, VideoFrame,
+    Mention, Message, MessageId, MessagesPage, PersonMatch, Profile, QuickReaction, Reaction,
+    VideoFrame,
 };
 use tokio::sync::mpsc;
 
@@ -420,8 +421,43 @@ impl ChatBackend for DemoBackend {
         reply_to: Option<&'a MessageId>,
         html: &'a str,
         _text: &'a str,
+        _mentions: &'a [Mention],
     ) -> BoxFuture<'a, ()> {
         self.post(id, reply_to, html.to_string())
+    }
+
+    fn mention_html(&self, _index: usize, mention: &Mention) -> String {
+        format!(
+            "<a href=\"snak://mention/{}\">@{}</a>",
+            escape(&mention.person),
+            escape(&mention.display)
+        )
+    }
+
+    fn members<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, Vec<PersonMatch>> {
+        let mut state = self.state();
+        let authors: HashSet<String> = state
+            .thread(id)
+            .map(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .flat_map(|m| std::iter::once(m).chain(m.replies.iter()))
+                    .filter_map(|m| m.author_id.clone())
+                    .chain(id.0.strip_prefix("dm-").map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let found = PEOPLE
+            .iter()
+            .filter(|p| authors.contains(p.id))
+            .map(|p| PersonMatch {
+                id: p.id.into(),
+                name: p.name.into(),
+                detail: Some(p.title.into()),
+            })
+            .collect();
+        Box::pin(async move { Ok(found) })
     }
 
     fn mark_read<'a>(&'a self, id: &'a ConversationId) -> BoxFuture<'a, ()> {
@@ -1605,10 +1641,24 @@ mod tests {
     }
 
     #[test]
+    fn members_are_the_people_who_wrote_in_the_conversation() {
+        let backend = DemoBackend::default();
+        let dm = block_on(backend.members(&ConversationId("dm-jonas".into()))).expect("members");
+        assert_eq!(
+            dm.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["jonas"]
+        );
+        let channel =
+            block_on(backend.members(&ConversationId("eng-backend".into()))).expect("members");
+        assert!(channel.len() > 1);
+        assert!(channel.iter().all(|p| p.id != ME_ID));
+    }
+
+    #[test]
     fn sent_html_is_kept_as_formatted() {
         let backend = DemoBackend::default();
         let id = ConversationId("dm-jonas".into());
-        block_on(backend.send_html(&id, None, "<p><b>hi</b></p>", "**hi**")).expect("send");
+        block_on(backend.send_html(&id, None, "<p><b>hi</b></p>", "**hi**", &[])).expect("send");
         let messages = block_on(backend.messages(&id)).expect("messages");
         assert!(
             matches!(&messages.messages.last().expect("message").body, Body::Html(h) if h == "<p><b>hi</b></p>")

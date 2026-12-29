@@ -593,11 +593,13 @@ impl TeamsClient {
 
     /// Sends message HTML to a chat or channel as is: the caller escapes text
     /// and checks links. Pass `reply_to` to reply in a channel thread.
+    /// `mentions` is the JSON list of the people the HTML's mention spans name.
     pub async fn send_html(
         &self,
         conversation_id: &str,
         reply_to: Option<&str>,
         html: &str,
+        mentions: &str,
     ) -> Result<()> {
         let target = match reply_to {
             Some(root) => format!("{conversation_id};messageid={root}"),
@@ -631,7 +633,7 @@ impl TeamsClient {
                 "title": "",
                 "cards": "[]",
                 "links": "[]",
-                "mentions": "[]",
+                "mentions": mentions,
                 "files": "[]",
                 "formatVariant": "TEAMS",
             },

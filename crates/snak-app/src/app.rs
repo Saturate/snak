@@ -547,10 +547,16 @@ impl Snak {
         let composer_emoji = cx.new(|cx| ComposerEmoji::new(composer.clone(), window, cx));
         let thread_composer_emoji =
             cx.new(|cx| ComposerEmoji::new(thread_composer.clone(), window, cx));
-        let composer_mentions =
-            cx.new(|cx| ComposerMentions::new(composer.clone(), composer_emoji.clone().into(), cx));
+        let composer_mentions = cx.new(|cx| {
+            ComposerMentions::new(composer.clone(), composer_emoji.clone().into(), None, cx)
+        });
         let thread_composer_mentions = cx.new(|cx| {
-            ComposerMentions::new(thread_composer.clone(), thread_composer_emoji.into(), cx)
+            ComposerMentions::new(
+                thread_composer.clone(),
+                thread_composer_emoji.into(),
+                Some(composer_mentions.clone()),
+                cx,
+            )
         });
         let reaction_picker = cx.new(|cx| EmojiPicker::new(window, cx));
         let demo = std::env::args().any(|arg| arg == "--demo");

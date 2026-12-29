@@ -132,6 +132,53 @@ pub(crate) fn edit_between(old: &str, new: &str, cursor: usize) -> Option<Edit> 
     })
 }
 
+/// The edit that turns `old` into `new` when the caret says nothing about
+/// where it happened, as after undo or redo. Of the placements that fit, the
+/// first that doesn't cut into one of `tokens` wins.
+pub(crate) fn history_edit_between(old: &str, new: &str, tokens: &[Token]) -> Option<Edit> {
+    if old == new {
+        return None;
+    }
+    let shorter = old.len().min(new.len());
+    let prefix = floor_boundary(
+        new,
+        old.bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(shorter),
+    );
+    let mut suffix = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(shorter);
+    while !new.is_char_boundary(new.len() - suffix) || !old.is_char_boundary(old.len() - suffix) {
+        suffix -= 1;
+    }
+    let placed = |start: usize, suffix: usize| Edit {
+        start,
+        old_end: old.len() - suffix,
+        new_end: new.len() - suffix,
+    };
+    let after_prefix = placed(prefix, suffix.min(shorter - prefix));
+    let before_suffix = placed(floor_boundary(new, prefix.min(shorter - suffix)), suffix);
+    [after_prefix, before_suffix]
+        .into_iter()
+        .find(|edit| !tokens.iter().any(|t| cuts(edit, &t.range)))
+        .or(Some(after_prefix))
+}
+
+fn cuts(edit: &Edit, token: &Range<usize>) -> bool {
+    if edit.start == edit.old_end {
+        token.start < edit.start && edit.start < token.end
+    } else {
+        edit.start < token.end && edit.old_end > token.start
+    }
+}
+
 fn floor_boundary(text: &str, mut at: usize) -> usize {
     while !text.is_char_boundary(at) {
         at -= 1;
@@ -139,10 +186,20 @@ fn floor_boundary(text: &str, mut at: usize) -> usize {
     at
 }
 
-/// Moves `tokens` past `edit`. A token the edit types into becomes plain text;
-/// a token the edit deletes or replaces part of is dropped, and the ranges of
-/// what's left of it in the new text are returned, last first, for deleting.
-pub(crate) fn apply(tokens: &mut Vec<Token>, edit: Edit) -> Vec<Range<usize>> {
+/// What a change that touches a token does to the rest of its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Touch {
+    /// A deletion the user made: what's left of the token goes too.
+    DeleteRest,
+    /// Undo, redo, a replacement or a program's edit: the text stays as it is.
+    KeepText,
+}
+
+/// Moves `tokens` past `edit`. A token the edit cuts into is dropped. With
+/// [`Touch::DeleteRest`] and an edit that only deletes, the ranges of what's
+/// left of the token in the new text are returned, last first, for deleting.
+pub(crate) fn apply(tokens: &mut Vec<Token>, edit: Edit, touch: Touch) -> Vec<Range<usize>> {
+    let delete_rest = touch == Touch::DeleteRest && edit.new_end == edit.start;
     let shift = |at: usize| at + edit.new_end - edit.old_end;
     let mut leftovers = Vec::new();
     tokens.retain_mut(|token| {
@@ -154,7 +211,7 @@ pub(crate) fn apply(tokens: &mut Vec<Token>, edit: Edit) -> Vec<Range<usize>> {
         if edit.start >= end {
             return true;
         }
-        if edit.start == edit.old_end {
+        if !delete_rest {
             return false;
         }
         if start < edit.start {
@@ -210,32 +267,32 @@ mod tests {
     #[test]
     fn edits_before_a_token_move_it() {
         let mut tokens = vec![token(4..9)];
-        assert!(apply(&mut tokens, edit(0, 0, 2)).is_empty());
+        assert!(apply(&mut tokens, edit(0, 0, 2), Touch::DeleteRest).is_empty());
         assert_eq!(tokens[0].range, 6..11);
-        assert!(apply(&mut tokens, edit(0, 3, 0)).is_empty());
+        assert!(apply(&mut tokens, edit(0, 3, 0), Touch::DeleteRest).is_empty());
         assert_eq!(tokens[0].range, 3..8);
     }
 
     #[test]
     fn typing_right_before_or_after_a_token_keeps_it() {
         let mut tokens = vec![token(4..9)];
-        apply(&mut tokens, edit(4, 4, 5));
+        apply(&mut tokens, edit(4, 4, 5), Touch::DeleteRest);
         assert_eq!(tokens[0].range, 5..10);
-        apply(&mut tokens, edit(10, 10, 11));
+        apply(&mut tokens, edit(10, 10, 11), Touch::DeleteRest);
         assert_eq!(tokens[0].range, 5..10);
     }
 
     #[test]
     fn typing_inside_a_token_makes_it_plain_text() {
         let mut tokens = vec![token(4..9)];
-        assert!(apply(&mut tokens, edit(6, 6, 7)).is_empty());
+        assert!(apply(&mut tokens, edit(6, 6, 7), Touch::DeleteRest).is_empty());
         assert!(tokens.is_empty());
     }
 
     #[test]
     fn backspace_at_a_tokens_end_leaves_the_rest_to_delete() {
         let mut tokens = vec![token(4..9), token(12..15)];
-        let leftovers = apply(&mut tokens, edit(8, 9, 8));
+        let leftovers = apply(&mut tokens, edit(8, 9, 8), Touch::DeleteRest);
         assert_eq!(leftovers, vec![4..8]);
         assert_eq!(tokens, vec![token(11..14)]);
     }
@@ -243,15 +300,46 @@ mod tests {
     #[test]
     fn delete_at_a_tokens_start_leaves_the_rest_to_delete() {
         let mut tokens = vec![token(4..9)];
-        assert_eq!(apply(&mut tokens, edit(4, 5, 4)), vec![4..8]);
+        assert_eq!(
+            apply(&mut tokens, edit(4, 5, 4), Touch::DeleteRest),
+            vec![4..8]
+        );
     }
 
     #[test]
-    fn a_selection_across_two_tokens_leaves_both_ends() {
+    fn deleting_a_selection_across_two_tokens_leaves_both_ends() {
         let mut tokens = vec![token(0..5), token(8..13)];
-        let leftovers = apply(&mut tokens, edit(3, 10, 4));
-        assert_eq!(leftovers, vec![4..7, 0..3]);
+        let leftovers = apply(&mut tokens, edit(3, 10, 3), Touch::DeleteRest);
+        assert_eq!(leftovers, vec![3..6, 0..3]);
         assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn a_replacement_over_a_token_keeps_the_text() {
+        let mut tokens = vec![token(3..13), token(20..23)];
+        assert!(apply(&mut tokens, edit(6, 13, 6), Touch::KeepText).is_empty());
+        assert_eq!(tokens, vec![token(13..16)]);
+        let mut tokens = vec![token(3..13)];
+        assert!(apply(&mut tokens, edit(4, 13, 6), Touch::DeleteRest).is_empty());
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn history_edits_avoid_cutting_tokens_when_they_can() {
+        let tokens = [token(0..4)];
+        assert_eq!(
+            history_edit_between("@Ann", "@Annn", &tokens),
+            Some(edit(4, 4, 5))
+        );
+        assert_eq!(
+            history_edit_between("n@Ann", "nn@Ann", &[token(1..5)]),
+            Some(edit(1, 1, 2))
+        );
+        assert_eq!(
+            history_edit_between("hi @Maja Holm", "hi @Ma", &[token(3..13)]),
+            Some(edit(6, 13, 6))
+        );
+        assert_eq!(history_edit_between("a", "a", &tokens), None);
     }
 
     #[test]

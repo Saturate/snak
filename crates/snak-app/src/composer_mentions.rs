@@ -42,6 +42,9 @@ pub struct ComposerMentions {
     backend: Option<Arc<dyn ChatBackend>>,
     conversation: Option<ConversationId>,
     members: Vec<PersonMatch>,
+    /// Another composer for the same conversation whose members this one
+    /// uses, so each switch lists them once.
+    members_from: Option<Entity<ComposerMentions>>,
     members_task: Option<Task<()>>,
     directory: Vec<PersonMatch>,
     searched: String,
@@ -55,9 +58,15 @@ pub struct ComposerMentions {
 }
 
 impl ComposerMentions {
-    /// `inner` is the view that shows `input`.
-    pub fn new(input: Entity<Composer>, inner: AnyView, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![
+    /// `inner` is the view that shows `input`. With `members_from`, the
+    /// members come from that composer's list instead of a request of its own.
+    pub fn new(
+        input: Entity<Composer>,
+        inner: AnyView,
+        members_from: Option<Entity<ComposerMentions>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut subscriptions = vec![
             cx.subscribe(&input, |this, _, event, cx| {
                 if let ComposerEvent::Change = event {
                     this.refresh(cx);
@@ -65,12 +74,16 @@ impl ComposerMentions {
             }),
             cx.observe(&input, |_, _, cx| cx.notify()),
         ];
+        if let Some(source) = &members_from {
+            subscriptions.push(cx.observe(source, |this, _, cx| this.rematch(cx)));
+        }
         Self {
             input,
             inner,
             backend: None,
             conversation: None,
             members: Vec::new(),
+            members_from,
             members_task: None,
             directory: Vec::new(),
             searched: String::new(),
@@ -106,6 +119,7 @@ impl ComposerMentions {
         self.suggestions = None;
         self.seen_at = None;
         self.members_task = match (backend, conversation) {
+            _ if self.members_from.is_some() => None,
             (Some(backend), Some(id)) => Some(cx.spawn(async move |this, cx| {
                 let found = io(async move { backend.members(&id).await }).await;
                 this.update(cx, |this, cx| {
@@ -132,6 +146,10 @@ impl ComposerMentions {
         }
         self.seen_at = Some(at);
         let draft = composer.draft(cx);
+        let members = match &self.members_from {
+            Some(source) => source.read(cx).members.clone(),
+            None => self.members.clone(),
+        };
         let Some((range, query)) = active_query(&draft.text, at.1, &draft.tokens) else {
             self.suggestions = None;
             self.dismissed = None;
@@ -143,7 +161,7 @@ impl ComposerMentions {
         }
         self.dismissed = None;
         self.search_directory(&query, cx);
-        let matches = rank(&self.members, &self.directory, &query, SUGGESTION_LIMIT);
+        let matches = rank(&members, &self.directory, &query, SUGGESTION_LIMIT);
         let selected = self
             .suggestions
             .as_ref()
@@ -193,7 +211,7 @@ impl ComposerMentions {
         let Some(person) = s.matches.get(index) else {
             return;
         };
-        let text = format!("@{}", person.name);
+        let text = format!("@{}", person.name.trim());
         let key = person.id.clone();
         self.input.update(cx, |composer, cx| {
             composer.insert_token(s.range, &text, key, window, cx);
@@ -471,7 +489,7 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
             let input = cx.new(|cx| Composer::new("Message", window, cx));
-            let mut this = ComposerMentions::new(input.clone(), input.into(), cx);
+            let mut this = ComposerMentions::new(input.clone(), input.into(), None, cx);
             this.members = vec![
                 person("sara", "Sara Lind", None),
                 person("jonas", "Jonas Berg", Some("Backend Engineer")),
@@ -545,6 +563,33 @@ mod tests {
         let draft = typed(&view, cx);
         assert_eq!(draft.text, "");
         assert!(draft.tokens.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_picked_name_loses_stray_whitespace(cx: &mut TestAppContext) {
+        let (view, cx) = mentions_view(cx);
+        view.update(cx, |this, _| {
+            this.members = vec![person("ida", " Ida Kjær \t", None)];
+        });
+        cx.simulate_input("@id");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let draft = typed(&view, cx).trimmed();
+        assert_eq!(draft.text, "@Ida Kjær");
+        assert_eq!(draft.tokens.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_thread_composer_uses_the_main_composers_members(cx: &mut TestAppContext) {
+        let (main, cx) = mentions_view(cx);
+        let follower = cx.update(|window, cx| {
+            let input = cx.new(|cx| Composer::new("Reply", window, cx));
+            input.update(cx, |composer, cx| composer.set_markdown("@", window, cx));
+            cx.new(|cx| ComposerMentions::new(input.clone(), input.into(), Some(main.clone()), cx))
+        });
+        follower.update(cx, |this, cx| this.rematch(cx));
+        assert_eq!(shown(&follower, cx), ["sara", "jonas"]);
+        assert!(shown(&main, cx).is_empty());
     }
 
     #[test]

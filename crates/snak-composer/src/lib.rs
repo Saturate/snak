@@ -18,7 +18,7 @@ use gpui_kit::component::{
     ActiveTheme as _, ThemeStyled as _,
     input::{
         Editor, EditorState, InputEvent, RangeDecoration, RangeDecorationCollection,
-        RangeDecorationStyle, TextDecoration, TextDecorationCollection,
+        RangeDecorationStyle, Redo, TextDecoration, TextDecorationCollection, Undo,
     },
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -70,6 +70,9 @@ pub struct Composer {
     tokens: Vec<Token>,
     /// The text the token ranges were last moved for.
     tokens_text: String,
+    /// Set while an undo or redo runs, whose caret says nothing about where
+    /// the text changed.
+    replaying: bool,
     max_rows: usize,
     rows: usize,
     revision: u64,
@@ -113,6 +116,7 @@ impl Composer {
             blocks,
             tokens: Vec::new(),
             tokens_text: String::new(),
+            replaying: false,
             max_rows: DEFAULT_MAX_ROWS,
             rows: 1,
             revision: 0,
@@ -201,13 +205,14 @@ impl Composer {
             state.set_selected_range(range.clone(), cx);
             state.replace(text, window, cx);
         });
-        let leftovers = tokens::apply(
+        tokens::apply(
             &mut self.tokens,
             tokens::Edit {
                 start: range.start,
                 old_end: range.end,
                 new_end: token.end,
             },
+            tokens::Touch::KeepText,
         );
         self.tokens_text = self.markdown(cx);
         let at = self.tokens.partition_point(|t| t.range.start < token.start);
@@ -218,15 +223,13 @@ impl Composer {
                 key: key.into(),
             },
         );
-        for leftover in leftovers {
-            self.delete_tracked(leftover, window, cx);
-        }
         self.restyle(cx);
         cx.notify();
     }
 
     /// Moves the tokens for whatever the editor changed since they were last
-    /// moved, and deletes what's left of any token that was cut into.
+    /// moved. A deletion into a token deletes the rest of it, except during
+    /// undo and redo, which only turn a token they cut into text.
     fn sync_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, cursor) = {
             let state = self.editor.read(cx);
@@ -236,13 +239,34 @@ impl Composer {
             self.tokens_text = text;
             return;
         }
-        let Some(edit) = tokens::edit_between(&self.tokens_text, &text, cursor) else {
+        let (edit, touch) = if self.replaying {
+            (
+                tokens::history_edit_between(&self.tokens_text, &text, &self.tokens),
+                tokens::Touch::KeepText,
+            )
+        } else {
+            (
+                tokens::edit_between(&self.tokens_text, &text, cursor),
+                tokens::Touch::DeleteRest,
+            )
+        };
+        let Some(edit) = edit else {
             return;
         };
         self.tokens_text = text;
-        for leftover in tokens::apply(&mut self.tokens, edit) {
+        for leftover in tokens::apply(&mut self.tokens, edit, touch) {
             self.delete_tracked(leftover, window, cx);
         }
+    }
+
+    /// Marks the edit an undo or redo is about to make. The editor reports
+    /// it in an event after this action, and the flag is cleared one effect
+    /// cycle after that, so a no-op undo can't leak into the next keystroke.
+    fn mark_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replaying = true;
+        cx.defer_in(window, |_, window, cx| {
+            cx.defer_in(window, |this, _, _| this.replaying = false);
+        });
     }
 
     fn delete_tracked(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -257,6 +281,7 @@ impl Composer {
                 old_end: range.end,
                 new_end: range.start,
             },
+            tokens::Touch::KeepText,
         );
         self.tokens_text = self.markdown(cx);
     }
@@ -490,6 +515,8 @@ impl Render for Composer {
             .border_color(theme.input)
             .bg(theme.input_background())
             .when(focused, |frame| frame.focus_ring_style(window, cx))
+            .capture_action(cx.listener(|this, _: &Undo, window, cx| this.mark_replay(window, cx)))
+            .capture_action(cx.listener(|this, _: &Redo, window, cx| this.mark_replay(window, cx)))
             .child(
                 Editor::new(&self.editor)
                     .appearance(false)
@@ -513,7 +540,7 @@ mod tests {
 
     use gpui_kit::component::input::Enter;
 
-    use super::{Composer, ComposerEvent, DEFAULT_MAX_ROWS};
+    use super::{Composer, ComposerEvent, DEFAULT_MAX_ROWS, Draft, Token};
 
     struct Harness {
         composer: Entity<Composer>,
@@ -736,6 +763,69 @@ mod tests {
         cx.simulate_input("x");
         assert_eq!(text(&composer, cx), "@Maja Hoxlm");
         assert!(mentions(&composer, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn undo_after_insert_token_restores_the_typed_query(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi @Ma");
+        VisualTestContext::update(cx, |window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.insert_token(3..6, "@Maja Holm", "maja", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @Ma");
+        assert!(mentions(&composer, cx).is_empty());
+        cx.simulate_keystrokes("cmd-shift-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @Maja Holm");
+        cx.simulate_input("!");
+        assert_eq!(text(&composer, cx), "hi @Maja Holm!");
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_delete_next_to_a_mention_keeps_it(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        put_mention(&composer, cx);
+        cx.simulate_input("m");
+        cx.simulate_keystrokes("left delete");
+        cx.run_until_parked();
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "@Maja Holmm");
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "m");
+    }
+
+    #[gpui_kit::test]
+    fn a_noop_undo_does_not_change_the_next_backspace(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        VisualTestContext::update(cx, |window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.set_draft(
+                    Draft {
+                        text: "@Maja Holm".into(),
+                        tokens: vec![Token {
+                            range: 0..10,
+                            key: "maja".into(),
+                        }],
+                    },
+                    window,
+                    cx,
+                )
+            });
+        });
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "");
     }
 
     #[gpui_kit::test]

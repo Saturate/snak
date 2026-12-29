@@ -858,11 +858,15 @@ fn person_object_id(key: &str, addresses: &HashMap<ConversationId, Address>) -> 
 }
 
 /// How Teams marks a mention in message HTML: the itemid ties the span to its
-/// entry in the message's `mentions` property.
+/// entry in the message's `mentions` property. A person without an object id
+/// gets no entry there, so they get no span either, only their name as text.
 fn mention_span(index: usize, mention: &Mention) -> String {
+    let name = html_escape::encode_text(&mention.display);
+    if !is_object_id(&mention.person) {
+        return name.into_owned();
+    }
     format!(
-        r#"<span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="{index}">{}</span>"#,
-        html_escape::encode_text(&mention.display)
+        r#"<span itemtype="http://schema.skype.com/Mention" itemscope="" itemid="{index}">{name}</span>"#
     )
 }
 
@@ -2408,6 +2412,7 @@ mod tests {
             mention_span(1, &mentions[1])
         );
         assert!(html.contains(r#"itemid="0">Maja &lt;Holm&gt;</span>"#));
+        assert!(html.ends_with(" and Bo</p>"));
         let property = mentions_property(&mentions, &HashMap::new());
         let message: models::Message = serde_json::from_value(serde_json::json!({
             "id": "1", "from": "8:orgid:other", "messagetype": "RichText/Html",

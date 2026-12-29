@@ -250,9 +250,10 @@ impl Budget {
     }
 }
 
-/// `src` with every token's bytes replaced by `<`, which no construct starts
-/// with inside text and which ends a bare URL, so the parser treats each token
-/// as one opaque word. Byte offsets stay the same.
+/// `src` with every token's bytes replaced by `<`, so nothing inside a token
+/// reads as Markdown and a bare URL ends where a token starts. Byte offsets
+/// stay the same. `<` can still be escaped or open a bracketed link, so the
+/// parser also checks [`InlineParser::in_token`] before taking a byte.
 pub(crate) fn masked<'a>(src: &'a str, tokens: &[Range<usize>]) -> Cow<'a, str> {
     if tokens.is_empty() {
         return Cow::Borrowed(src);
@@ -395,6 +396,12 @@ impl InlineParser<'_, '_> {
         (out, stopped)
     }
 
+    /// Whether byte `i` is part of a token, which no construct may take.
+    fn in_token(&self, i: usize) -> bool {
+        let after = self.tokens.partition_point(|token| token.start <= i);
+        after > 0 && self.tokens[after - 1].end > i
+    }
+
     fn token_at(&self, i: usize, end: usize) -> Option<(usize, &Range<usize>)> {
         let index = self
             .tokens
@@ -462,6 +469,9 @@ impl InlineParser<'_, '_> {
     }
 
     fn escaped(&self, i: usize, end: usize) -> Parsed {
+        if self.in_token(i + 1) {
+            return None;
+        }
         let c = self
             .char_at(i + 1, end)
             .filter(char::is_ascii_punctuation)?;
@@ -591,7 +601,7 @@ impl InlineParser<'_, '_> {
         let mut k = url_start;
         let url_end = loop {
             let c = self.char_at(k, end)?;
-            if !self.charge(1) {
+            if !self.charge(1) || self.in_token(k) {
                 return None;
             }
             match c {
@@ -1051,6 +1061,27 @@ mod tests {
         assert_eq!(
             with_token("https://a.b@Ann", 11..15),
             r#"<p><a href="https://a.b">https://a.b</a><t0></p>"#
+        );
+    }
+
+    #[test]
+    fn a_backslash_before_a_token_stays_text() {
+        assert_eq!(with_token("\\@Ann", 1..5), "<p>\\<t0></p>");
+        assert_eq!(with_token("\\éclair", 1..8), "<p>\\<t0></p>");
+        assert_eq!(with_token("x \\😀 y", 3..7), "<p>x \\<t0> y</p>");
+        let source = "\\éclair";
+        let found: Vec<_> = marks(source, std::slice::from_ref(&(1..8)))
+            .into_iter()
+            .map(|(range, mark)| (&source[range], mark))
+            .collect();
+        assert_eq!(found, [("éclair", Mark::Token)]);
+    }
+
+    #[test]
+    fn a_link_url_never_runs_into_a_token() {
+        assert_eq!(
+            with_token("[a](https://x@Ann)", 13..17),
+            r#"<p>[a](<a href="https://x">https://x</a><t0>)</p>"#
         );
     }
 

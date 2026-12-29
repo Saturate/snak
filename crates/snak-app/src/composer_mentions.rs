@@ -166,7 +166,9 @@ impl ComposerMentions {
             .suggestions
             .as_ref()
             .filter(|s| s.range.start == range.start)
-            .map_or(0, |s| s.selected.min(matches.len().saturating_sub(1)));
+            .and_then(|s| s.matches.get(s.selected))
+            .and_then(|was| matches.iter().position(|p| p.id == was.id))
+            .unwrap_or(0);
         self.suggestions = (!matches.is_empty()).then_some(Suggestions {
             range,
             matches,
@@ -183,7 +185,7 @@ impl ComposerMentions {
 
     fn search_directory(&mut self, query: &str, cx: &mut Context<Self>) {
         let query = query.trim().to_string();
-        if query.len() < MIN_DIRECTORY_QUERY || query == self.searched {
+        if query.chars().count() < MIN_DIRECTORY_QUERY || query == self.searched {
             return;
         }
         let Some(backend) = self.backend.clone() else {
@@ -196,7 +198,10 @@ impl ComposerMentions {
             this.update(cx, |this, cx| {
                 match found {
                     Ok(people) => this.directory = people,
-                    Err(_) => tracing::debug!("people search for a mention failed"),
+                    Err(_) => {
+                        tracing::debug!("people search for a mention failed");
+                        this.searched.clear();
+                    }
                 }
                 this.rematch(cx);
             })
@@ -204,18 +209,23 @@ impl ComposerMentions {
         }));
     }
 
-    fn pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.suggestions.take() else {
             return;
         };
-        let Some(person) = s.matches.get(index) else {
+        let Some(person) = s.matches.iter().find(|p| p.id == id) else {
             return;
         };
         let text = format!("@{}", person.name.trim());
         let key = person.id.clone();
         self.input.update(cx, |composer, cx| {
-            composer.insert_token(s.range, &text, key, window, cx);
-            composer.insert(" ", window, cx);
+            let draft = composer.draft(cx);
+            let range = s.range.start..word_end(&draft, s.range.end);
+            let space_follows = draft.text[range.end..].starts_with(char::is_whitespace);
+            composer.insert_token(range, &text, key, window, cx);
+            if !space_follows {
+                composer.insert(" ", window, cx);
+            }
         });
         self.refresh(cx);
         cx.notify();
@@ -268,9 +278,14 @@ impl ComposerMentions {
         if !self.listening(window, cx) {
             return;
         }
-        if let Some(selected) = self.suggestions.as_ref().map(|s| s.selected) {
+        let selected = self
+            .suggestions
+            .as_ref()
+            .and_then(|s| s.matches.get(s.selected))
+            .map(|p| p.id.clone());
+        if let Some(id) = selected {
             cx.stop_propagation();
-            self.pick(selected, window, cx);
+            self.pick(&id, window, cx);
         }
     }
 
@@ -303,6 +318,7 @@ impl ComposerMentions {
             .shadow_md()
             .occlude()
             .children(s.matches.iter().enumerate().map(|(i, person)| {
+                let id = person.id.clone();
                 v_flex()
                     .id(("mention-suggestion", i))
                     .px_2()
@@ -311,7 +327,7 @@ impl ComposerMentions {
                     .cursor_pointer()
                     .when(i == s.selected, |el| el.bg(theme.accent))
                     .hover(|el| el.bg(theme.muted))
-                    .on_click(cx.listener(move |this, _, window, cx| this.pick(i, window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick(&id, window, cx)))
                     .child(div().text_sm().truncate().child(person.name.clone()))
                     .when_some(person.detail.clone(), |el, detail| {
                         el.child(
@@ -368,6 +384,20 @@ fn active_query(text: &str, cursor: usize, tokens: &[Token]) -> Option<(Range<us
         .iter()
         .any(|t| t.range.start < cursor && t.range.end > at);
     (opens_word && plain && !in_token).then(|| (at..cursor, query.to_string()))
+}
+
+/// Where the word the caret is in ends: past `from`, up to the next space or
+/// mention, so picking from `@ma|ja` replaces all of `@maja`.
+fn word_end(draft: &Draft, from: usize) -> usize {
+    let next_token = draft
+        .tokens
+        .iter()
+        .map(|t| t.range.start)
+        .filter(|&start| start >= from)
+        .min()
+        .unwrap_or(draft.text.len());
+    let rest = draft.text.get(from..next_token).unwrap_or("");
+    from + rest.find(char::is_whitespace).unwrap_or(rest.len())
 }
 
 /// How well `person` fits `query`: 0 for a name that starts with it, 1 for a
@@ -590,6 +620,46 @@ mod tests {
         follower.update(cx, |this, cx| this.rematch(cx));
         assert_eq!(shown(&follower, cx), ["sara", "jonas"]);
         assert!(shown(&main, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_highlighted_person_stays_chosen_when_results_reorder(cx: &mut TestAppContext) {
+        let (view, cx) = mentions_view(cx);
+        view.update(cx, |this, cx| {
+            this.directory = vec![
+                person("josefine", "Josefine Ahl", None),
+                person("joakim", "Joakim Ek", None),
+            ];
+            this.rematch(cx);
+        });
+        cx.simulate_input("@jo");
+        cx.simulate_keystrokes("down down");
+        cx.run_until_parked();
+        view.update(cx, |this, cx| {
+            this.directory = vec![
+                person("jon", "Jon Snø", None),
+                person("jomar", "Jomar Lie", None),
+                person("joakim", "Joakim Ek", None),
+            ];
+            this.rematch(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let draft = typed(&view, cx);
+        assert_eq!(draft.tokens[0].key, "joakim");
+    }
+
+    #[gpui_kit::test]
+    fn picking_mid_word_replaces_the_word_and_adds_no_second_space(cx: &mut TestAppContext) {
+        let (view, cx) = mentions_view(cx);
+        cx.simulate_input("@sara ok");
+        cx.simulate_keystrokes("left left left left left");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let draft = typed(&view, cx);
+        assert_eq!(draft.text, "@Sara Lind ok");
+        assert_eq!(draft.token_text(&draft.tokens[0]), Some("@Sara Lind"));
     }
 
     #[test]

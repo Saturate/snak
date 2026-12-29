@@ -17,8 +17,9 @@ use std::ops::Range;
 use gpui_kit::component::{
     ActiveTheme as _, ThemeStyled as _,
     input::{
-        Editor, EditorState, InputEvent, RangeDecoration, RangeDecorationCollection,
-        RangeDecorationStyle, Redo, TextDecoration, TextDecorationCollection, Undo,
+        Backspace, Delete, Editor, EditorState, InputEvent, RangeDecoration,
+        RangeDecorationCollection, RangeDecorationStyle, Redo, TextDecoration,
+        TextDecorationCollection, Undo,
     },
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -246,7 +247,7 @@ impl Composer {
             )
         } else {
             (
-                tokens::edit_between(&self.tokens_text, &text, cursor),
+                tokens::typed_edit_between(&self.tokens_text, &text, cursor, &self.tokens),
                 tokens::Touch::DeleteRest,
             )
         };
@@ -257,6 +258,35 @@ impl Composer {
         for leftover in tokens::apply(&mut self.tokens, edit, touch) {
             self.delete_tracked(leftover, window, cx);
         }
+    }
+
+    /// Backspace at the end of a token, or Delete at its start, removes the
+    /// whole token as one edit, so one undo brings all of it back.
+    fn delete_whole_token(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_tokens(window, cx);
+        let selected = self.editor.read(cx).selected_range();
+        if !selected.is_empty() {
+            return false;
+        }
+        let at = selected.start;
+        let Some(range) = self
+            .tokens
+            .iter()
+            .map(|t| t.range.clone())
+            .find(|t| if backward { t.end == at } else { t.start == at })
+        else {
+            return false;
+        };
+        self.editor.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            state.replace("", window, cx);
+        });
+        true
     }
 
     /// Marks the edit an undo or redo is about to make. The editor reports
@@ -516,6 +546,16 @@ impl Render for Composer {
             .bg(theme.input_background())
             .when(focused, |frame| frame.focus_ring_style(window, cx))
             .capture_action(cx.listener(|this, _: &Undo, window, cx| this.mark_replay(window, cx)))
+            .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
+                if this.delete_whole_token(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Delete, window, cx| {
+                if this.delete_whole_token(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|this, _: &Redo, window, cx| this.mark_replay(window, cx)))
             .child(
                 Editor::new(&self.editor)
@@ -826,6 +866,30 @@ mod tests {
         cx.simulate_keystrokes("backspace");
         cx.run_until_parked();
         assert_eq!(text(&composer, cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn one_undo_brings_back_a_mention_backspace_removed(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("hi ");
+        put_mention(&composer, cx);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi ");
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @Maja Holm");
+    }
+
+    #[gpui_kit::test]
+    fn outdenting_a_line_keeps_its_mention(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(cx);
+        cx.simulate_input("  hi ");
+        put_mention(&composer, cx);
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "hi @Maja Holm");
+        assert_eq!(mentions(&composer, cx), ["maja=@Maja Holm"]);
     }
 
     #[gpui_kit::test]

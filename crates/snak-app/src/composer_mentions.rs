@@ -220,11 +220,10 @@ impl ComposerMentions {
         self.input.update(cx, |composer, cx| {
             let draft = composer.draft(cx);
             let range = typed.start..word_end(&draft.text, typed.end);
-            let space_follows = draft
-                .text
-                .get(range.end..)
-                .and_then(|rest| rest.chars().next())
-                .is_some_and(|next| next.is_whitespace() || CLOSERS.contains(next));
+            let mut after = draft.text.get(range.end..).unwrap_or("").chars();
+            let space_follows = after
+                .next()
+                .is_some_and(|next| next.is_whitespace() || closes(next, after.next()));
             composer.insert_token(range, &text, key, window, cx);
             if !space_follows {
                 composer.insert(" ", window, cx);
@@ -389,25 +388,47 @@ fn active_query(text: &str, cursor: usize, tokens: &[Token]) -> Option<(Range<us
     (opens_word && plain && !in_token).then(|| (at..cursor, query.to_string()))
 }
 
-/// Punctuation that closes what comes before it, so a picked mention needs no
-/// space in front of it.
-const CLOSERS: &str = ")]},.!?:;\"'’”";
+/// Characters that close what comes before them, so a picked mention needs
+/// no space in front of them: closing brackets and punctuation, and the
+/// Markdown markers that end bold, italic, strike or code.
+const CLOSERS: &str = ")]},.!?:;*_~`’”";
+
+/// Whether `next` ends what's typed before it, given the character after it:
+/// quotes only count when no name continues after them, so `@sa|"x"` still
+/// gets its space.
+fn closes(next: char, after: Option<char>) -> bool {
+    CLOSERS.contains(next) || (matches!(next, '\'' | '"') && !after.is_some_and(always_in_name))
+}
+
+/// Letters, digits and combining marks always belong to a name.
+fn always_in_name(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            '\u{300}'..='\u{36f}'
+                | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20ff}'
+                | '\u{fe20}'..='\u{fe2f}'
+        )
+}
 
 /// Where the name the caret is in ends, so picking from `@ma|ja` replaces all
-/// of `@maja`. Whitespace, `@` and ASCII punctuation end a name, except `_`,
-/// and `.`, `-` or `'` with more of the name after them.
+/// of `@maja`. Letters, digits and combining marks continue a name; `_`, `.`,
+/// `-`, `'` and `’` continue it only when a letter or digit follows. Anything
+/// else ends it.
 fn word_end(text: &str, from: usize) -> usize {
     let Some(rest) = text.get(from..) else {
         return from;
     };
-    let in_name =
-        |c: char| !(c.is_whitespace() || c == '@' || c.is_ascii_punctuation()) || c == '_';
     let mut end = from;
     let mut chars = rest.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
-        let joins =
-            matches!(c, '.' | '-' | '\'') && chars.peek().is_some_and(|&(_, next)| in_name(next));
-        if !(in_name(c) || joins) {
+        let joins = matches!(c, '_' | '.' | '-' | '\'' | '’')
+            && chars
+                .peek()
+                .is_some_and(|&(_, next)| next.is_alphanumeric());
+        if !(always_in_name(c) || joins) {
             break;
         }
         end = from + at + c.len_utf8();
@@ -779,6 +800,41 @@ mod tests {
         assert_eq!(typed(&view, cx).text, "@Sara Lind, hi");
     }
 
+    fn pick_at(typed_text: &str, lefts: usize, cx: &mut TestAppContext) -> Draft {
+        let (view, cx) = mentions_view(cx);
+        cx.simulate_input(typed_text);
+        for _ in 0..lefts {
+            cx.simulate_keystrokes("left");
+        }
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        typed(&view, cx)
+    }
+
+    #[gpui_kit::test]
+    fn picking_inside_italic_keeps_the_closing_marker(cx: &mut TestAppContext) {
+        assert_eq!(pick_at("_hi @sa_", 1, cx).text, "_hi @Sara Lind_");
+    }
+
+    #[gpui_kit::test]
+    fn picking_inside_bold_keeps_it_bold(cx: &mut TestAppContext) {
+        let draft = pick_at("**hi @sa**", 2, cx);
+        let (html, _, _) = message_html(&draft, |_| true, |i, _| format!("<m{i}>"));
+        assert_eq!(draft.text, "**hi @Sara Lind**");
+        assert_eq!(html, "<p><b>hi <m0></b></p>");
+    }
+
+    #[gpui_kit::test]
+    fn a_quote_that_opens_a_word_still_gets_a_space(cx: &mut TestAppContext) {
+        assert_eq!(pick_at("@sa\"x\"", 3, cx).text, "@Sara Lind \"x\"");
+    }
+
+    #[gpui_kit::test]
+    fn a_closing_quote_gets_no_space(cx: &mut TestAppContext) {
+        assert_eq!(pick_at("\"@sa\"", 1, cx).text, "\"@Sara Lind\"");
+    }
+
     #[gpui_kit::test]
     fn a_click_on_a_vanished_row_keeps_the_list(cx: &mut TestAppContext) {
         let (view, cx) = mentions_view(cx);
@@ -801,6 +857,16 @@ mod tests {
         assert_eq!(word_end("@re\u{301}ne x", 1), 7);
         assert_eq!(word_end("@ann_b x", 1), 6);
         assert_eq!(word_end("@o’neil x", 1), 9);
+        assert_eq!(word_end("_hi @sa_ x", 7), 7);
+        assert_eq!(word_end("@sa» x", 3), 3);
+        assert_eq!(word_end("@sa… x", 3), 3);
+        assert_eq!(word_end("@sa🎉 x", 3), 3);
+        assert_eq!(word_end("‘@sa’ x", 6), 6);
+        assert_eq!(word_end("@sa“x", 3), 3);
+        assert_eq!(word_end("@sa。", 3), 3);
+        assert_eq!(word_end("@ma’s x", 3), 7);
+        assert_eq!(word_end("@ma's x", 3), 5);
+        assert_eq!(word_end("@a_b.c-d x", 1), 8);
     }
 
     #[test]

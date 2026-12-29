@@ -253,7 +253,7 @@ impl Composer {
             self.tokens_text = text;
             return;
         }
-        if self.pending == Pending::Away
+        if matches!(self.pending, Pending::Away | Pending::Replay)
             && let Some(moved) = tokens::reindented(&self.tokens_text, &text, &self.tokens)
         {
             self.tokens = moved;
@@ -1043,6 +1043,27 @@ mod tests {
     fn indenting_several_lines_keeps_every_mention(cx: &mut TestAppContext) {
         let (composer, cx) = two_lines_of_mentions("", cx);
         cx.dispatch_action(IndentInline);
+        cx.run_until_parked();
+        assert_ne!(text(&composer, cx), "@Maja Holm hi\n@Maja Holm yo");
+        assert_eq!(
+            mentions(&composer, cx),
+            ["maja=@Maja Holm", "maja=@Maja Holm"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn undoing_and_redoing_a_block_indent_keeps_every_mention(cx: &mut TestAppContext) {
+        let (composer, cx) = two_lines_of_mentions("", cx);
+        cx.dispatch_action(IndentInline);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(text(&composer, cx), "@Maja Holm hi\n@Maja Holm yo");
+        assert_eq!(
+            mentions(&composer, cx),
+            ["maja=@Maja Holm", "maja=@Maja Holm"]
+        );
+        cx.simulate_keystrokes("cmd-shift-z");
         cx.run_until_parked();
         assert_ne!(text(&composer, cx), "@Maja Holm hi\n@Maja Holm yo");
         assert_eq!(
